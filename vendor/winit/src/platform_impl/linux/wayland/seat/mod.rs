@@ -11,6 +11,8 @@ use sctk::reexports::client::protocol::wl_touch::WlTouch;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 // SolidCraft: the pinch gesture object of zwp_pointer_gestures_v1.
 use sctk::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
+// SolidCraft: the tablet seat of zwp_tablet_manager_v2 (tablet.rs).
+use sctk::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2;
 use sctk::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 
@@ -23,6 +25,8 @@ use crate::platform_impl::wayland::state::WinitState;
 
 mod keyboard;
 mod pointer;
+// SolidCraft: pens and other tablet tools (tablet.rs).
+mod tablet;
 mod text_input;
 mod touch;
 
@@ -30,6 +34,7 @@ mod touch;
 pub use pointer::pointer_gesture::PointerGesturesState;
 pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
+pub use tablet::TabletState;
 pub use text_input::{TextInputState, ZwpTextInputV3Ext};
 
 use keyboard::{KeyboardData, KeyboardState};
@@ -43,6 +48,9 @@ pub struct WinitSeatState {
 
     /// SolidCraft: the pinch gesture object tracking the pointer of the seat.
     pinch_gesture: Option<ZwpPointerGesturePinchV1>,
+
+    /// SolidCraft: reports the seat's pens and other tablet tools.
+    tablet_seat: Option<ZwpTabletSeatV2>,
 
     /// The touch bound on the seat.
     touch: Option<WlTouch>,
@@ -67,8 +75,9 @@ pub struct WinitSeatState {
 }
 
 impl WinitSeatState {
-    pub fn new() -> Self {
-        Default::default()
+    // SolidCraft: takes the seat's tablet seat.
+    pub fn new(tablet_seat: Option<ZwpTabletSeatV2>) -> Self {
+        Self { tablet_seat, ..Default::default() }
     }
 }
 
@@ -219,10 +228,13 @@ impl SeatHandler for WinitState {
     fn new_seat(
         &mut self,
         _connection: &Connection,
-        _queue_handle: &QueueHandle<Self>,
+        queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
-        self.seats.insert(seat.id(), WinitSeatState::new());
+        // SolidCraft: listen for the seat's tablet tools.
+        let tablet_seat =
+            self.tablet.as_ref().map(|tablet| tablet.get_tablet_seat(&seat, queue_handle));
+        self.seats.insert(seat.id(), WinitSeatState::new(tablet_seat));
     }
 
     fn remove_seat(
@@ -231,7 +243,12 @@ impl SeatHandler for WinitState {
         _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
-        let _ = self.seats.remove(&seat.id());
+        // SolidCraft: stop listening for the seat's tablet tools.
+        if let Some(tablet_seat) =
+            self.seats.remove(&seat.id()).and_then(|seat_state| seat_state.tablet_seat)
+        {
+            tablet_seat.destroy();
+        }
         self.on_keyboard_destroy(&seat.id());
     }
 }

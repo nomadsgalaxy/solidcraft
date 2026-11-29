@@ -180,6 +180,28 @@ SolidCraft changes:
 - `src/platform_impl/linux/wayland/seat/mod.rs`, `state.rs`, `seat/pointer/mod.rs`: the
   global bound with the connection, the gesture object of each seat's pointer, and the
   module wiring.
+- `src/platform_impl/linux/wayland/seat/tablet.rs` (new): bind `zwp_tablet_manager_v2`
+  (version 1) when the compositor has it, listen on each seat's tablet seat, and turn each
+  tool's proximity, motion, tip and button events into the new `WindowEvent::TabletTool`
+  (tool kind, pressure, tilt, twist, slider) for the window the tool is over. Each one is
+  followed by the mouse event it stands for (`CursorEntered`/`CursorMoved`/`MouseInput`/
+  `CursorLeft`; tip as left, BTN_STYLUS as right, BTN_STYLUS2 as middle), because a compositor
+  sends a pen's input only through this protocol once the client binds it, and egui only knows
+  the mouse. The tool shows the window's cursor through `wp_cursor_shape_manager_v1`. KWin
+  (since Plasma 6.3) and Mutter don't emulate a pointer for a client that doesn't bind the
+  protocol, so without this a pen only hovers on native Wayland (#24289). Backport of
+  rust-windowing/winit#4318 (winit 0.31's `wp_tablet_input_v2.rs`). Two things differ from
+  0.31 on purpose: BTN_STYLUS is the barrel button, not the tip (rust-windowing/winit#4851),
+  and the tool gets a cursor. Pads, rings and strips are accepted and ignored. Unit tests:
+  `cargo test -p winit --lib -- tablet`. `SOLIDCRAFT_PEN_LOG=1` prints what a tool reports.
+- `src/event.rs`: `WindowEvent::TabletTool` and its types. `TabletToolKind`, `TabletToolData`
+  (without `angle`), `TabletToolTilt` and `TabletToolButton` are winit 0.31's, so the code
+  that reads them stays the same after an update; `TabletToolEvent` is ours and becomes
+  0.31's `Pointer*` events with a `TabletTool` source.
+- `src/platform_impl/linux/wayland/seat/mod.rs`, `state.rs`, `window/state.rs`: the global
+  bound with the connection, the tablet seat of each seat, the cursor a tool shows
+  (`tablet_tool_cursor`), and the module wiring. `egui-winit/src/lib.rs` ignores the new
+  event (the mouse event after it does the work).
 - `Cargo.toml`: enable the `unstable` feature of `wayland-protocols` on the Linux dependency
   (the `wp::pointer_gestures` module); drop the example and test targets.
 - `src/event.rs`, `src/changelog/unreleased.md`: the platform notes of both events and the

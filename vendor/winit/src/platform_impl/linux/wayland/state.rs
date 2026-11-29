@@ -26,7 +26,8 @@ use sctk::subcompositor::SubcompositorState;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
-    PointerConstraintsState, PointerGesturesState, RelativePointerState, TextInputState,
+    PointerConstraintsState, PointerGesturesState, RelativePointerState, TabletState,
+    TextInputState,
     WinitPointerData, WinitPointerDataExt, WinitSeatState,
 };
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
@@ -94,6 +95,9 @@ pub struct WinitState {
     /// Xdg activation.
     pub xdg_activation: Option<XdgActivationState>,
 
+    /// SolidCraft: pens and other tablet tools.
+    pub tablet: Option<TabletState>,
+
     /// SolidCraft: touchpad pinch and rotation gestures.
     pub pointer_gestures: Option<PointerGesturesState>,
 
@@ -146,9 +150,14 @@ impl WinitState {
 
         let seat_state = SeatState::new(globals, queue_handle);
 
+        // SolidCraft: bind zwp_tablet_manager_v2 when the compositor has it.
+        let tablet = TabletState::new(globals, queue_handle).ok();
+
         let mut seats = AHashMap::default();
         for seat in seat_state.seats() {
-            seats.insert(seat.id(), WinitSeatState::new());
+            let tablet_seat =
+                tablet.as_ref().map(|tablet| tablet.get_tablet_seat(&seat, queue_handle));
+            seats.insert(seat.id(), WinitSeatState::new(tablet_seat));
         }
 
         let (viewporter_state, fractional_scaling_manager) =
@@ -172,6 +181,8 @@ impl WinitState {
 
             xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
+
+            tablet,
 
             // SolidCraft: bind zwp_pointer_gestures_v1 when the compositor has it.
             pointer_gestures: PointerGesturesState::new(globals, queue_handle).ok(),

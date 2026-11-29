@@ -725,6 +725,16 @@ impl WindowState {
         self.scale_factor
     }
 
+    /// SolidCraft: the cursor a tablet tool over the window shows (`seat/tablet.rs`), `None`
+    /// when the cursor is hidden.
+    // shortcut: a custom cursor shows as the default arrow on a tool; SolidCraft sets none.
+    pub fn tablet_tool_cursor(&self) -> Option<CursorIcon> {
+        self.cursor_visible.then(|| match &self.selected_cursor {
+            SelectedCursor::Named(icon) => *icon,
+            SelectedCursor::Custom(_) => CursorIcon::Default,
+        })
+    }
+
     /// Set the cursor icon.
     pub fn set_cursor(&mut self, cursor_icon: CursorIcon) {
         self.selected_cursor = SelectedCursor::Named(cursor_icon);

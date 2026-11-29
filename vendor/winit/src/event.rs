@@ -368,6 +368,26 @@ pub enum WindowEvent {
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
     Touch(Touch),
 
+    /// A pen or another tablet tool came into range, moved, pressed or released a button, or
+    /// left.
+    ///
+    /// SolidCraft: not in winit 0.30. winit 0.31 reports the same data in its `Pointer*`
+    /// events with a `TabletTool` source (rust-windowing/winit#4318), and the types here are
+    /// its types, so a later update only changes where they are read from. The matching mouse
+    /// event (`CursorMoved`, `MouseInput`, ...) follows each of these.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - Only available on **Wayland**, when the compositor has `zwp_tablet_manager_v2`.
+    TabletTool {
+        device_id: DeviceId,
+        kind: TabletToolKind,
+        event: TabletToolEvent,
+        /// Where the tool is, in the window's physical pixels.
+        position: PhysicalPosition<f64>,
+        data: TabletToolData,
+    },
+
     /// The window's scale factor has changed.
     ///
     /// The following user actions can cause DPI changes:
@@ -911,6 +931,61 @@ impl Force {
             Force::Normalized(force) => *force,
         }
     }
+}
+
+/// The kind of a tablet tool. SolidCraft: winit 0.31's type.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TabletToolKind {
+    #[default]
+    Pen,
+    Eraser,
+    Brush,
+    Pencil,
+    Airbrush,
+    Finger,
+    Mouse,
+    Lens,
+}
+
+/// What a tablet tool reports besides its position. SolidCraft: winit 0.31's type, without
+/// its `angle` (no backend we have fills it in).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct TabletToolData {
+    /// The force of the tool against the surface, [`None`] when the tool has not reported it.
+    pub force: Option<Force>,
+    /// The tangential (barrel) pressure, -1 to 1.
+    pub tangential_force: Option<f32>,
+    /// The clockwise rotation of the tool around its own axis in degrees, 0 to 359.
+    pub twist: Option<u16>,
+    pub tilt: Option<TabletToolTilt>,
+}
+
+/// The plane angles of a tool in degrees, -90 to 90; 0 is upright. `x` is positive to the
+/// right, `y` towards the user. SolidCraft: winit 0.31's type.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TabletToolTilt {
+    pub x: i8,
+    pub y: i8,
+}
+
+/// A button of a tablet tool. `Contact` is the tip. SolidCraft: winit 0.31's type.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TabletToolButton {
+    Contact,
+    Barrel,
+    Other(u16),
+}
+
+/// What a tablet tool did. SolidCraft: only here; winit 0.31 has a `Pointer*` event for each.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TabletToolEvent {
+    /// The tool came into range over the window.
+    Entered,
+    Moved,
+    Button { button: TabletToolButton, state: ElementState },
+    /// The tool went out of range or off the window.
+    Left,
 }
 
 /// Identifier for a specific analog axis on some device.
