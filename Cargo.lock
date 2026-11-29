@@ -6199,6 +6199,20 @@ name = "solidcraft-3dx-client"
 version = "0.52.0"
 
 [[package]]
+name = "solidcraft-android"
+version = "0.28.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "jni",
+ "log",
+ "solidcraft-engine",
+ "solidcraft-ui-egui",
+ "toml",
+ "winit",
+]
+
+[[package]]
 name = "solidcraft-cli"
 version = "0.52.0"
 dependencies = [

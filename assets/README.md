@@ -13,6 +13,7 @@ assets/
       macos/exports/                 # paired Assets.car and icon.icns
       windows/exports/               # executable DIB ICO and installer PNG ICO
       linux/exports/hicolor/         # Linux/FreeBSD package images, 16–512 px
+      android/exports/res/mipmap-*/  # Android launcher icons, 48–192 px
     ui/design/svg/                   # authoritative original UI icon masters
     ui/design/tools/                 # authoring bases, checks and included review app
     ui/source/                       # Rust viewport glyphs, markers and navigation

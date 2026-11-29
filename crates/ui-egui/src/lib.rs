@@ -712,6 +712,11 @@ pub struct Services {
     /// HTTPS GET to workshop.solidcraft.io with the signature headers, for Workshop links
     /// (`workshop`); None: links are not opened (browser, tests).
     pub workshop_get: Option<workshop::HttpGet>,
+    /// The host types on an on-screen keyboard that covers the display (a phone or tablet): a
+    /// value field takes the keyboard only when the user taps it, never by itself, so a pick or
+    /// an opening command does not hide the view behind the keyboard
+    /// ([`SolveApp::auto_keyboard`]).
+    pub soft_keyboard: bool,
 }
 
 impl Services {
@@ -2729,7 +2734,7 @@ impl SolveApp {
     /// file picked here is inserted the way Insert STEP or Insert Mesh would (#1240), and a KiCad
     /// board asks for its import options and opens as a design of its own (`import_options`).
     pub(crate) fn pick_design_to_insert(&mut self) {
-        self.pick_open(|app, path| {
+        self.pick_open_for(&["solidcraft", "solvecraft", "step", "stp", "igs", "iges", "fcstd", "3dm", "3mf", "stl", "obj", "glb", "gltf"], |app, path| {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
                 app.insert_design_async(&path, None);
@@ -4326,6 +4331,14 @@ impl SolveApp {
             return self.cam.aligned_standard_view(ORTHO_FACE_TOLERANCE).is_none();
         }
         self.ui.perspective
+    }
+
+    /// Whether a value field may take the keyboard by itself (a box a pick made, a dialog
+    /// opening). A host whose keyboard covers the display says no: the keyboard would hide the
+    /// view the user is working in, so the field waits to be tapped
+    /// ([`Services::soft_keyboard`]).
+    pub(crate) fn auto_keyboard(&self) -> bool {
+        !self.services.soft_keyboard
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {

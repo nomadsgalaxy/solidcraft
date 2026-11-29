@@ -1532,3 +1532,22 @@ fn a_typed_line_length_keeps_its_value_when_the_pointer_lands_on_its_field() {
     let length = &h.app.tool.as_ref().unwrap().dims[0];
     assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "25", true));
 }
+
+/// A phone types on an on-screen keyboard that would cover the sketch, so the boxes a pick makes
+/// wait for a tap: none of them takes the keyboard by itself, and a tap still types the value.
+#[test]
+fn a_soft_keyboard_host_waits_for_a_tap_on_the_box() {
+    let mut h = Harness::new();
+    h.app.services.soft_keyboard = true;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "sketch.rectangle.two_point"})).unwrap();
+    h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [20, 10, 0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.len(), 2, "the rectangle has its two boxes");
+    assert_eq!(h.ctx.memory(|m| m.focused()), None, "the boxes wait to be tapped: no keyboard covers the sketch");
+    let area = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", 0usize)))).expect("the first box was drawn");
+    h.step(&json!({"click": [area.center().x, area.center().y]})).unwrap();
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::new(("sc_dim", 0))), "a tap gives the box the keyboard");
+    type_value(&mut h, "30");
+    assert_eq!(h.app.tool.as_ref().unwrap().dims[0].value, "30");
+}
