@@ -49,7 +49,9 @@ package = "io.solidcraft"
 # arm64-v8a, and armeabi-v7a for the 32-bit tablets (NVIDIA SHIELD Tablet, Tegra K1).
 build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
 apk_name = "solidcraft"
-strip = "default"
+# The release profile keeps debuginfo, which makes the .so 1.5 GB on armv7; the package gets
+# the stripped library (about 216 MB) and the DWARF stays beside it in target/ for crash traces.
+strip = "split"
 # The Activity shim (java/), compiled with the JDK's javac and dexed into the package — the
 # build must run from this directory so the relative path resolves (it does: cargo apk2
 # build lives here; JAVA_HOME must point at a JDK).

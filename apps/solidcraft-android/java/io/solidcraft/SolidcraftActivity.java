@@ -32,7 +32,7 @@ public final class SolidcraftActivity extends NativeActivity {
     /**
      * The document an {@code ACTION_VIEW} intent asked us to open, as {@code count|type|uri}:
      * the count tells the Rust side that this is a new request, even when it is the same
-     * document twice, and the type is the one the browser sent (empty when it sent none) —
+     * document twice, and the type is the one the browser sent (empty when it sent none);
      * it names the format of a document whose own name carries no extension. Written on the
      * Java main thread and read from the render thread, hence {@code volatile}. The field name
      * must stay in step with {@code pending_view} in src/saf.rs, which the manifest test

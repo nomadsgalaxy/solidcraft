@@ -80,6 +80,14 @@ mod android {
             },
             None => log::error!("Android: no data path; settings, recovery and crash reports will not persist"),
         }
+        // wgpu checks indirect draws with a compute shader whenever the adapter says it has
+        // compute; the Tegra K1's GL ES driver says so, then naga picks a GLSL version without
+        // it and the device is lost before the first frame. The shell draws no indirect calls
+        // from untrusted buffers, so the check buys nothing here.
+        if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
+            // SAFETY: as above, nothing else runs yet.
+            unsafe { std::env::set_var("WGPU_VALIDATION_INDIRECT_CALL", "0") };
+        }
         let debug_dir = app.external_data_path().filter(|dir| dir.join(DEBUG_FILE).is_file());
         let backend = debug_dir.as_ref().and_then(|dir| std::fs::read_to_string(dir.join(DEBUG_FILE)).ok());
         if let Some(backend) = backend.as_deref().map(str::trim).filter(|b| !b.is_empty() && b.len() < 32) {
@@ -87,6 +95,13 @@ mod android {
             unsafe { std::env::set_var("WGPU_BACKEND", backend) };
         }
         let debug_log = debug_dir.and_then(|dir| std::fs::File::create(dir.join(DEBUG_LOG)).ok());
+        // Info, warnings and errors from eframe, wgpu and the shell go to the same log; without this a
+        // failed start leaves nothing to read.
+        if let Some(file) = debug_log.as_ref().and_then(|file| file.try_clone().ok()) {
+            if log::set_boxed_logger(Box::new(FileLogger(std::sync::Mutex::new(file)))).is_ok() {
+                log::set_max_level(log::LevelFilter::Info);
+            }
+        }
         // eframe sizes the egui render pass's depth-stencil attachment from these two, and the
         // viewport pipelines are built for exactly this format: with the 0/0 defaults wgpu rejects
         // every draw ("renderpass uses a texture with format None but the pipeline with 'sc_overlay'
@@ -152,7 +167,17 @@ mod android {
             solidcraft_ui_egui::recovery_ui::start(&mut solve, &dir, std::time::Duration::from_secs_f64(every.min(1e9)));
         }
         solidcraft_engine::crash::phase("first frame");
-        Ok(Box::new(Shell { solve, app, targets, prefs_path, saved_prefs: loaded, prefs_at: 0.0, views: saf::Views::default(), view_at: 0.0, debug_log }))
+        Ok(Box::new(Shell {
+            solve,
+            app,
+            targets,
+            prefs_path,
+            saved_prefs: loaded,
+            prefs_at: 0.0,
+            views: saf::Views::default(),
+            view_at: 0.0,
+            debug_log,
+        }))
     }
 
     /// The host services: the system document pickers of [`saf`]. `pick_save` branches on the
@@ -185,6 +210,24 @@ mod android {
         if log.as_mut().is_some_and(|file| writeln!(file, "{line}").is_err()) {
             *log = None;
         }
+    }
+
+    /// The `log` records (info and worse) the device-testing log takes while [`DEBUG_FILE`] exists.
+    struct FileLogger(std::sync::Mutex<std::fs::File>);
+
+    impl log::Log for FileLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            use std::io::Write as _;
+            if let (true, Ok(mut file)) = (self.enabled(record.metadata()), self.0.lock()) {
+                let _ = writeln!(file, "{} {}: {}", record.level(), record.target(), record.args());
+            }
+        }
+
+        fn flush(&self) {}
     }
 
     struct Shell {
