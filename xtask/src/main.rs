@@ -175,9 +175,10 @@ commands:
                   matrix workers across the binaries in flight; explicit RUST_TEST_THREADS and
                   ACTION_MATRIX_JOBS overrides still win
   wasm            cargo check every library crate and the web app for wasm32-unknown-unknown
-  android         cargo check the Android app and its graph for aarch64-linux-android (arm64-v8a);
-                  needs an Android NDK: ANDROID_NDK_ROOT, or one under $ANDROID_HOME/ndk or
-                  ~/Android/Sdk/ndk, and `rustup target add aarch64-linux-android`
+  android         cargo clippy the Android app and its graph for aarch64-linux-android (arm64-v8a)
+                  and armv7-linux-androideabi (armeabi-v7a); needs an Android NDK:
+                  ANDROID_NDK_ROOT, or one under $ANDROID_HOME/ndk or ~/Android/Sdk/ndk, and
+                  `rustup target add aarch64-linux-android armv7-linux-androideabi`
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
@@ -707,58 +708,59 @@ fn wasm_check() -> Result<(Command, usize), String> {
 
 /// Never break the Android build: `solidcraft-android` and its whole dependency graph (geom
 /// through ui-egui, including the C build scripts such as zstd through crates/io) must build for
-/// `aarch64-linux-android` (arm64-v8a). Like `wasm`, a cross-target compile check — the APK
-/// itself is cargo-apk2's, built with `cargo apk2 build --target aarch64-linux-android` in
-/// apps/solidcraft-android.
+/// `aarch64-linux-android` (arm64-v8a) and `armv7-linux-androideabi` (armeabi-v7a, the 32-bit
+/// tablets). Like `wasm`, a cross-target compile check — the APK itself is cargo-apk2's, built
+/// with `cargo apk2 build` in apps/solidcraft-android.
 fn cmd_android() -> Result<(), String> {
     let ndk = find_android_ndk()?;
     let bin = ndk.join("toolchains/llvm/prebuilt").join(ndk_host()).join("bin");
-    // The per-API clang wrapper for apps/solidcraft-android's min_sdk_version (26): it passes
+    let (cmd, exe) = if cfg!(target_os = "windows") { (".cmd", ".exe") } else { ("", "") };
+    let ar = bin.join(format!("llvm-ar{exe}"));
+    // The per-API clang wrapper for apps/solidcraft-android's min_sdk_version (24): it passes
     // --target and the sysroot itself, which is what the cc crate looks for in a compiler whose
-    // name already contains "android".
-    let (clang, ar) = if cfg!(target_os = "windows") {
-        (bin.join("aarch64-linux-android26-clang.cmd"), bin.join("llvm-ar.exe"))
-    } else {
-        (bin.join("aarch64-linux-android26-clang"), bin.join("llvm-ar"))
-    };
-    for tool in [&clang, &ar] {
-        if !tool.is_file() {
-            return Err(format!("Android NDK: {} not found — is {} a complete NDK?", tool.display(), ndk.display()));
+    // name already contains "android". The 32-bit wrapper is named armv7a, not armv7.
+    for (target, wrapper) in [("aarch64-linux-android", "aarch64-linux-android24-clang"), ("armv7-linux-androideabi", "armv7a-linux-androideabi24-clang")]
+    {
+        let clang = bin.join(format!("{wrapper}{cmd}"));
+        for tool in [&clang, &ar] {
+            if !tool.is_file() {
+                return Err(format!("Android NDK: {} not found — is {} a complete NDK?", tool.display(), ndk.display()));
+            }
         }
+        let mut c = cargo();
+        // Clippy, not check: the shell lives in `cfg(target_os = "android")`, which a host
+        // `cargo clippy --workspace` never compiles, so this is the only clippy it ever sees.
+        c.args([
+            "clippy",
+            "-p",
+            "solidcraft-android",
+            "--target",
+            target,
+            "--profile",
+            "ci",
+            "--",
+            "-D",
+            "warnings",
+            // Clippy 1.99 flags the kernel's `thread_local!` initializers as "can be made const"
+            // on Android alone — they are already `const { … }`, and the same lines pass host
+            // clippy. A target-only false positive: allow it here, not in the kernel.
+            "-A",
+            "clippy::missing_const_for_thread_local",
+        ]);
+        c.env("ANDROID_NDK_ROOT", &ndk);
+        // The cc crate reads CC_<target> first (dashes, then underscores) for its C build scripts.
+        c.env(format!("CC_{target}"), &clang);
+        c.env(format!("AR_{target}"), &ar);
+        // Captured rather than streamed so the log carries every lint; `-D warnings` fails on them.
+        eprintln!("$ cargo clippy -p solidcraft-android --target {target} -- -D warnings -A clippy::missing_const_for_thread_local");
+        let out = c.output().map_err(|e| format!("cargo clippy -p solidcraft-android: failed to spawn: {e}"))?;
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() {
+            return Err(format!("cargo clippy -p solidcraft-android --target {target}: exited with {}", out.status));
+        }
+        println!("android: solidcraft-android and its graph clippy for {target}");
     }
-    let mut c = cargo();
-    // Clippy, not check: the shell lives in `cfg(target_os = "android")`, which a host
-    // `cargo clippy --workspace` never compiles, so this is the only clippy it ever sees.
-    c.args([
-        "clippy",
-        "-p",
-        "solidcraft-android",
-        "--target",
-        "aarch64-linux-android",
-        "--profile",
-        "ci",
-        "--",
-        "-D",
-        "warnings",
-        // Clippy 1.99 flags the kernel's `thread_local!` initializers as "can be made const"
-        // on aarch64-linux-android alone — they are already `const { … }`, and the same lines
-        // pass host clippy. A target-only false positive: allow it here, not in the kernel.
-        "-A",
-        "clippy::missing_const_for_thread_local",
-    ]);
-    c.env("ANDROID_NDK_ROOT", &ndk);
-    // The cc crate reads CC_<target> first (dashes, then underscores) for its C build scripts.
-    c.env("CC_aarch64-linux-android", &clang);
-    c.env("AR_aarch64-linux-android", &ar);
-    // Captured rather than streamed so the log carries every lint; `-D warnings` fails on them.
-    eprintln!("$ cargo clippy -p solidcraft-android --target aarch64-linux-android -- -D warnings -A clippy::missing_const_for_thread_local");
-    let out = c.output().map_err(|e| format!("cargo clippy -p solidcraft-android: failed to spawn: {e}"))?;
-    print!("{}", String::from_utf8_lossy(&out.stdout));
-    eprint!("{}", String::from_utf8_lossy(&out.stderr));
-    if !out.status.success() {
-        return Err(format!("cargo clippy -p solidcraft-android --target aarch64-linux-android: exited with {}", out.status));
-    }
-    println!("android: solidcraft-android and its graph clippy for aarch64-linux-android (arm64-v8a)");
     Ok(())
 }
 

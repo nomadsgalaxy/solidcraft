@@ -46,7 +46,8 @@ winit = { version = "0.30", default-features = false }
 # cargo-apk2 reads this into the AndroidManifest and packages the cdylib into the APK.
 [package.metadata.android]
 package = "io.solidcraft"
-build_targets = ["aarch64-linux-android"]
+# arm64-v8a, and armeabi-v7a for the 32-bit tablets (NVIDIA SHIELD Tablet, Tegra K1).
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
 apk_name = "solidcraft"
 strip = "default"
 # The Activity shim (java/), compiled with the JDK's javac and dexed into the package — the
@@ -58,7 +59,9 @@ java_sources = "java"
 resources = "../../assets/icons/app/android/exports/res"
 
 [package.metadata.android.sdk]
-min_sdk_version = 26
+# Android 7.0: nothing here needs a newer API (NativeActivity, the document pickers and the
+# NDK libraries wgpu loads are all older).
+min_sdk_version = 24
 target_sdk_version = 34
 
 [package.metadata.android.application]
