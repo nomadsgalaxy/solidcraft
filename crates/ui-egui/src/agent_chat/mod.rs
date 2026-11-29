@@ -2600,6 +2600,12 @@ pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8])
     }
 }
 
+/// Android has no clipboard reader (arboard has no Android backend), so there is never a picture.
+#[cfg(target_os = "android")]
+pub fn paste_picture(_: &mut SolveApp) -> std::result::Result<String, String> {
+    Err(tr!("ui.agent_chat_no_picture").to_string())
+}
+
 /// Attach the picture on the clipboard, if it holds one.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {

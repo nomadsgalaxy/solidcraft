@@ -6200,7 +6200,7 @@ version = "0.52.0"
 
 [[package]]
 name = "solidcraft-android"
-version = "0.28.0"
+version = "0.52.0"
 dependencies = [
  "eframe",
  "egui",
@@ -6208,7 +6208,7 @@ dependencies = [
  "log",
  "solidcraft-engine",
  "solidcraft-ui-egui",
- "toml",
+ "toml 1.1.8+spec-1.1.0",
  "winit",
 ]
 

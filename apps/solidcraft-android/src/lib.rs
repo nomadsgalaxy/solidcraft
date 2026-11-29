@@ -3,12 +3,12 @@
 //! about the Activity that catches the document pickers' answers — see [`saf`]).
 //!
 //! `cargo xtask android` checks it and its whole dependency graph for `aarch64-linux-android`
-//! (arm64-v8a); cargo-apk2 reads `[package.metadata.android]` in Cargo.toml to package the APK.
+//! (arm64-v8a) and `armv7-linux-androideabi` (armeabi-v7a); cargo-apk2 reads `[package.metadata.android]` in Cargo.toml to package the APK.
 //!
 //! The shell runs the full [`solidcraft_ui_egui::SolveApp`] — start page, sketches, features,
 //! timeline — with the desktop's settings, autosave and recovery folders, all under the app's
 //! private storage (`android_main` points `HOME` and the XDG folders there), wgpu
-//! over Vulkan, egui-winit's touch and pinch input, and the system Back button as Escape.
+//! over Vulkan or OpenGL ES (whichever adapter wgpu picks; see [`android::DEBUG_FILE`]), egui-winit's touch and pinch input, and the system Back button as Escape.
 //! Files meet the system through [`saf`]: Open and Save As launch the Android document
 //! pickers, exports go through them too, and the shell copies the engine's bytes to the
 //! picked `content://` documents. A document the user opens from the file browser ("Open
@@ -38,11 +38,22 @@ mod android {
     /// float depth (that one needs an adapter survey this shell does not do yet).
     const DEPTH_BITS: u8 = 24;
     const STENCIL_BITS: u8 = 8;
+    /// The viewport draws in egui's own pass, which eframe opens at one sample (the
+    /// `multisampling` default); the render state no longer carries a count to read.
+    const SAMPLES: u32 = 1;
     /// The settings are checked this often (seconds) and written when they changed; also on
     /// exit. `eframe` never calls `App::save` here — it has no `Storage` on Android.
     const PREFS_INTERVAL_SECS: f64 = 5.0;
     /// How often the shell looks for a document the file browser asked us to open (seconds).
     const VIEW_POLL_SECS: f64 = 0.25;
+    /// A file in the app's external files folder (`/sdcard/Android/data/io.solidcraft/files/`,
+    /// which `adb shell` can write) that turns on device testing. Its text, when not empty, is
+    /// the graphics backend wgpu must use (`WGPU_BACKEND`: `vulkan` or `gl`), for a tablet whose
+    /// Vulkan driver is there but too old. While the file exists the shell also writes the
+    /// adapter it got and every touch (phase, position, pressure) to [`DEBUG_LOG`] beside it:
+    /// NativeActivity has no logger, and a pen's pressure cannot be seen any other way.
+    pub const DEBUG_FILE: &str = "debug.txt";
+    const DEBUG_LOG: &str = "debug.log";
 
     /// What `android-activity` (through winit) calls on the Activity's main-loop thread. The
     /// NativeActivity glue looks this symbol up in the cdylib the Activity loads, so it must be
@@ -69,6 +80,13 @@ mod android {
             },
             None => log::error!("Android: no data path; settings, recovery and crash reports will not persist"),
         }
+        let debug_dir = app.external_data_path().filter(|dir| dir.join(DEBUG_FILE).is_file());
+        let backend = debug_dir.as_ref().and_then(|dir| std::fs::read_to_string(dir.join(DEBUG_FILE)).ok());
+        if let Some(backend) = backend.as_deref().map(str::trim).filter(|b| !b.is_empty() && b.len() < 32) {
+            // SAFETY: as above, nothing else runs yet.
+            unsafe { std::env::set_var("WGPU_BACKEND", backend) };
+        }
+        let debug_log = debug_dir.and_then(|dir| std::fs::File::create(dir.join(DEBUG_LOG)).ok());
         // eframe sizes the egui render pass's depth-stencil attachment from these two, and the
         // viewport pipelines are built for exactly this format: with the 0/0 defaults wgpu rejects
         // every draw ("renderpass uses a texture with format None but the pipeline with 'sc_overlay'
@@ -79,7 +97,7 @@ mod android {
         let targets = std::rc::Rc::new(saf::Targets::default());
         let shell_targets = targets.clone();
         let options = eframe::NativeOptions { depth_buffer: DEPTH_BITS, stencil_buffer: STENCIL_BITS, android_app: Some(app), ..Default::default() };
-        let result = eframe::run_native("SolidCraft", options, Box::new(move |cc| setup(cc, shell_app, shell_targets)));
+        let result = eframe::run_native("SolidCraft", options, Box::new(move |cc| setup(cc, shell_app, shell_targets, debug_log)));
         if let Err(e) = result {
             log::error!("SolidCraft failed to start: {e}");
         }
@@ -89,6 +107,7 @@ mod android {
         cc: &eframe::CreationContext<'_>,
         app: AndroidApp,
         targets: std::rc::Rc<saf::Targets>,
+        mut debug_log: Option<std::fs::File>,
     ) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         solidcraft_engine::crash::phase("app setup");
         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
@@ -101,13 +120,12 @@ mod android {
             solve.load_prefs(saved);
         }
         if let Some(rs) = &cc.wgpu_render_state {
-            solve.set_wgpu(rs, DEPTH_BITS, STENCIL_BITS, rs.msaa_samples);
+            solve.set_wgpu(rs, DEPTH_BITS, STENCIL_BITS, SAMPLES);
             solidcraft_ui_egui::gpu::install_picture_renderer(rs);
             let info = rs.adapter.get_info();
-            solidcraft_engine::crash::set_environment(&format!(
-                "Renderer: {:?} {} ({}), MSAA {}x",
-                info.backend, info.name, info.driver, rs.msaa_samples
-            ));
+            let renderer = format!("Renderer: {:?} {} ({}), MSAA {}x", info.backend, info.name, info.driver, SAMPLES);
+            debug_line(&mut debug_log, &renderer);
+            solidcraft_engine::crash::set_environment(&renderer);
         }
         // Crashes leave a report in the crash folder with the design and the commands that
         // reproduce them (solidcraft_engine::crash, docs/crash-reports.md); fresh ones are
@@ -134,7 +152,7 @@ mod android {
             solidcraft_ui_egui::recovery_ui::start(&mut solve, &dir, std::time::Duration::from_secs_f64(every.min(1e9)));
         }
         solidcraft_engine::crash::phase("first frame");
-        Ok(Box::new(Shell { solve, app, targets, prefs_path, saved_prefs: loaded, prefs_at: 0.0, views: saf::Views::default(), view_at: 0.0 }))
+        Ok(Box::new(Shell { solve, app, targets, prefs_path, saved_prefs: loaded, prefs_at: 0.0, views: saf::Views::default(), view_at: 0.0, debug_log }))
     }
 
     /// The host services: the system document pickers of [`saf`]. `pick_save` branches on the
@@ -161,6 +179,14 @@ mod android {
         }
     }
 
+    /// One line in the device-testing log; a failed write turns the log off.
+    fn debug_line(log: &mut Option<std::fs::File>, line: &str) {
+        use std::io::Write as _;
+        if log.as_mut().is_some_and(|file| writeln!(file, "{line}").is_err()) {
+            *log = None;
+        }
+    }
+
     struct Shell {
         solve: SolveApp,
         /// The Activity handle the [`saf`] pickers launch their screens through (posted to
@@ -179,6 +205,8 @@ mod android {
         views: saf::Views,
         /// `solve.now` of the last look for such a request.
         view_at: f64,
+        /// The device-testing log ([`DEBUG_FILE`]); `None` on a normal run.
+        debug_log: Option<std::fs::File>,
     }
 
     impl Shell {
@@ -238,6 +266,10 @@ mod android {
             // what is open exactly like Escape does — and, as on the desktop, does nothing
             // when nothing is. The system gestures leave the app; autosave covers the state.
             for event in &mut raw.events {
+                if let egui::Event::Touch { id, phase, pos, force, .. } = event {
+                    let line = format!("touch {} {phase:?} {:.1} {:.1} force {force:?}", id.0, pos.x, pos.y);
+                    debug_line(&mut self.debug_log, &line);
+                }
                 let egui::Event::Key { key, .. } = event else { continue };
                 if *key == egui::Key::BrowserBack {
                     *key = egui::Key::Escape;
