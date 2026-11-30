@@ -379,7 +379,10 @@ fn three_fingers_swipe_to_undo_and_redo() {
             .collect()
     };
     // How far the view's target moved, against how far away the view is.
-    let panned = |h: &Harness, from: &solidcraft_viewport::Camera| (h.app.cam.target - from.target).length() / from.distance;
+    let panned = |h: &Harness, from: &solidcraft_viewport::Camera| {
+        let (a, b) = (h.app.cam.target, from.target);
+        ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt() / from.distance
+    };
     let view = h.app.cam;
     fingers(&mut h, &swipe(-200.0));
     assert!(!has_box(&h), "swiped left: undone");

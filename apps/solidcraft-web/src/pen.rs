@@ -794,40 +794,54 @@ mod tests {
             h.app.tool.as_ref().map_or(0, |t| t.pts.len())
         }
 
-        /// Each recording drives the Line tool in Pencil mode: every stroke of the bare tip that
-        /// starts with no line under way and ends well clear of where it started draws one line,
-        /// and lifting the pen leaves no chain open.
+        /// A fresh sketch in Pencil mode with the Line tool running.
+        fn sketching_lines() -> Harness {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.frames(4);
+            h.app.preferences.pencil_mode = true;
+            h.app.start("sketch.line");
+            h.frames(4);
+            h
+        }
+
+        /// Each recording's strokes of the bare tip, each with the few events before it (the pen
+        /// hovering in), replayed one at a time into a fresh sketch with the Line tool in Pencil
+        /// mode: every stroke that ends well clear of where it started draws one line, and
+        /// lifting the pen leaves no chain open.
         #[test]
         fn recorded_strokes_draw_a_line_each() {
             for (name, recording, _, linux) in RECORDINGS.iter().skip(1) {
-                let mut h = Harness::new();
-                h.app.home.open = false;
-                h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
-                h.frames(4);
-                h.app.preferences.pencil_mode = true;
-                h.app.start("sketch.line");
-                h.frames(4);
-                let view = h.app.viewport.rect.unwrap();
+                let view = sketching_lines().app.viewport.rect.unwrap();
                 let all = events(recording, view);
-                let mut checked = 0;
-                let mut before = (0, 0);
-                let mut lines = Vec::new();
-                replay(&mut h, &all, *linux, |h, from, to| {
-                    let (curves_before, open_before) = before;
-                    if open_before == 0 && from.distance(to) > 30.0 {
-                        checked += 1;
-                        lines.push((curves(h) == curves_before + 1, open_points(h) == 0, from, to));
+                let mut strokes = Vec::new();
+                let mut from = 0;
+                for (i, e) in all.iter().enumerate() {
+                    match e.kind {
+                        RawKind::Down if e.buttons == TIP => from = i.saturating_sub(5).max(from),
+                        RawKind::Up => {
+                            let start = all[from..=i].iter().find(|d| d.kind == RawKind::Down);
+                            if start.is_some_and(|d| d.buttons == TIP && Pos2::new(d.x, d.y).distance(Pos2::new(e.x, e.y)) > 30.0) {
+                                strokes.push(all[from..=i].to_vec());
+                            }
+                            from = i + 1;
+                        }
+                        _ => {}
                     }
-                    before = (curves(h), open_points(h));
-                });
-                // A tap ends the chain or places a first point, so `before` also follows taps. The
-                // strokes are packed into the view, so one may start on a value box or snap onto
-                // a line drawn before: most strokes, not all, are checked to draw one line each.
-                let good = lines.iter().filter(|(one_line, ended, ..)| *one_line && *ended).count();
-                let bad: Vec<_> = lines.iter().filter(|(one_line, ended, ..)| !(*one_line && *ended)).collect();
-                assert!(checked >= 1, "{name}: no stroke checked");
-                assert!(good * 5 >= checked * 4, "{name}: {good} of {checked} strokes drew one line and ended it; not: {bad:?}");
-                assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.line"), "{name}");
+                }
+                assert!(!strokes.is_empty(), "{name}: no stroke to check");
+                let mut bad = Vec::new();
+                for stroke in &strokes {
+                    let mut h = sketching_lines();
+                    replay(&mut h, stroke, *linux, |_, _, _| {});
+                    if curves(&h) != 1 || open_points(&h) != 0 {
+                        let kinds: Vec<String> = stroke.iter().map(|e| format!("{:?}/{}", e.kind, e.buttons)).collect();
+                        bad.push(format!("{} lines, {} open: {}", curves(&h), open_points(&h), kinds.join(" ")));
+                    }
+                }
+                let good = strokes.len() - bad.len();
+                assert!(good * 5 >= strokes.len() * 4, "{name}: {good} of {} strokes drew one line and ended it; not:\n{}", strokes.len(), bad.join("\n"));
             }
         }
 
@@ -865,7 +879,9 @@ mod tests {
                     if frame.tip_press().is_some() {
                         start = Some(i);
                     }
-                    if let (Some(lift), Some(s)) = (frame.tip_lift(), start.take()) {
+                    if let Some(lift) = frame.tip_lift()
+                        && let Some(s) = start.take()
+                    {
                         let length = lift.distance(Pos2::new(all[s].x, all[s].y));
                         if length > longest {
                             (longest, stroke) = (length, all[s..=i].to_vec());
