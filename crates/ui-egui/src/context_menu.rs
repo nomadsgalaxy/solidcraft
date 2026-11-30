@@ -242,6 +242,9 @@ pub struct MenuState {
     pub target: Target,
     /// The radial ring is shown (viewport menus).
     pub radial: bool,
+    /// The ring was opened by a pen button set to the radial menu: it stays a ring with the
+    /// preference off (`pen_jobs`).
+    pub(crate) pen_radial: bool,
     /// `ui.menu` asked to open at a point once the pointer got there.
     pending: Option<(Pos2, Target)>,
     /// An inline rename in progress.
@@ -3687,7 +3690,8 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
 }
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
-    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu;
+    app.menu.pen_radial = target == Target::Viewport && app.pen_jobs.radial();
+    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu || app.menu.pen_radial;
     app.menu.target = target;
     app.menu.opener = None;
     app.menu.shown = false;
@@ -3765,6 +3769,7 @@ pub fn open_from(app: &SolveApp, opener: Rect, target: &Target) -> bool {
 
 pub fn close(app: &mut SolveApp) {
     app.viewport.context_menu = None;
+    app.menu.pen_radial = false;
     app.menu.ink_sketch = None;
     app.menu.opener = None;
     app.menu.window = None;
@@ -3953,7 +3958,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.menu.pending = None;
         if target == Target::Viewport { open(app, at, crate::tool_modifiers::Held::default()) } else { open_for(app, at, target) }
     }
-    let marking = app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
+    // A pen button set to the radial menu opens it whatever the preference (`pen_jobs`).
+    let marking = (app.preferences.radial_context_menu || app.pen_jobs.radial()) && !crate::mouse_gesture::active(app);
     let can_start = app.tool.is_none()
         && app.dialog.is_none()
         && app.preferences.nav != crate::prefs::OPENSCAD_NAV
@@ -3962,7 +3968,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(at) = Menu::marking_trigger(ctx, egui::Id::unique("sc_context_menu"), marking, can_start) {
         open(app, at, crate::tool_modifiers::Held::from_modifiers(ctx.input(|input| input.modifiers)));
     }
-    if !marking {
+    if !marking && !app.menu.pen_radial {
         app.menu.radial = false;
     }
     show_rename(app, ctx);

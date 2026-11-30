@@ -94,6 +94,11 @@ macro_rules! navigation_preferences {
             pan_reverse_x: bool = false, PAGE_NAVIGATION => check("ui.reverse_horizontal_pan_direction", "Horizontal two-finger scrolling and the thumb wheel pan the other way");
             /// Vertical trackpad scrolling pans the view the other way (#5240).
             pan_reverse_y: bool = false, PAGE_NAVIGATION => check("ui.reverse_vertical_pan_direction", "Vertical two-finger scrolling pans the other way");
+            /// What the pen's buttons, its eraser and its actions do (`pen_jobs`, #24021), by input,
+            /// once the user has set any. An input left out is as the platform reports it (a browser
+            /// makes the barrel a right-click), so the empty default changes nothing.
+            #[serde(deserialize_with = "crate::pen_jobs::jobs_that_read")]
+            pen_buttons: std::collections::BTreeMap<crate::pen_jobs::PenInput, crate::pen_jobs::PenJob> = Default::default(), PAGE_NAVIGATION;
             /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding
             /// still applies when no rotation can start.
             prefer_option_drag_rotation: bool = false, PAGE_NAVIGATION => check_tr("nav.prefer_option_drag_rotation.label");

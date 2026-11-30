@@ -13,6 +13,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             Some(crate::settings_profiles::tag),
         );
         mouse(app, ui, t);
+        pen(app, ui, t);
         orbit(app, ui, t);
         wheel(app, ui, t);
         view(app, ui, t);
@@ -168,6 +169,85 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         button_rows(app, ui);
         crate::mouse_gesture::nav_rows(app, ui, t);
     });
+}
+
+/// The pen's buttons, its eraser and its actions, each with a job (`pen_jobs`), as a 3D mouse's
+/// buttons get theirs. An action's row shows once the pen has sent one, or one has a job.
+fn pen(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
+    use crate::pen_jobs::{PenInput, PenJob};
+    ui_kit::settings_section(ui, "pen_buttons", tr!(app, "prefs.pen.heading"), |ui| {
+        let inputs: Vec<PenInput> = PenInput::ALL
+            .into_iter()
+            .filter(|input| !input.is_action() || app.pen_jobs.actions_seen || app.preferences.pen_buttons.contains_key(input))
+            .collect();
+        let labels: Vec<&str> = inputs.iter().map(|input| pen_input_label(*input)).collect();
+        let width = labels.iter().map(|label| ui_kit::ContentWidth::label(ui, label)).fold(0.0, f32::max);
+        ui_kit::settings_form(ui, width, |ui| {
+            hint_under_controls(ui, tr!("prefs.pen.hint"), "pen_buttons");
+            for (input, label) in inputs.into_iter().zip(labels) {
+                let key = pen_key(input);
+                let current = crate::pen_jobs::job(app, input);
+                ui_kit::row(ui, label, |ui| {
+                    ui_kit::settings_control_width(ui, t.space_24 * 9.0 + t.space_4, |ui| {
+                        let response = ui_kit::dropdown_menu(ui, format!("pref_pen_{key}"), pen_job_label(input, current), |ui| {
+                            if ui_kit::list_picker(ui, "pen_default", pen_job_label(input, None), current.is_none()).clicked() {
+                                app.preferences.pen_buttons.remove(&input);
+                            }
+                            for &job in PenJob::for_input(input) {
+                                if ui_kit::list_picker(ui, &format!("pen_{}", pen_key(job)), pen_job_label(input, Some(job)), current == Some(job))
+                                    .clicked()
+                                {
+                                    app.preferences.pen_buttons.insert(input, job);
+                                }
+                            }
+                        });
+                        crate::scenario::publish_target(&format!("prefs:pen:{key}"), response.rect);
+                    });
+                });
+            }
+            if !app.preferences.pen_buttons.is_empty() {
+                ui_kit::row(ui, "", |ui| {
+                    if ui_kit::button(ui, tr!("prefs.pen.reset"), ui_kit::Button::Normal).clicked() {
+                        app.preferences.pen_buttons.clear();
+                    }
+                });
+            }
+        });
+    });
+}
+
+/// An input's or a job's saved name (`barrel`, `tool_ring`), for the handles of its controls.
+fn pen_key(value: impl serde::Serialize) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+fn pen_input_label(input: crate::pen_jobs::PenInput) -> &'static str {
+    use crate::pen_jobs::PenInput;
+    match input {
+        PenInput::Barrel => tr!("prefs.pen.barrel"),
+        PenInput::Side => tr!("prefs.pen.side"),
+        PenInput::Eraser => tr!("prefs.pen.eraser"),
+        PenInput::Aux1 => tr!("prefs.pen.aux1"),
+        PenInput::Aux2 => tr!("prefs.pen.aux2"),
+    }
+}
+
+/// What a job is called in its picker. No job on a button is what the platform makes of it; an
+/// action has nothing to fall back on.
+fn pen_job_label(input: crate::pen_jobs::PenInput, job: Option<crate::pen_jobs::PenJob>) -> &'static str {
+    use crate::pen_jobs::PenJob;
+    match job {
+        None if input.is_action() => tr!("ui.3d_mouse_button_nothing"),
+        None => tr!("prefs.pen.as_system"),
+        Some(PenJob::ContextMenu) => tr!("prefs.pen.job_context_menu"),
+        Some(PenJob::ToolRing) => tr!("prefs.pen.job_tool_ring"),
+        Some(PenJob::RadialMenu) => tr!("ui.radial_context_menu"),
+        Some(PenJob::Navigate) => tr!("prefs.pen.job_navigate"),
+        Some(PenJob::Undo) => tr!("ui.undo"),
+        Some(PenJob::Escape) => tr!("prefs.pen.job_escape"),
+        Some(PenJob::LastTool) => tr!("prefs.pen.job_last_tool"),
+        Some(PenJob::Nothing) => tr!("ui.3d_mouse_button_nothing"),
+    }
 }
 
 fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {

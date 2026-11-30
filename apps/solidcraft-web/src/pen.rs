@@ -715,4 +715,105 @@ mod tests {
             assert!(s.twist.is_none_or(|t| (0.0..=std::f32::consts::TAU).contains(&t)));
         }
     }
+
+    /// The Linux recordings replayed into the app with pen jobs set, a frame per event as eframe
+    /// and this backend hand them over: the laptop pen's barrel held through strokes and hovers,
+    /// and its eraser touching twice in each.
+    mod jobs_from_recordings {
+        use super::*;
+        use serde_json::json;
+        use solidcraft_ui_egui::pen_jobs::{PenInput, PenJob};
+        use solidcraft_ui_egui::scenario::Harness;
+
+        /// A recording's events, fitted into `view`.
+        fn events(recording: &str, view: egui::Rect) -> Vec<RawPointerEvent> {
+            let mut all: Vec<RawPointerEvent> = recording.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            let (mut lo, mut hi) = (Pos2::new(f32::MAX, f32::MAX), Pos2::new(f32::MIN, f32::MIN));
+            for e in &all {
+                lo = lo.min(Pos2::new(e.x, e.y));
+                hi = hi.max(Pos2::new(e.x, e.y));
+            }
+            let size = (hi - lo).max(egui::vec2(1.0, 1.0));
+            let scale = (0.85 * view.width() / size.x).min(0.85 * view.height() / size.y);
+            let middle = lo + size / 2.0;
+            for e in &mut all {
+                let p = view.center() + (Pos2::new(e.x, e.y) - middle) * scale;
+                (e.x, e.y) = (p.x, p.y);
+            }
+            all
+        }
+
+        /// What eframe makes of a pen's pointer event on Linux: the tip's press is the primary
+        /// button, the barrel's alone (hovering) the middle one, and the eraser's none.
+        fn egui_events(e: &RawPointerEvent, pressed: &mut Option<PointerButton>) -> Vec<Event> {
+            let pos = Pos2::new(e.x, e.y);
+            let button = |button, pressed| Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+            match e.kind {
+                RawKind::Down if pressed.is_none() && (e.buttons == TIP || e.buttons == SIDE) => {
+                    let b = if e.buttons == TIP { PointerButton::Primary } else { PointerButton::Middle };
+                    *pressed = Some(b);
+                    vec![button(b, true)]
+                }
+                RawKind::Up if pressed.is_some() => pressed.take().map(|b| vec![button(b, false)]).unwrap_or_default(),
+                RawKind::Move | RawKind::Down | RawKind::Up => vec![Event::PointerMoved(pos)],
+                RawKind::Leave | RawKind::Lost | RawKind::Cancel => vec![Event::PointerGone],
+            }
+        }
+
+        /// Replay `recording` into `h`; returns how many times the eraser touched.
+        fn replay(h: &mut Harness, recording: &str, linux: bool) -> usize {
+            let all = events(recording, h.app.viewport.rect.unwrap());
+            let mut mapper = Mapper { linux, ..Default::default() };
+            let (mut pressed, mut erasers) = (None, 0);
+            for e in &all {
+                let mut frame = PenFrame::default();
+                mapper.map(e, &mut frame);
+                erasers += frame.samples.iter().filter(|s| s.phase == PenPhase::Down && s.tool == PenTool::Eraser).count();
+                let made = egui_events(e, &mut pressed);
+                frame.claim_release(&made);
+                h.frame_with_pen(made, frame);
+            }
+            h.frames(4);
+            erasers
+        }
+
+        /// Four boxes in view, so there is something to undo.
+        fn boxes() -> Harness {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            for k in 0..4 {
+                h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20 * k, 0, 0]})).unwrap();
+            }
+            h.app.animate_fit_all();
+            h.frames(30);
+            h
+        }
+
+        fn view(h: &Harness) -> (f64, f64) {
+            (h.app.cam.yaw, h.app.cam.pitch)
+        }
+
+        /// With no job set the recordings leave the view's direction and the design alone;
+        /// with the barrel set to navigate they turn the view; with the eraser set to Undo each
+        /// eraser touch undoes one step.
+        #[test]
+        fn recorded_sessions_do_their_jobs() {
+            for (name, recording, _, linux) in RECORDINGS.iter().skip(1).filter(|r| r.3) {
+                let mut h = boxes();
+                let (before, features) = (view(&h), h.app.session.doc.features.len());
+                replay(&mut h, recording, *linux);
+                assert_eq!(view(&h), before, "{name}: no job, no turn");
+                assert_eq!(h.app.session.doc.features.len(), features, "{name}: no job, no undo");
+
+                let mut h = boxes();
+                h.app.preferences.pen_buttons.insert(PenInput::Barrel, PenJob::Navigate);
+                h.app.preferences.pen_buttons.insert(PenInput::Eraser, PenJob::Undo);
+                let before = view(&h);
+                let erasers = replay(&mut h, recording, *linux);
+                assert_ne!(view(&h), before, "{name}: the barrel held turned the view");
+                assert!(erasers > 0, "{name}: the recording has the eraser");
+                assert_eq!(h.app.session.doc.features.len(), features - erasers.min(features), "{name}: one undo per eraser touch");
+            }
+        }
+    }
 }

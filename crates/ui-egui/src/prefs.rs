@@ -12458,6 +12458,29 @@ mod tests {
         assert!(crate::scenario::rect_of("dialog:table:space_mouse_buttons:viewport").is_some());
     }
 
+    /// Preferences › Navigation › Pen: a button's job is picked from its list and restored with
+    /// one button; the actions' rows wait until the pen has sent an action.
+    #[test]
+    fn pen_buttons_are_picked_and_restored_on_the_navigation_page() {
+        use crate::pen_jobs::{PenInput, PenJob};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", json!({"language":"en","open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:pen:barrel");
+        h.step(&json!({"click":{"handle":"dialog:list:pen_tool_ring"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.preferences.pen_buttons, [(PenInput::Barrel, PenJob::ToolRing)].into());
+        assert!(crate::scenario::rect_of("prefs:pen:eraser").is_some());
+        assert!(crate::scenario::rect_of("prefs:pen:aux1").is_none(), "no action heard yet");
+        h.app.pen_jobs.actions_seen = true;
+        h.frames(4);
+        assert!(crate::scenario::rect_of("prefs:pen:aux1").is_some());
+        let reset = solidcraft_ui_text::Locale::for_language("en").text("prefs.pen.reset").to_owned();
+        scroll_to_and_click(&mut h, &format!("dialog:button::{reset}"));
+        assert!(h.app.preferences.pen_buttons.is_empty(), "back to what the system reports");
+    }
+
     #[test]
     fn navigation_dropdown_escape_retains_live_edits_then_cancels_the_snapshot() {
         for theme in ["light", "dark"] {

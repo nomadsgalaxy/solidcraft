@@ -298,6 +298,7 @@ pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
 pub mod pen;
+pub mod pen_jobs;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -1191,6 +1192,8 @@ pub struct SolveApp {
     pub(crate) pen: pen::PenFrame,
     /// The pen-tip release of a held click.
     held_pen_release: Option<egui::Pos2>,
+    /// What the pen's inputs with a job are doing (`pen_jobs`).
+    pub(crate) pen_jobs: pen_jobs::State,
     /// What the app was last used with ([`SolveApp::last_input`]).
     last_input: pen::InputKind,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
@@ -1517,6 +1520,7 @@ impl SolveApp {
             control_click: control_click::ControlClick::default(),
             pen: pen::PenFrame::default(),
             held_pen_release: None,
+            pen_jobs: pen_jobs::State::default(),
             last_input: pen::InputKind::default(),
             synthetic_press: false,
             control_rx: None,
@@ -5259,10 +5263,11 @@ impl SolveApp {
         self.input_hook(raw, pen::PenFrame::default());
     }
 
-    /// Process a frame with what the platform's pen backend says about it (`pen`): Pencil mode
-    /// first keeps a finger in the view from clicking there.
+    /// Process a frame with what the platform's pen backend says about it (`pen`): the pen's
+    /// inputs with a job do it first, then Pencil mode keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut pen: pen::PenFrame) {
         pen.sanitize();
+        pen_jobs::apply(self, ctx, raw, &pen);
         pencil::filter(self, ctx, raw, &pen);
         self.input_hook(raw, pen);
     }

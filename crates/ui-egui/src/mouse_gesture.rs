@@ -256,9 +256,10 @@ impl Config {
     }
 }
 
-/// Gestures are on and the mouse mode allows them.
+/// Gestures are on and the mouse mode allows them, or a pen button set to the tool ring holds
+/// the right button (`pen_jobs`), whatever the preferences.
 pub(crate) fn active(app: &SolveApp) -> bool {
-    app.preferences.mouse_gestures.enabled && app.preferences.nav == MOUSE_MODE
+    app.preferences.mouse_gestures.enabled && app.preferences.nav == MOUSE_MODE || app.pen_jobs.ring()
 }
 
 /// The ring's tools in `studio` as menu items, unknown ids dropped.
