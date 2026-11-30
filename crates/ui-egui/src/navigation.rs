@@ -1275,6 +1275,12 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         })
         .filter(|m| allowed(*m));
     let mode = if touch.active { touch.mode } else { mode };
+    // Pencil mode: the pen moved with its barrel button held turns the view (`pencil`).
+    let barrel = app.viewport.fingers.barrel_orbit;
+    if barrel != egui::Vec2::ZERO && caps.orbit && app.preferences.pencil_mode {
+        app.cancel_view_animation();
+        orbit(app, rect, f64::from(barrel.x), f64::from(barrel.y), None);
+    }
     if touch.active {
         if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
             app.cancel_view_animation();

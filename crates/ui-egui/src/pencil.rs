@@ -16,7 +16,9 @@
 //!   box from where it was held, and one held and lifted without moving opens Select Other
 //!   there (no tool running);
 //! - a finger double-tap on a planar face selects the face and starts a sketch on it
-//!   ([`finger_double_tap`]).
+//!   ([`finger_double_tap`]);
+//! - the pen moved with its barrel button held turns the view, hovering or touching; a barrel
+//!   press that doesn't move is a right-click, as without Pencil mode.
 //!
 //! The platform says what a contact is, through the pen model ([`PenFrame`]): the web app's
 //! pointer listeners see `pointerType` before eframe does. eframe runs a frame on `pointerdown`,
@@ -114,6 +116,11 @@ pub(crate) struct Fingers {
     area: bool,
     /// A held finger lifted without moving: the viewport opens Select Other there.
     pub(crate) select_other: Option<Pos2>,
+    /// The pen's barrel button is held: where it was pressed, where the pen is, and whether it
+    /// has moved far enough to turn the view.
+    barrel: Option<(Pos2, Pos2, bool)>,
+    /// How far the pen moved with the barrel held in this frame: the view turns by it.
+    pub(crate) barrel_orbit: egui::Vec2,
 }
 
 /// Whether `p` is on the open view: inside it, not under a panel or a window over it, and not on
@@ -141,6 +148,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     }
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
     app.viewport.fingers.tapped = None;
+    barrel_turn(&mut app.viewport.fingers, raw, pen);
     let mut tapped = None;
     if let Some(p) = finger_down
         && in_view(app, ctx, p)
@@ -309,6 +317,49 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     }
     if let Some(taken) = taken {
         raw.events.retain(|e| !matches!(e, Event::Touch { id, phase, .. } if *id == taken && *phase != TouchPhase::Cancel));
+    }
+}
+
+/// The pen moved with its barrel button held turns the view: its motion goes to `barrel_orbit`,
+/// and the secondary and middle presses the platform makes of the button leave the frame (a
+/// browser on Linux reports the barrel as the middle button). A barrel press that ends without
+/// moving is a right-click where it was pressed.
+fn barrel_turn(fingers: &mut Fingers, raw: &mut RawInput, pen: &PenFrame) {
+    fingers.barrel_orbit = egui::Vec2::ZERO;
+    let mut click = None;
+    let mut heard = fingers.barrel.is_some();
+    for s in &pen.samples {
+        let held = s.buttons.barrel && !matches!(s.phase, crate::pen::PenPhase::Leave | crate::pen::PenPhase::Cancel);
+        match (fingers.barrel.as_mut(), held) {
+            (Some((from, at, moved)), true) => {
+                *moved |= s.pos.distance(*from) > TAP_SLOP;
+                if *moved {
+                    fingers.barrel_orbit += s.pos - *at;
+                }
+                *at = s.pos;
+            }
+            (None, true) => {
+                fingers.barrel = Some((s.pos, s.pos, false));
+                heard = true;
+            }
+            (Some((from, _, moved)), false) => {
+                if !*moved && s.phase != crate::pen::PenPhase::Cancel {
+                    click = Some(*from);
+                }
+                fingers.barrel = None;
+            }
+            (None, false) => {}
+        }
+    }
+    if !fingers.barrel_orbit.is_finite() {
+        fingers.barrel_orbit = egui::Vec2::ZERO;
+    }
+    if heard {
+        raw.events.retain(|e| !matches!(e, Event::PointerButton { button: PointerButton::Secondary | PointerButton::Middle, .. }));
+    }
+    if let Some(at) = click {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+        raw.events.extend([Event::PointerMoved(at), button(true), button(false)]);
     }
 }
 
