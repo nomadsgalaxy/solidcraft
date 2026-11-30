@@ -5,10 +5,13 @@
 //!   clears the selection (`viewport::show`, `pen_select`);
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
-//! - a finger that goes down in the open view never clicks there: the press the browser makes
+//! - a finger that goes down in the open view never presses there: the press the browser makes
 //!   for it is taken out of the frame ([`filter`]), and the touch itself is left for navigation
-//!   (touchscreen orbit, pan and pinch read the touch events, not the press). A finger on a
-//!   panel, a window, a button over the view or the view's axes still clicks as usual;
+//!   (touchscreen orbit, pan and pinch read the touch events, not the press), with or without a
+//!   tool running. A finger on a panel, a window, a button over the view or the view's axes
+//!   still clicks as usual;
+//! - a finger tap in the view, with no tool running, selects as a pen tap does: one click where
+//!   the finger lifted;
 //! - a finger double-tap on a planar face selects the face and starts a sketch on it
 //!   ([`finger_double_tap`]).
 //!
@@ -75,6 +78,9 @@ pub(crate) struct Fingers {
     last_tap: Option<(Pos2, f64)>,
     /// A finger double-tap in the view, for the viewport to act on.
     pub(crate) double_tap: Option<Pos2>,
+    /// Where a finger tap in the view clicked this frame: the viewport takes the click as a pen
+    /// tap's.
+    pub(crate) tapped: Option<Pos2>,
     /// Touches that are a pen's, not a finger's: they are left out of the frame.
     pens: Vec<egui::TouchId>,
 }
@@ -103,6 +109,8 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         return;
     }
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    app.viewport.fingers.tapped = None;
+    let mut tapped = None;
     if let Some(p) = finger_down
         && in_view(app, ctx, p)
     {
@@ -178,7 +186,10 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 if tap {
                     match fingers.last_tap.take() {
                         Some((at, when)) if now - when <= DOUBLE_TAP_TIME && end.distance(at) <= DOUBLE_TAP_SLOP => fingers.double_tap = Some(end),
-                        _ => fingers.last_tap = Some((end, now)),
+                        _ => {
+                            fingers.last_tap = Some((end, now));
+                            tapped = Some(end);
+                        }
                     }
                 } else {
                     // A drag, a hold or a gesture between two taps: they are not a double-tap.
@@ -208,6 +219,14 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     }
     // The last finger has lifted (its release was just taken out), or a finger reported down
     // never sent its touch events: presses are the pointer's again.
+    // A finger tap selects: one click where it lifted, before the pointer goes, as a mouse's.
+    // Not while a tool runs: there the pen draws and fingers only move the view.
+    if let Some(at) = tapped.filter(|_| app.tool.is_none()) {
+        let i = raw.events.iter().position(|e| matches!(e, Event::PointerGone)).unwrap_or(raw.events.len());
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        raw.events.splice(i..i, [Event::PointerMoved(at), button(true), button(false)]);
+        fingers.tapped = Some(at);
+    }
     let lifted =
         fingers.contacts.is_empty() && raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End | TouchPhase::Cancel, .. }));
     let orphaned = fingers.contacts.is_empty() && now - fingers.held_since > ORPHAN_TIME;

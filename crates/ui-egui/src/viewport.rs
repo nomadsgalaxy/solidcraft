@@ -9917,7 +9917,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(p) = hover.filter(|_| inside) {
         let pen_select =
-            app.preferences.pencil_mode && resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen.pen_release, p);
+            app.preferences.pencil_mode
+                && resp.clicked_by(egui::PointerButton::Primary)
+                && (crate::pencil::is_pen_release(app.pen.pen_release, p) || crate::pencil::is_pen_release(app.viewport.fingers.tapped, p));
         if app.tool.is_some() && !freehand {
             crate::tools::on_hover(app, &proj, p, mods.shift);
         }
@@ -13129,16 +13131,17 @@ mod tests {
         h.frame_with(vec![button(false), egui::Event::PointerGone, touch(egui::TouchPhase::End)]);
     }
 
-    /// Pencil mode: a finger tap in the view selects nothing (fingers move the view); with the
-    /// preference off it selects as a click does, as before.
+    /// Pencil mode: a finger tap in the view selects as a pen tap does (one click, no sketch);
+    /// with the preference off it selects as a click does, as before.
     #[test]
-    fn pencil_mode_finger_taps_in_the_view_do_not_select() {
+    fn pencil_mode_finger_taps_in_the_view_select() {
         let mut h = pencil_box();
         let top = screen(&mut h, [5.0, 5.0, 10.0]);
         finger_tap(&mut h, top, 1);
         h.frames(30);
-        assert!(!h.app.session.has_selection(), "{:?}", h.app.session.selection);
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
         assert!(h.app.session.active_sketch.is_none());
+        h.app.run("select.clear", json!({})).unwrap();
 
         h.app.preferences.pencil_mode = false;
         finger_tap(&mut h, top, 2);
