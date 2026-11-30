@@ -1964,6 +1964,18 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
 }
 
 /// The distance from `p` to the segment from `a` to `b` on screen.
+/// `r`, or `r` dragged from a press that landed on it (`hit`) this frame and nothing took. A finger
+/// or a pen that can't hover first shows where it is with its press, and egui's hit test runs on
+/// last frame's rects, so a handle placed where the pointer is (the arrow's stem) misses it.
+fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
+    let fresh = ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down());
+    if !hit || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() {
+        return r;
+    }
+    ui.ctx().set_dragged_id(r.id);
+    ui.ctx().read_response(r.id).unwrap_or(r)
+}
+
 fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
     let t = if v.length_sq() > 0.0 { ((p - a).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
@@ -2197,7 +2209,7 @@ fn drag_arrow_to(
     } else {
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
-    let r = ui.interact(area, id, egui::Sense::DRAG);
+    let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some());
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     // How far along the arrow the press was short of its end: the drag keeps that gap.
     let grab = id.with("stem grab");

@@ -640,6 +640,31 @@ fn the_extrude_arrow_drags_from_its_stem() {
     assert!((bounds.max.z - 15.0).abs() < 1e-7, "{bounds:?}");
 }
 
+/// A finger, or a pen that can't hover, drags the arrow from its stem too (#14565): its press is
+/// the first the view hears of it, with no hover before it to put the stem's grab under it.
+#[test]
+fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
+    let mut h = make(json!({"distance":10}));
+    open(&mut h);
+    let screen = |h: &Harness, at: Value| {
+        let p = h.at(&at).unwrap();
+        egui::pos2(p[0] as f32, p[1] as f32)
+    };
+    let (from, to) = (screen(&h, on_arrow(&h, 4.0)), screen(&h, on_arrow(&h, 9.0)));
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.frames(2);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.app.synthetic.push(button(from, true));
+    h.frame();
+    for k in 1..=4 {
+        h.app.synthetic.push(egui::Event::PointerMoved(from.lerp(to, k as f32 / 4.0)));
+        h.frame();
+    }
+    h.app.synthetic.extend([button(to, false), egui::Event::PointerGone]);
+    h.frames(2);
+    assert!((dialog_distance(&h) - 15.0).abs() < 0.6, "{}", dialog_distance(&h));
+}
+
 /// A click on the arrow's stem is the arrow's (#1740): a new extrude of a square sketched on a
 /// block keeps its profile picked and its distance. Before, the click went through to the square
 /// under the stem and unpicked it.
