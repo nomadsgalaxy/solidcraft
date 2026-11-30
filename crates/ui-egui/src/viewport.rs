@@ -10079,6 +10079,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 }
                                 picked => picked,
                             };
+                            // A pen or finger tap on what is already selected opens the menu
+                            // for it, as a right-click would: a pen or a finger has none.
+                            let tap_on_selected = pen_select
+                                && !resp.double_clicked()
+                                && app.tool.is_none()
+                                && app.dialog.is_none()
+                                && picked.as_ref().is_some_and(|(_, sel)| app.session.selection.contains(sel));
                             // A pen tap on geometry toggles it. A tap on empty space clears.
                             let (add, allow_toggle) = if pen_select { (picked.is_some(), true) } else { (add, allow_toggle) };
                             // Not the first click of a double-click on a shown dimension's value.
@@ -10086,7 +10093,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 app.viewport.edit_dimensions = None;
                             }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
-                            select(app, sel.clone(), add, allow_toggle);
+                            if tap_on_selected {
+                                crate::context_menu::open(app, p, held_mods);
+                            } else {
+                                select(app, sel.clone(), add, allow_toggle);
+                            }
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
                             }
@@ -13074,9 +13085,9 @@ mod tests {
         tap(&mut h, a, true, Modifiers::NONE);
         assert_eq!(h.app.session.selection.len(), 2);
         tap(&mut h, a, true, Modifiers::NONE);
-        assert_eq!(h.app.session.selection, only_b, "a repeated tap removes only the tapped line");
-        tap(&mut h, a, true, Modifiers::NONE);
-        assert_eq!(h.app.session.selection.len(), 2);
+        assert_eq!(h.app.session.selection.len(), 2, "a repeated tap keeps the selection");
+        assert!(h.app.viewport.context_menu.is_some(), "and opens the menu for it");
+        crate::context_menu::close(&mut h.app);
         tap(&mut h, empty, true, Modifiers::NONE);
         assert!(!h.app.session.has_selection());
 
