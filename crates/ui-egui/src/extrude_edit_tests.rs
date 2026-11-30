@@ -646,11 +646,12 @@ fn the_extrude_arrow_drags_from_its_stem() {
 fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     let mut h = make(json!({"distance":10}));
     open(&mut h);
-    let screen = |h: &Harness, at: Value| {
+    let screen = |h: &mut Harness, at: Value| {
         let p = h.at(&at).unwrap();
         egui::pos2(p[0] as f32, p[1] as f32)
     };
-    let (from, to) = (screen(&h, on_arrow(&h, 4.0)), screen(&h, on_arrow(&h, 9.0)));
+    let (four, nine) = (on_arrow(&h, 4.0), on_arrow(&h, 9.0));
+    let (from, to) = (screen(&mut h, four), screen(&mut h, nine));
     h.app.synthetic.push(egui::Event::PointerGone);
     h.frames(2);
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
