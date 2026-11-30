@@ -296,6 +296,8 @@ pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
 pub mod pen;
+#[cfg(test)]
+mod pen_preview_tests;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -449,6 +451,7 @@ pub mod tool_modifiers;
 pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
+mod touch_keyboard;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
@@ -1188,6 +1191,9 @@ pub struct SolveApp {
     held_pen_release: Option<egui::Pos2>,
     /// What the app was last used with ([`SolveApp::last_input`]).
     last_input: pen::InputKind,
+    /// The focused text field the user tapped with a pen or a finger: it may bring up the
+    /// on-screen keyboard (`touch_keyboard`).
+    pub(crate) keyboard_for: Option<egui::Id>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1512,6 +1518,7 @@ impl SolveApp {
             pen: pen::PenFrame::default(),
             held_pen_release: None,
             last_input: pen::InputKind::default(),
+            keyboard_for: None,
             synthetic_press: false,
             control_rx: None,
             control_switch: Default::default(),
@@ -5452,6 +5459,7 @@ impl SolveApp {
         documents::sync_views(self);
         documents::sync_window_title(self, ui.ctx());
         plugin_events::tick(self, ui.ctx());
+        touch_keyboard::hold(self, ui.ctx());
         self.view_windows.opening_host(opening_host);
     }
 
