@@ -2918,6 +2918,16 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     true
 }
 
+/// The Finish button: Esc until the tool is down, so one press ends what is being drawn, keeps it
+/// as Esc keeps it, and leaves the tool. Capped in case a tool's Esc never puts it down.
+pub(crate) fn finish_tool(app: &mut SolveApp) {
+    for _ in 0..4 {
+        if app.tool.is_none() || !cancel_unfinished(app) {
+            break;
+        }
+    }
+}
+
 /// Global keyboard shortcuts (when no text field has focus).
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));

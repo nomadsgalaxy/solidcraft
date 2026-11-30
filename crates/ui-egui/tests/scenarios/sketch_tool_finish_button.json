@@ -1,0 +1,17 @@
+[
+ {"note": "#15006: the Sketch Palette's Finish button ends the running tool for a pen or a finger that has neither Esc nor a right-click. One press ends the Line tool's chain, keeps the line and puts the tool down, and the button goes with it."},
+ {"start": "sketch.create"},
+ {"click": {"plane": "XY"}},
+ {"expect": {"sketching": true}},
+ {"start": "sketch.line"},
+ {"click": {"sketch": [0, 0]}},
+ {"click": {"sketch": [30, 10]}},
+ {"expect": {"tool": "sketch.line", "sketch_curves": {"own": 1}, "shown_handles": ["sketch_palette:finish_tool"]}},
+ {"click": {"handle": "sketch_palette:finish_tool"}},
+ {"frames": 2},
+ {"expect": {"tool": null, "sketching": true, "sketch_curves": {"own": 1}, "hidden_handles": ["sketch_palette:finish_tool"], "errors": 0}},
+ {"start": "sketch.circle.center"},
+ {"click": {"handle": "sketch_palette:finish_tool"}},
+ {"frames": 2},
+ {"expect": {"tool": null, "sketching": true, "sketch_curves": {"own": 1}, "errors": 0}}
+]
