@@ -715,4 +715,178 @@ mod tests {
             assert!(s.twist.is_none_or(|t| (0.0..=std::f32::consts::TAU).contains(&t)));
         }
     }
+
+    /// The recordings replayed into the app as eframe and this backend hand them over, a frame
+    /// per event: what the pen behaviours do with a real pen's timing, positions and quirks. The
+    /// laptop's pen hovers; the Shield's passive stylus is heard only while it touches.
+    mod into_the_app {
+        use super::*;
+        use serde_json::json;
+        use solidcraft_ui_egui::scenario::Harness;
+
+        /// A recording's events, its contacts' plain-tip strokes fitted into `view`.
+        fn events(recording: &str, view: egui::Rect) -> Vec<RawPointerEvent> {
+            let mut all: Vec<RawPointerEvent> = recording.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            let (mut lo, mut hi) = (Pos2::new(f32::MAX, f32::MAX), Pos2::new(f32::MIN, f32::MIN));
+            for e in &all {
+                lo = lo.min(Pos2::new(e.x, e.y));
+                hi = hi.max(Pos2::new(e.x, e.y));
+            }
+            let size = (hi - lo).max(egui::vec2(1.0, 1.0));
+            let scale = (0.85 * view.width() / size.x).min(0.85 * view.height() / size.y);
+            let middle = lo + size / 2.0;
+            for e in &mut all {
+                let p = view.center() + (Pos2::new(e.x, e.y) - middle) * scale;
+                (e.x, e.y) = (p.x, p.y);
+            }
+            all
+        }
+
+        /// What eframe makes of a pen's pointer event: a move, or the primary press and release
+        /// of the bare tip (a button or the eraser is another button, left out here). A pen that
+        /// can't hover is gone once it lifts.
+        fn egui_events(e: &RawPointerEvent, pressed: &mut bool, hover: bool) -> Vec<Event> {
+            let pos = Pos2::new(e.x, e.y);
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            match e.kind {
+                RawKind::Down if e.buttons == TIP => {
+                    *pressed = true;
+                    vec![button(true)]
+                }
+                RawKind::Up if *pressed => {
+                    *pressed = false;
+                    if hover { vec![button(false)] } else { vec![button(false), Event::PointerGone] }
+                }
+                RawKind::Move | RawKind::Down | RawKind::Up => vec![Event::PointerMoved(pos)],
+                RawKind::Leave | RawKind::Lost | RawKind::Cancel => vec![Event::PointerGone],
+            }
+        }
+
+        /// Replay `events` into `h`, calling `each` after every lift with the stroke's ends.
+        fn replay(h: &mut Harness, events: &[RawPointerEvent], linux: bool, mut each: impl FnMut(&mut Harness, Pos2, Pos2)) {
+            let mut mapper = Mapper { linux, ..Default::default() };
+            let (mut pressed, mut down) = (false, None);
+            for e in events {
+                let mut frame = PenFrame::default();
+                mapper.map(e, &mut frame);
+                let hover = frame.caps.hover;
+                let made = egui_events(e, &mut pressed, hover);
+                frame.claim_release(&made);
+                let pos = Pos2::new(e.x, e.y);
+                let lift = e.kind == RawKind::Up && made.iter().any(|m| matches!(m, Event::PointerButton { pressed: false, .. }));
+                if made.iter().any(|m| matches!(m, Event::PointerButton { pressed: true, .. })) {
+                    down = Some(pos);
+                }
+                h.frame_with_pen(made, frame);
+                if lift && let Some(from) = down.take() {
+                    h.frames(2);
+                    each(h, from, pos);
+                }
+            }
+        }
+
+        fn curves(h: &Harness) -> usize {
+            let Some(sketch) = h.app.session.active_sketch else { return 0 };
+            h.app.session.world_state().ok().and_then(|w| w.sketch(sketch).map(|ss| ss.sketch.curves.len())).unwrap_or(0)
+        }
+
+        fn open_points(h: &Harness) -> usize {
+            h.app.tool.as_ref().map_or(0, |t| t.pts.len())
+        }
+
+        /// Each recording drives the Line tool in Pencil mode: every stroke of the bare tip that
+        /// starts with no line under way and ends well clear of where it started draws one line,
+        /// and lifting the pen leaves no chain open.
+        #[test]
+        fn recorded_strokes_draw_a_line_each() {
+            for (name, recording, _, linux) in RECORDINGS.iter().skip(1) {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+                h.frames(4);
+                h.app.preferences.pencil_mode = true;
+                h.app.start("sketch.line");
+                h.frames(4);
+                let view = h.app.viewport.rect.unwrap();
+                let all = events(recording, view);
+                let mut checked = 0;
+                let mut before = (0, 0);
+                let mut lines = Vec::new();
+                replay(&mut h, &all, *linux, |h, from, to| {
+                    let (curves_before, open_before) = before;
+                    if open_before == 0 && from.distance(to) > 30.0 {
+                        checked += 1;
+                        lines.push((curves(h) == curves_before + 1, open_points(h) == 0, from, to));
+                    }
+                    before = (curves(h), open_points(h));
+                });
+                // A tap ends the chain or places a first point, so `before` also follows taps.
+                for (one_line, ended, from, to) in &lines {
+                    assert!(*one_line, "{name}: the stroke {from:?} → {to:?} draws one line");
+                    assert!(*ended, "{name}: lifting after {from:?} → {to:?} leaves no chain open");
+                }
+                assert!(checked >= 1, "{name}: no stroke checked");
+                assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.line"), "{name}");
+            }
+        }
+
+        /// The first long stroke of each recording, moved to start on the extrude arrow's stem,
+        /// drags the arrow: a pen without hover grabs the stem as a hovering one does.
+        #[test]
+        fn a_recorded_stroke_drags_the_arrow_by_its_stem() {
+            for (name, recording, _, linux) in RECORDINGS.iter().skip(1) {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+                h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+                h.app.run("sketch.finish", json!({})).unwrap();
+                h.app.run("solid.extrude", json!({"sketch": "Base", "distance": "10 mm", "name": "Depth", "body_name": "Main"})).unwrap();
+                h.frames(4);
+                h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Depth"}})).unwrap();
+                h.frames(8);
+                let distance = |h: &Harness| {
+                    let d = h.app.dialog.as_ref().unwrap();
+                    let solidcraft_ui_egui::dialogs::Kind::Extrude { distance, .. } = &d.kind else { panic!("extrude") };
+                    h.app.session.doc.eval(distance, solidcraft_engine::doc::expr::Kind::Length).unwrap()
+                };
+                let d = h.app.dialog.as_ref().unwrap();
+                let (base, normal) = solidcraft_ui_egui::canvas::anchor(&h.app, d).unwrap();
+                let p = base + normal.unwrap() * 4.0;
+                let [x, y] = h.at(&json!({"world": [p.x, p.y, p.z]})).unwrap();
+                let stem = Pos2::new(x as f32, y as f32);
+                // The recording's first contact long enough to be a drag, from Down to Up.
+                let all = events(recording, h.app.viewport.rect.unwrap());
+                let mut mapper = Mapper { linux: *linux, ..Default::default() };
+                let (mut start, mut stroke) = (None, Vec::new());
+                for (i, e) in all.iter().enumerate() {
+                    let mut frame = PenFrame::default();
+                    mapper.map(e, &mut frame);
+                    if frame.tip_press().is_some() {
+                        start = Some(i);
+                    }
+                    if let (Some(lift), Some(s)) = (frame.tip_lift(), start.take())
+                        && lift.distance(Pos2::new(all[s].x, all[s].y)) > 30.0
+                    {
+                        stroke = all[s..=i].to_vec();
+                        break;
+                    }
+                }
+                assert!(!stroke.is_empty(), "{name}: a stroke to drag with");
+                // Turned about its start to run along the arrow, and moved onto the stem.
+                let [tx, ty] = h.at(&json!({"handle": "arrow"})).unwrap();
+                let along = Pos2::new(tx as f32, ty as f32) - stem;
+                let (first, last) = (Pos2::new(stroke[0].x, stroke[0].y), stroke.last().map_or(stem, |e| Pos2::new(e.x, e.y)));
+                let turn = along.angle() - (last - first).angle();
+                let rot = egui::emath::Rot2::from_angle(turn);
+                for e in &mut stroke {
+                    let p = stem + rot * (Pos2::new(e.x, e.y) - first);
+                    (e.x, e.y) = (p.x, p.y);
+                }
+                let before = distance(&h);
+                replay(&mut h, &stroke, *linux, |_, _, _| {});
+                h.frames(4);
+                assert!((distance(&h) - before).abs() > 0.5, "{name}: the stroke from the stem dragged the arrow ({before} → {})", distance(&h));
+            }
+        }
+    }
 }

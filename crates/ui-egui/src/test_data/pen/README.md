@@ -40,3 +40,10 @@ is doing, and each run of hovers or moves between them as its phase and how many
 5. Add the pair to `RECORDINGS` in `apps/solidcraft-web/src/pen.rs`.
 
 A recording holds positions on the canvas and nothing of the design, the page or the machine.
+
+## Desktop recordings
+
+`wayland-kwin-elan2513.log` is the same HP laptop and pen in SolidCraft's desktop app on Plasma 6.8
+(KWin) through the Wayland tablet protocol, 2026-11-29: the `pen:` lines the test build of the
+Wayland pen branch logged (in, out, tip and barrel button, at physical pixels), and nothing else of
+the log. `pen_preview_tests.rs` replays its contacts as strokes.
