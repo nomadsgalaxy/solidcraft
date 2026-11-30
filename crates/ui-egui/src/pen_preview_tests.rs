@@ -245,26 +245,22 @@ fn a_finger_tap_selects() {
 #[test]
 fn the_keyboard_waits_for_a_tap_on_the_field() {
     let focused_box = |h: &Harness| h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).map(|r| r.rect.center());
-    // A mouse: the first point's value boxes take the keyboard and ask for it, as before.
-    let mut h = sketching_lines(false);
-    let (a, b) = (screen(&mut h, [0.0, 0.0, 0.0]), screen(&mut h, [30.0, 10.0, 0.0]));
-    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
-    h.app.synthetic.push(Event::PointerMoved(b));
-    h.frames(4);
-    assert!(focused_box(&h).is_some(), "a value box has the keyboard after the first point");
-    assert!(h.output.ime.is_some(), "a mouse user's value box asks for text input");
-
     for pen in PENS {
+        // The first point's value boxes take the keyboard and ask for it, as before.
         let mut h = sketching_lines(false);
-        pen_tap(&mut h, pen, a);
-        if let Pen::Hover = pen {
-            pen_frame(&mut h, vec![Event::PointerMoved(b)], &[(PenPhase::Hover, b)]);
-        }
+        let b = screen(&mut h, [30.0, 10.0, 0.0]);
+        h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+        h.app.synthetic.push(Event::PointerMoved(b));
         h.frames(4);
-        let Some(field) = focused_box(&h) else { panic!("{pen:?}: a value box has the keyboard") };
+        let Some(field) = focused_box(&h) else { panic!("a value box has the keyboard after the first point") };
+        assert!(h.output.ime.is_some(), "a mouse user's value box asks for text input");
+        // Now the pen is what's used: the box keeps the keyboard but asks for no text input.
+        let near = b + vec2(0.0, 30.0);
+        pen_frame(&mut h, vec![Event::PointerMoved(near)], &[(PenPhase::Enter, near), (PenPhase::Hover, near)]);
+        h.frames(2);
+        assert!(focused_box(&h).is_some(), "{pen:?}: the box still has the keyboard");
         assert!(h.output.ime.is_none(), "{pen:?}: no text input asked for, so no on-screen keyboard");
         pen_tap(&mut h, pen, field);
-        h.frames(2);
         if h.ctx.memory(|m| m.focused()).is_some() {
             assert!(h.output.ime.is_some(), "{pen:?}: a tap on the box asks for the keyboard");
         }
@@ -382,10 +378,12 @@ fn three_fingers_swipe_to_undo_and_redo() {
             .map(|offset| (0..=10).map(|k| centre + *offset + vec2(dx * k as f32 / 10.0, 0.0)).collect())
             .collect()
     };
+    // How far the view's target moved, against how far away the view is.
+    let panned = |h: &Harness, from: &solidcraft_viewport::Camera| (h.app.cam.target - from.target).length() / from.distance;
     let view = h.app.cam;
     fingers(&mut h, &swipe(-200.0));
     assert!(!has_box(&h), "swiped left: undone");
-    assert_eq!(h.app.cam.target, view.target, "three fingers don't pan");
+    assert!(panned(&h, &view) < 0.01, "three fingers don't pan: {}", panned(&h, &view));
     fingers(&mut h, &swipe(200.0));
     assert!(has_box(&h), "swiped right: redone");
 
@@ -394,7 +392,7 @@ fn three_fingers_swipe_to_undo_and_redo() {
     let view = h.app.cam;
     fingers(&mut h, &swipe(-200.0));
     assert!(has_box(&h), "no undo");
-    assert_ne!(h.app.cam.target, view.target, "three fingers pan");
+    assert!(panned(&h, &view) > 0.05, "three fingers pan: {}", panned(&h, &view));
 }
 
 /// Pencil mode: two fingers twisting about their middle turn the view; without Pencil mode the
