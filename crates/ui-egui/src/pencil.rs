@@ -28,6 +28,27 @@ use crate::pen::PenFrame;
 use crate::viewport::{Hit, Proj};
 use solidcraft_engine::Sel;
 
+/// A pen preview build (`SOLIDCRAFT_PEN_PREVIEW` set when it was built) turns Pencil mode on the
+/// first time a pen is used, and touchscreen navigation the first time a finger is, rather than
+/// waiting for Preferences.
+pub(crate) const PREVIEW: bool = option_env!("SOLIDCRAFT_PEN_PREVIEW").is_some();
+
+/// What a pen preview build turns on for input of `kind`, once a launch each (`switched` is what
+/// it has turned on so far: the pen's, the finger's), so switching it off again sticks.
+pub(crate) fn preview_switch(prefs: &mut crate::prefs::Prefs, switched: &mut (bool, bool), kind: crate::pen::InputKind) {
+    match kind {
+        crate::pen::InputKind::Pen if !switched.0 => {
+            switched.0 = true;
+            prefs.pencil_mode = true;
+        }
+        crate::pen::InputKind::Finger if !switched.1 => {
+            switched.1 = true;
+            prefs.touchscreen_navigation = true;
+        }
+        _ => {}
+    }
+}
+
 /// The longest touch that still counts as a tap, in seconds.
 const TAP_TIME: f64 = 0.4;
 /// The farthest a finger may move and still tap, in points.

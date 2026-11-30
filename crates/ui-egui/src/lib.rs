@@ -1194,6 +1194,9 @@ pub struct SolveApp {
     /// The focused text field the user tapped with a pen or a finger: it may bring up the
     /// on-screen keyboard (`touch_keyboard`).
     pub(crate) keyboard_for: Option<egui::Id>,
+    /// What a pen preview build turned on: Pencil mode for a pen, touchscreen navigation for a
+    /// finger (`pencil::preview_switch`).
+    preview_switched: (bool, bool),
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1519,6 +1522,7 @@ impl SolveApp {
             held_pen_release: None,
             last_input: pen::InputKind::default(),
             keyboard_for: None,
+            preview_switched: (false, false),
             synthetic_press: false,
             control_rx: None,
             control_switch: Default::default(),
@@ -5250,6 +5254,9 @@ impl SolveApp {
 
     fn input_hook(&mut self, raw: &mut egui::RawInput, pen: pen::PenFrame) {
         self.last_input = pen::input_kind(&pen, &raw.events).unwrap_or(self.last_input);
+        if pencil::PREVIEW {
+            pencil::preview_switch(&mut self.preferences, &mut self.preview_switched, self.last_input);
+        }
         self.pen = pen;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
