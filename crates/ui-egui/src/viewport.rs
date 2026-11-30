@@ -9938,7 +9938,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Rectangles, circles and polygons also draw by press, drag and release (#1630): the press
         // places the first point as a click there would, the release the second. So does a line
         // with Preferences › Sketch › "Press and drag draws one line" (#7247).
-        let line_drag = app.preferences.line_drag_draws_one;
+        let line_drag = app.preferences.line_drag_draws_one || crate::pencil::stroke_draws_one_line(app);
         let two_point_start = app
             .tool
             .as_ref()
@@ -9996,6 +9996,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             if crate::browser_canvas::click(app, &proj, p, add) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
+            } else if crate::pencil::tap_ends_chain(app, &proj, p) {
+                crate::tools::finish(app);
             } else if app.tool.is_some() {
                 crate::tools::on_click(app, &proj, p, mods.shift);
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {

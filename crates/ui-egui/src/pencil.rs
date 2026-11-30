@@ -277,6 +277,28 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
     }
 }
 
+/// The pen draws lines by strokes: in Pencil mode, while the pen is what is used, a press and drag
+/// with the Line tool draws that one line and lifting the pen ends it, as Preferences › Sketch ›
+/// "Press and drag draws one line" does for everyone.
+pub(crate) fn stroke_draws_one_line(app: &SolveApp) -> bool {
+    app.preferences.pencil_mode && app.last_input() == crate::pen::InputKind::Pen
+}
+
+/// In Pencil mode, a pen tap at `p` on empty space, while the Line tool's chain has drawn a
+/// segment, ends the chain (what is drawn stays) instead of drawing on to `p`. A tap on a sketch
+/// point or curve still draws to it, so an outline can close.
+pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    app.preferences.pencil_mode
+        && is_pen_release(app.pen.pen_release, p)
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
+        && !crate::viewport::pick(app, proj, p).iter().any(|hit| {
+            matches!(
+                hit,
+                Hit::SketchCurve { .. } | Hit::SketchPoint { .. } | Hit::SketchPoint3d { .. } | Hit::SketchMidpoint { .. } | Hit::PlacedSketchPoint { .. }
+            )
+        })
+}
+
 /// What a pen double-tap on `hit` selects: the whole body of a face, edge or vertex; the whole
 /// sketch of a sketch curve, point or profile (every curve of the sketch being edited, or the
 /// sketch itself for another one). Nothing for anything else.
