@@ -12,6 +12,9 @@
 //!   still clicks as usual;
 //! - a finger tap in the view, with no tool running, selects as a pen tap does: one click where
 //!   the finger lifted;
+//! - a finger held still for [`crate::select_other::HOLD_SECS`] and then moved draws a selection
+//!   box from where it was held, and one held and lifted without moving opens Select Other
+//!   there (no tool running);
 //! - a finger double-tap on a planar face selects the face and starts a sketch on it
 //!   ([`finger_double_tap`]).
 //!
@@ -104,6 +107,13 @@ pub(crate) struct Fingers {
     pub(crate) tapped: Option<Pos2>,
     /// Touches that are a pen's, not a finger's: they are left out of the frame.
     pens: Vec<egui::TouchId>,
+    /// A lone finger held still long enough to select rather than move the view, and where:
+    /// navigation has let it go and its touch events are left out of the frame.
+    hold: Option<(egui::TouchId, Pos2)>,
+    /// That finger has moved since: it is dragging a selection box, the primary button down.
+    area: bool,
+    /// A held finger lifted without moving: the viewport opens Select Other there.
+    pub(crate) select_other: Option<Pos2>,
 }
 
 /// Whether `p` is on the open view: inside it, not under a panel or a window over it, and not on
@@ -141,6 +151,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         }
         fingers.holding = true;
     }
+    let mut held_end = None;
     let touches: Vec<_> = raw
         .events
         .iter()
@@ -197,6 +208,12 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 let Some(i) = fingers.contacts.iter().position(|c| c.device == device && c.id == id) else { continue };
                 let c = fingers.contacts.remove(i);
                 let end = if pos.is_finite() { pos } else { c.at };
+                if let Some((held, at)) = fingers.hold
+                    && held == id
+                {
+                    fingers.hold = None;
+                    held_end = Some((at, end, std::mem::take(&mut fingers.area) && phase == TouchPhase::End));
+                }
                 let tap = phase == TouchPhase::End
                     && fingers.holding
                     && !fingers.several
@@ -238,22 +255,60 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             }
         }
     }
-    // The last finger has lifted (its release was just taken out), or a finger reported down
-    // never sent its touch events: presses are the pointer's again.
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let before_gone = |raw: &RawInput| raw.events.iter().position(|e| matches!(e, Event::PointerGone)).unwrap_or(raw.events.len());
     // A finger tap selects: one click where it lifted, before the pointer goes, as a mouse's.
     // Not while a tool runs: there the pen draws and fingers only move the view.
     if let Some(at) = tapped.filter(|_| app.tool.is_none()) {
-        let i = raw.events.iter().position(|e| matches!(e, Event::PointerGone)).unwrap_or(raw.events.len());
-        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        raw.events.splice(i..i, [Event::PointerMoved(at), button(true), button(false)]);
+        let i = before_gone(raw);
+        raw.events.splice(i..i, [Event::PointerMoved(at), button(at, true), button(at, false)]);
         fingers.tapped = Some(at);
     }
+    // A lone finger held still: it selects instead of moving the view. Navigation lets it go
+    // (a cancel), and its touch events stay out of the frame from now on.
+    let mut taken = fingers.hold.map(|(id, _)| id);
+    if app.tool.is_none()
+        && fingers.hold.is_none()
+        && !fingers.several
+        && let [c] = fingers.contacts.as_slice()
+        && !c.moved
+    {
+        let held_for = now - c.since;
+        if held_for >= crate::select_other::HOLD_SECS {
+            fingers.hold = Some((c.id, c.at));
+            taken = Some(c.id);
+            raw.events.retain(|e| !matches!(e, Event::Touch { id, .. } if *id == c.id));
+            raw.events.push(Event::Touch { device_id: c.device, id: c.id, phase: TouchPhase::Cancel, pos: c.at, force: None });
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(crate::select_other::HOLD_SECS - held_for));
+        }
+    } else if let Some((id, at)) = fingers.hold
+        && !fingers.area
+        && fingers.contacts.iter().any(|c| c.id == id && c.at.distance(at) > TAP_SLOP)
+    {
+        // It moves: a selection box from where it was held, as a mouse's press and drag.
+        fingers.area = true;
+        raw.events.splice(0..0, [Event::PointerMoved(at), button(at, true)]);
+    }
+    match held_end {
+        Some((_, end, true)) => {
+            let i = before_gone(raw);
+            raw.events.splice(i..i, [Event::PointerMoved(end), button(end, false)]);
+        }
+        Some((at, _, false)) => fingers.select_other = Some(at),
+        None => {}
+    }
+    // The last finger has lifted (its release was just taken out), or a finger reported down
+    // never sent its touch events: presses are the pointer's again.
     let lifted =
         fingers.contacts.is_empty() && raw.events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End | TouchPhase::Cancel, .. }));
     let orphaned = fingers.contacts.is_empty() && now - fingers.held_since > ORPHAN_TIME;
     if lifted || orphaned {
         fingers.holding = false;
         fingers.several = false;
+    }
+    if let Some(taken) = taken {
+        raw.events.retain(|e| !matches!(e, Event::Touch { id, phase, .. } if *id == taken && *phase != TouchPhase::Cancel));
     }
 }
 

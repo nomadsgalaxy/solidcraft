@@ -9802,6 +9802,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
+    // Pencil mode: a finger held still and lifted opens Select Other where it was (`pencil`).
+    if let Some(p) = app.viewport.fingers.select_other.take()
+        && app.preferences.pencil_mode
+        && app.tool.is_none()
+    {
+        crate::select_other::open(app, p, crate::tool_modifiers::Held::default());
+    }
     // Pencil mode: a finger double-tap on a planar face sketches on it (`pencil`).
     if let Some(p) = app.viewport.fingers.double_tap.take()
         && app.preferences.pencil_mode
