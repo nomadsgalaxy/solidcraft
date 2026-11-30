@@ -1698,6 +1698,12 @@ const SS_SETTLE: f64 = 0.25;
 /// or polygon (#1630); a shorter drag is a click that moved on the way (#2448).
 const DRAW_DRAG_MIN: f32 = 24.0;
 
+/// Where the pointer was let go this frame when it is already gone: a pen that can't hover, or a
+/// finger, leaves in the same frame it lifts, and the release still happened where it was.
+fn lifted_at(i: &egui::InputState) -> Option<Pos2> {
+    i.pointer.any_released().then(|| i.pointer.interact_pos()).flatten()
+}
+
 /// The display plan the model scene draws `b` from on the GPU, or `None` when its faces are built
 /// here from the reference mesh. Opaque shaded bodies (`opaque`: not faded, and no see-through
 /// body or face) are drawn from their plans where the device evaluates them; faded and
@@ -9819,7 +9825,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
         if !crate::dim_view::consumed_outside_press()
-            && let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p))
+            && let Some(p) = ui.input(|i| i.pointer.latest_pos().or_else(|| lifted_at(i))).filter(|p| rect.contains(*p))
             && app.tool.is_some()
         {
             crate::tools::on_hover(app, &proj, p, mods.shift);
@@ -9830,7 +9836,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // even over the shape's own dimension box, which rides along beside the pointer.
     app.viewport.draw_drag_handled = false;
     if let Some(from) = app.viewport.draw_drag {
-        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        let at = ui.input(|i| i.pointer.latest_pos().or_else(|| lifted_at(i))).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
             app.viewport.draw_drag = None;
             if let Some(p) = at
@@ -9869,7 +9875,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
     // crossed nothing was a click that moved on the way (#2448): the release clicks.
     if app.viewport.trim_drag {
-        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
+        let at = ui.input(|i| i.pointer.latest_pos().or_else(|| lifted_at(i))).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
             if !crate::sketch_tools::trim_drag_end(app)
