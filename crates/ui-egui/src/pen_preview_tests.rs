@@ -436,8 +436,9 @@ fn finger_hold(h: &mut Harness, id: u64, hold: usize, path: &[Pos2]) {
 #[test]
 fn a_held_finger_selects_by_box_or_opens_select_other() {
     let mut h = box_in_view(true);
+    // Right to left: a crossing box takes what it touches.
     let view = h.app.viewport.rect.unwrap();
-    let (a, b) = (view.left_top() + vec2(30.0, 60.0), view.right_bottom() - vec2(60.0, 60.0));
+    let (a, b) = (view.center() + vec2(0.3 * view.width(), -0.3 * view.height()), view.center() + vec2(-0.3 * view.width(), 0.3 * view.height()));
     let cam = h.app.cam;
     let path: Vec<Pos2> = (0..=10).map(|k| a.lerp(b, k as f32 / 10.0)).collect();
     finger_hold(&mut h, 1, 40, &path);
