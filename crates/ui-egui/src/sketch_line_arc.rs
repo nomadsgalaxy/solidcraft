@@ -2,6 +2,9 @@
 //! it: leave the chain's last point, come back and hold the pointer still on it. While switched
 //! the tool is `sketch.arc.tangent`, so the arc is that command's and whatever asks which tool is
 //! out gets the true answer; [`LineChain`] is what makes it part of the chain.
+//!
+//! A pen can also wiggle on the point instead of resting there: a few quick turns back and forth
+//! switch as a rest does. Holding a pen still above the screen is harder than holding a mouse.
 
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
@@ -24,6 +27,16 @@ const ON_POINT: f32 = 8.0;
 const AWAY: f32 = 20.0;
 /// How far a resting pointer may drift, as a hand does (screen points).
 const STILL: f32 = 2.0;
+/// A wiggle: this many turns back...
+const WIGGLE_TURNS: usize = 3;
+/// ...within this long (seconds)...
+const WIGGLE_SECONDS: f64 = 0.8;
+/// ...this near the point (screen points)...
+const WIGGLE_REACH: f32 = 16.0;
+/// ...counting only moves at least this long (screen points), so a hand's tremor is no wiggle.
+const WIGGLE_STEP: f32 = 3.0;
+/// The most pointer positions a wiggle keeps.
+const WIGGLE_TRAIL: usize = 32;
 
 /// Where a Line tool's chain has got to.
 #[derive(Clone, Debug, Default)]
@@ -39,6 +52,26 @@ pub struct LineChain {
     /// Where each segment started and the curve the chain was on there, oldest first: where it
     /// goes back to when Undo takes that segment away (#10016).
     back: Vec<((Vec2, Option<String>), Option<String>)>,
+    /// A pen's recent positions near the point, and when, for a wiggle.
+    wiggle: Vec<(Pos2, f64)>,
+}
+
+/// Whether the pen, now at `p`, has wiggled: [`WIGGLE_TURNS`] turns back within
+/// [`WIGGLE_SECONDS`]. A wiggle found clears the trail.
+fn wiggled(trail: &mut Vec<(Pos2, f64)>, p: Pos2, now: f64) -> bool {
+    trail.retain(|(_, t)| now - t <= WIGGLE_SECONDS);
+    if trail.last().is_none_or(|(q, _)| q.distance(p) >= WIGGLE_STEP) {
+        if trail.len() >= WIGGLE_TRAIL {
+            trail.remove(0);
+        }
+        trail.push((p, now));
+    }
+    let turns = trail.windows(3).filter(|w| (w[1].0 - w[0].0).dot(w[2].0 - w[1].0) < 0.0).count();
+    let found = turns >= WIGGLE_TURNS;
+    if found {
+        trail.clear();
+    }
+    found
 }
 
 impl LineChain {
@@ -130,7 +163,10 @@ fn can_switch(t: &Tool) -> bool {
 /// Per frame, with `pointer` free over the view (nothing held, no camera move): notes where it has
 /// been against the chain's last point, and switches after a rest there.
 pub fn follow_pointer(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pointer: Option<Pos2>) {
-    if !app.preferences.line_hover_tangent_arc || !app.tool.as_ref().is_some_and(can_switch) {
+    // A pen's wiggle: with the preference, and in a pen preview build without it.
+    let rest = app.preferences.line_hover_tangent_arc;
+    let wiggle = app.last_input() == crate::pen::InputKind::Pen && (rest || crate::pencil::PREVIEW);
+    if !(rest || wiggle) || !app.tool.as_ref().is_some_and(can_switch) {
         return;
     }
     if crate::sketch3d::active(app) || app.dialog.is_some() || crate::dim_view::editing() {
@@ -146,12 +182,24 @@ pub fn follow_pointer(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, poin
     let Some(chain) = app.tool.as_mut().map(|t| &mut t.chain) else { return };
     let (Some(p), Some(point)) = (pointer, screen) else {
         chain.rest = None;
+        chain.wiggle.clear();
         return;
     };
     let off = p.distance(point);
     if off >= AWAY {
         chain.left = true;
         chain.back_to_lines = false;
+    }
+    if wiggle && chain.left && off <= WIGGLE_REACH {
+        if wiggled(&mut chain.wiggle, p, now) {
+            switch(app);
+            return;
+        }
+    } else {
+        chain.wiggle.clear();
+    }
+    if !rest {
+        return;
     }
     if off > ON_POINT || !chain.left {
         chain.rest = None;
