@@ -929,7 +929,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         && (app.dialog.is_none() || pencil)
         && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
-    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit);
+    // Twist and three-finger swipe: Pencil mode's, and everyone's in a pen preview build.
+    let gestures = pencil || crate::pencil::PREVIEW;
+    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, gestures);
 
     // ---- navigation ----
     let trackpad_pan = app.preferences.trackpad_pans();
@@ -1285,6 +1287,16 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
             zoom_in_view(app, f64::from(touch.zoom).powf(-crate::prefs::zoom_sign(app)), anchor);
+        }
+        // Two fingers twisting turn the view as the trackpad's twist does (or roll it, with "Roll
+        // about the line of sight"); three fingers swiped left undo, swiped right redo.
+        if touch.twist != 0.0 && caps.orbit {
+            app.cancel_view_animation();
+            twist_turn(app, rect, touch.twist, touch.centre);
+            app.viewport.twist_last = Some(ui.input(|i| i.time));
+        }
+        if let Some(swipe) = touch.swipe {
+            let _ = app.run(if swipe < 0 { "edit.undo" } else { "edit.redo" }, json!({}));
         }
     } else if let Some((mode, delta)) = motion {
         if app.viewport.nav_toggle == Some(mode) {
@@ -2063,7 +2075,21 @@ pub(crate) struct TouchNavigation {
     origin: Option<Pos2>,
     mode: Option<NavMode>,
     multiple: bool,
+    /// Two fingers: how far they have turned in this gesture, counter-clockwise, in radians, and
+    /// whether that has become a twist.
+    turned: f64,
+    twisting: bool,
+    /// Three fingers: where their centre was when the third went down, and whether the swipe
+    /// has fired.
+    three: Option<Pos2>,
+    swiped: bool,
 }
+
+/// How far two fingers turn before the view turns with them, in radians (about 7°): a pinch or a
+/// pan always turns the fingers a little.
+const TOUCH_TWIST_START: f64 = 0.12;
+/// How far three fingers travel sideways to swipe, in points.
+const TOUCH_SWIPE: f32 = 80.0;
 
 #[derive(Default)]
 struct TouchMotion {
@@ -2072,6 +2098,10 @@ struct TouchMotion {
     delta: egui::Vec2,
     zoom: f32,
     centre: Option<Pos2>,
+    /// Two fingers twisted this frame, counter-clockwise on the screen, in radians.
+    twist: f64,
+    /// Three fingers swiped this gesture: -1 to the left (undo), 1 to the right (redo).
+    swipe: Option<i8>,
 }
 
 fn screen_point(point: Pos2) -> [f64; 2] {
@@ -2089,7 +2119,9 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
 }
 
 impl TouchNavigation {
-    fn frame(&mut self, ui: &egui::Ui, rect: Rect, excluded: &[Rect], can_start: bool, enabled: bool, orbit: bool) -> TouchMotion {
+    /// `gestures`: two fingers twisting turn the view and three fingers swipe, rather than pan.
+    #[allow(clippy::too_many_arguments)]
+    fn frame(&mut self, ui: &egui::Ui, rect: Rect, excluded: &[Rect], can_start: bool, enabled: bool, orbit: bool, gestures: bool) -> TouchMotion {
         if !enabled || !ui.input(|i| i.focused) {
             *self = Self::default();
             return TouchMotion::default();
@@ -2187,7 +2219,11 @@ impl TouchNavigation {
                 *self = Self::default();
                 return TouchMotion::default();
             };
-            if self.contacts.len() >= 2 {
+            if gestures && self.contacts.len() >= 3 {
+                // Three fingers swipe; they don't pan or pinch.
+                self.multiple = true;
+                self.mode = None;
+            } else if self.contacts.len() >= 2 {
                 self.multiple = true;
                 self.mode = Some(NavMode::Pan);
             } else if !self.multiple
@@ -2215,6 +2251,28 @@ impl TouchNavigation {
             }
             if self.multiple && self.contacts.len() == 1 {
                 return out;
+            }
+            if gestures && self.contacts.len() >= 3 {
+                let from = *self.three.get_or_insert(current);
+                let moved = current - from;
+                if !self.swiped && moved.x.abs() > TOUCH_SWIPE && moved.x.abs() > 2.0 * moved.y.abs() {
+                    self.swiped = true;
+                    out.swipe = Some(if moved.x < 0.0 { -1 } else { 1 });
+                }
+                return out;
+            }
+            if gestures && let ([(_, _, a0), (_, _, b0)], [(_, _, a1), (_, _, b1)]) = (before.as_slice(), self.contacts.as_slice()) {
+                // On the screen y points down, so a counter-clockwise turn lowers the angle.
+                let (old, new) = ((*b0 - *a0).angle(), (*b1 - *a1).angle());
+                let step = f64::from(old - new);
+                let step = (step + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                if step.is_finite() && (*b1 - *a1).length() > 1.0 && (*b0 - *a0).length() > 1.0 {
+                    self.turned += step;
+                    self.twisting |= self.turned.abs() > TOUCH_TWIST_START;
+                    if self.twisting {
+                        out.twist = step;
+                    }
+                }
             }
             let needs_prior = out.mode.is_some() || self.contacts.len() >= 2;
             let prior_summary = if needs_prior {
@@ -5234,7 +5292,7 @@ mod tests {
         };
         let mut motion = super::TouchMotion::default();
         let mut out = ctx.run_ui(raw, |ui| {
-            motion = touch.frame(ui, rect, &[], true, true, false);
+            motion = touch.frame(ui, rect, &[], true, true, false, false);
         });
         out.textures_delta.clear();
         motion
