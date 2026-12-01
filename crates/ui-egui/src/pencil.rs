@@ -92,8 +92,9 @@ pub struct PlatformTaps {
     pub finger_down: Option<Pos2>,
     /// A pen tip is on the screen now.
     pub pen_down: bool,
-    /// Touches the platform names a stylus's since the last frame. Safari sends touch events for
-    /// an Apple Pencil as well as pen pointer events, and eframe hands them on as egui touches.
+    /// Touches belonging to a pen: named by the platform or matched to a pen contact.
+    /// Some platforms send touch events as well as pen pointer events, and eframe hands them
+    /// on as egui touches.
     pub stylus: Vec<egui::TouchId>,
     /// Every contact was lost (the window lost the focus): none of them will be heard lifted.
     pub lost: bool,
@@ -153,29 +154,27 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 
 /// Before the frame: while a finger that went down in the open view is down, take the primary
 /// presses and releases the browser makes for it out of the frame, and note finger double-taps.
-/// A pen's touches (`PlatformTaps::stylus`: the ones the platform names a pen's, and the ones that
-/// start where the pen is in contact) are not a finger's: they leave the frame, Pencil mode or
-/// not, so neither this nor touchscreen navigation takes the pen for a finger, and its presses
-/// stay. With Pencil mode off only the pen's touches go.
+/// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
+/// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
+/// Pen touches leave the frame with Pencil mode off too; fingers keep their usual behavior.
 pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, taps: &PlatformTaps) {
-    // With touchscreen navigation on (the first pen turns it on), a pen's own touches would
-    // otherwise move the view instead of selecting.
-    take_pen_touches(&mut app.viewport.fingers.pens, raw, taps);
     let finger_down = taps.finger_down;
-    if !app.preferences.pencil_mode {
+    let pencil = app.preferences.pencil_mode;
+    if !pencil {
         let pens = std::mem::take(&mut app.viewport.fingers.pens);
-        app.viewport.fingers = Fingers { pens, ..Fingers::default() };
-        return;
+        app.viewport.fingers = Fingers { pens, ..Default::default() };
     }
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
     app.viewport.fingers.ignore_now.clear();
     app.viewport.fingers.promote_now.clear();
     if taps.lost {
-        // Their lifts won't come: no palm may stay to be joined by a later touch.
+        // Their lifts won't come: no old pen touch or palm may keep its id.
+        app.viewport.fingers.pens.clear();
         app.viewport.fingers.palms.clear();
         app.viewport.fingers.promoted.clear();
     }
-    if let Some(p) = finger_down
+    if pencil
+        && let Some(p) = finger_down
         && in_view(app, ctx, p)
     {
         let fingers = &mut app.viewport.fingers;
@@ -192,7 +191,28 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             _ => None,
         })
         .collect();
+    let mut pen_touches = Vec::new();
     for (device, id, phase, pos) in touches {
+        let fingers = &mut app.viewport.fingers;
+        let pen = taps.stylus.contains(&id) || (phase != TouchPhase::Start && fingers.pens.contains(&id));
+        if phase == TouchPhase::Start {
+            // A start is a new contact, even when the platform reuses an old pen touch id.
+            fingers.pens.retain(|p| *p != id);
+        }
+        if pen {
+            match phase {
+                TouchPhase::Start | TouchPhase::Move if !taps.lost && fingers.pens.len() < MAX_PENS && !fingers.pens.contains(&id) => {
+                    fingers.pens.push(id)
+                }
+                TouchPhase::End | TouchPhase::Cancel => fingers.pens.retain(|p| *p != id),
+                _ => {}
+            }
+            pen_touches.push(id);
+            continue;
+        }
+        if !pencil {
+            continue;
+        }
         let starts_in_view = phase == TouchPhase::Start && in_view(app, ctx, pos);
         if palm(&mut app.viewport.fingers, device, id, phase, pos, taps.pen_down, starts_in_view, now) {
             continue;
@@ -250,8 +270,11 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             }
         }
     }
+    if !pen_touches.is_empty() {
+        drop_pen_touches(raw, &pen_touches);
+    }
     let fingers = &mut app.viewport.fingers;
-    if !fingers.holding {
+    if !pencil || !fingers.holding {
         return;
     }
     // A touch's press is also where egui learns the finger is (eframe sends no move before it):
@@ -347,28 +370,6 @@ fn palm(
         fingers.promoted.push(id);
     }
     false
-}
-
-/// Name the frame's touches that are the pen's (`pens` follows them from their start), and take
-/// them out of the frame ([`drop_pen_touches`]).
-fn take_pen_touches(pens: &mut Vec<egui::TouchId>, raw: &mut RawInput, taps: &PlatformTaps) {
-    let mut ids = Vec::new();
-    for e in &raw.events {
-        let Event::Touch { id, phase, .. } = e else { continue };
-        let is_pen = if *phase == TouchPhase::Start { taps.stylus.contains(id) } else { pens.contains(id) };
-        if !is_pen {
-            continue;
-        }
-        match phase {
-            TouchPhase::Start if pens.len() < MAX_PENS && !pens.contains(id) => pens.push(*id),
-            TouchPhase::End | TouchPhase::Cancel => pens.retain(|p| p != id),
-            _ => {}
-        }
-        ids.push(*id);
-    }
-    if !ids.is_empty() {
-        drop_pen_touches(raw, &ids);
-    }
 }
 
 /// Take a pen's touches out of the frame, with what eframe makes of them: for `touchstart` a

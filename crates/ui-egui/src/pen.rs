@@ -319,25 +319,15 @@ impl PenMapper {
     /// makes of the same frame, and which of egui's `events` are the pen's.
     pub fn frame(&mut self, pointers: &mut Pointers, input: PointerFrame, events: &[Event]) -> (PlatformTaps, PenFrame) {
         let mut out = PenFrame { caps: self.caps, ..Default::default() };
-        let mut contacts: Vec<Pos2> = self.contact_at().into_iter().collect();
         for e in input.events.iter().filter(|e| e.is_pen()) {
             self.map(e, &mut out);
-            contacts.extend(self.contact_at());
         }
         if input.lost {
             self.lose(&mut out);
         }
-        let mut taps = pointers.begin_frame(input, events);
-        // A touch that starts where the pen is in contact is the pen's, whether or not the
-        // platform said so.
-        for e in events {
-            if let Event::Touch { id, phase: egui::TouchPhase::Start, pos, .. } = e
-                && contacts.iter().any(|c| crate::pencil::is_pen_release(Some(*c), *pos))
-                && !taps.stylus.contains(id)
-            {
-                taps.stylus.push(*id);
-            }
-        }
+        // `Pointers` names the pen's touches: the platform's, and the ones that start where the
+        // pen is in contact.
+        let taps = pointers.begin_frame(input, events);
         for id in &taps.stylus {
             out.mark_touch(*id);
         }
