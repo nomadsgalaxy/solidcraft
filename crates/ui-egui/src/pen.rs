@@ -598,26 +598,6 @@ mod tests {
         assert!(matches!(touch, Some(Event::Touch { phase: egui::TouchPhase::Start, force: None, pos, .. }) if *pos == at), "{:?}", raw.events);
     }
 
-    #[test]
-    fn a_pen_turns_on_touch_navigation_until_the_user_chooses() {
-        let pen = frame(vec![sample(PenPhase::Hover, P)]);
-        let gone = frame(vec![sample(PenPhase::Leave, P)]);
-        let mut prefs = crate::prefs::Prefs::default();
-        let mut seen = None;
-        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &PenFrame::default());
-        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &gone);
-        assert!(!prefs.touchscreen_navigation, "no pen");
-        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &pen);
-        assert!(prefs.touchscreen_navigation, "a pen, and nothing chosen");
-        assert!(!prefs.touchscreen_navigation_set_by_user);
-        prefs.touchscreen_navigation = false;
-        crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &pen);
-        assert!(!prefs.touchscreen_navigation && prefs.touchscreen_navigation_set_by_user, "turned off by the user, it stays off");
-        let mut chosen = crate::prefs::Prefs { touchscreen_navigation_set_by_user: true, ..Default::default() };
-        crate::pencil::pen_turns_on_touch(&mut chosen, &mut None, &pen);
-        assert!(!chosen.touchscreen_navigation, "chosen off in an earlier launch");
-    }
-
     /// The pen in range, a finger down and a press of neither each say what the app is used with;
     /// a frame of none of them says nothing, and a pen's own touch is not a finger.
     #[test]

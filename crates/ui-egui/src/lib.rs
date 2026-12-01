@@ -1898,7 +1898,7 @@ impl SolveApp {
     /// Restore preferences saved with [`SolveApp::prefs`].
     pub fn load_prefs(&mut self, prefs: &str) {
         let Ok(v) = serde_json::from_str::<Value>(prefs) else { return };
-        // Loaded settings (another tab's, or an older build's that never saw the pen) are where the
+        // Loaded settings (another tab's, or an older build's that never saw a pen) are where the
         // pen's check starts from, not a change the user made here: a choice made in another tab
         // comes with its own `touchscreen_navigation_set_by_user`.
         self.touch_nav_seen = None;
@@ -5404,6 +5404,7 @@ impl SolveApp {
     /// readable in [`Self::pointers`] for navigation and tools. The web app calls this before each
     /// frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
         self.input_with_pen(ctx, raw, taps, pen);
     }
@@ -5411,6 +5412,7 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         let _ = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook(raw);
     }
@@ -5437,12 +5439,10 @@ impl SolveApp {
         self.input_with_pen(ctx, raw, taps, pen);
     }
 
-    /// The frame's pen and taps, then the usual hook: the first pen turns touchscreen navigation
-    /// on, Pencil mode keeps a finger in the view from clicking there and the pen's touches out of
+    /// The frame's pen and taps, then the usual hook: Pencil mode keeps a finger in the view from clicking there and the pen's touches out of
     /// the frame, and a bare tip's press gets more room to wobble.
     fn input_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps, mut pen: pen::PenFrame) {
         pen.sanitize();
-        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &pen);
         self.touch_trace = pen::touch_starts(&raw.events);
         self.log_touch_stage("reached the app's input hook", &raw.events, ctx);
         pencil::filter(self, ctx, raw, &taps);

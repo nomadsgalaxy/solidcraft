@@ -149,8 +149,6 @@ macro_rules! unpaged_preferences {
             /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
             /// so fingers move the view on a device with a pen; once they have, their choice stays.
             /// Settings loaded from another tab or an older build are not a change made here.
-            /// (Pen Preview betas 1.2 and 1.3 called it `touchscreen_navigation_chosen` and could
-            /// set it by mistake from another tab's settings, so that name is left behind.)
             touchscreen_navigation_set_by_user: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
