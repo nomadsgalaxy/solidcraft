@@ -5,7 +5,8 @@ Each platform hands the app its raw pointer events (`input_sources`, docs/input-
 pen on every platform in CI, so that path is tested from recordings: the raw events a platform
 reported, one JSON object a line, and next to each the samples they must map to. The web tests
 turn each line back into the browser event it was and run it through `pointer_stream`, as the app
-does.
+does. `apps/solidcraft-web/src/pen_replay.rs` replays whole sessions through `pointer_stream`,
+`mouse_buttons` and the app's input hook.
 
 | File | Backend | Where it comes from |
 |---|---|---|

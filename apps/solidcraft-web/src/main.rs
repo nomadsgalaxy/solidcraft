@@ -35,6 +35,8 @@ mod linked;
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
 mod pen;
+#[cfg(test)]
+mod pen_replay;
 mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
