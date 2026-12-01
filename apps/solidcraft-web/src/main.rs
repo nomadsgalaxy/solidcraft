@@ -26,6 +26,8 @@ mod install;
 #[cfg(any(target_arch = "wasm32", test))]
 mod keep;
 #[cfg(target_arch = "wasm32")]
+#[cfg(target_arch = "wasm32")]
+mod keyboard;
 mod linked;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
@@ -1658,6 +1660,10 @@ mod web {
         solidcraft_ui_egui::navigation_slots::install();
         wasm_bindgen_futures::spawn_local(async {
             let Some(window) = web_sys::window() else { return };
+            if let Err(error) = crate::keyboard::install(&window) {
+                log::error!("could not install the keyboard guard: {error:?}");
+                return;
+            }
             let launch = crate::Launch::parse(&query());
             if launch.persists() {
                 ask_before_unload(&window);
