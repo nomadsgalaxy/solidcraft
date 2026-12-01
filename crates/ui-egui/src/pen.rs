@@ -1,10 +1,11 @@
 //! One pen model for every platform (#24289).
 //!
 //! A pen never travels through egui's events: egui has pointer buttons and touches, and no idea
-//! what a pen is. Each platform's backend (in the app crates, like the 3D mouse's) maps what its
-//! pen reports into a [`PenFrame`] and hands it over once a frame through
-//! [`crate::SolveApp::raw_input_hook_with_pen`]. Tools, gestures and Pencil mode read the frame,
-//! never a browser's or an operating system's events, and nothing here names a platform type.
+//! what a pen is. Each platform hands the app its raw pointer events (`input_sources`,
+//! docs/input-sources.md), and [`PenMapper`] reads the pen's among them into a [`PenFrame`] once a
+//! frame: samples, the buttons by name, and what this pen has shown it can report. Tools, gestures
+//! and Pencil mode read the frame, never a browser's or an operating system's events, and nothing
+//! here names a platform. A platform's own numbering is its backend's to turn into the stream's.
 //!
 //! A pen's life, as its samples tell it: [`PenPhase::Enter`] when it comes in range, then any
 //! number of hovers ([`PenPhase::Hover`]) and contacts ([`PenPhase::Down`], [`PenPhase::Move`]
@@ -18,7 +19,10 @@
 //! [`PenFrame::pen_release`]), because the platform's pointer still reaches egui as a mouse or a
 //! touch, and where a finger went down ([`PenFrame::finger_down`]).
 
-use egui::{Event, PointerButton, Pos2, Vec2};
+use egui::{Event, Pos2, Vec2};
+
+use crate::input_sources::{Phase, PointerEvent, PointerFrame, Pointers, Source};
+use crate::pencil::PlatformTaps;
 
 /// A diagnostic (`?touch-log` in the web app): each finger that goes down writes one warning
 /// saying whether touchscreen navigation took it, and what it checked, for devices we can't test
@@ -211,11 +215,12 @@ pub struct PenFrame {
     pub actions: Vec<PenAction>,
     /// What the pen of `samples` can report.
     pub caps: PenCaps,
-    /// egui touches that are a pen's, not a finger's, named when they start. Safari sends touch
-    /// events for an Apple Pencil as well as pen pointer events, and eframe hands them on.
+    /// egui touches that are a pen's, not a finger's, named when they start: the ones the platform
+    /// names a pen's, and the ones that start where the pen is in contact. Some browsers send a
+    /// pen's touch events as well as its pointer events, named or not, and eframe hands them on.
     pub pen_touches: Vec<egui::TouchId>,
     /// The primary release among this frame's egui events that is the pen tip's lift, where egui
-    /// saw it ([`PenFrame::claim_release`]). A click that ends there is a pen tap.
+    /// saw it (`input_sources::Pointers` matches it). A click that ends there is a pen tap.
     pub pen_release: Option<Pos2>,
     /// Where a finger went down on the app since the last frame. A backend whose platform runs a
     /// frame for the press before the touch events arrive (eframe on the web) reports it here.
@@ -258,22 +263,6 @@ impl PenFrame {
         at
     }
 
-    /// Find the tip's lift among `events`, the frame's egui events as the platform made them:
-    /// the last primary release is the pen's when it is near the lift. A backend calls this
-    /// before it or anything else adds events of its own. Safari reports an Apple Pencil's lift
-    /// twice (`pointerup` and `touchend`), a few points apart, and eframe makes a release of each.
-    pub fn claim_release(&mut self, events: &[Event]) {
-        let lift = self.tip_lift();
-        self.pen_release = events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => Some(*pos),
-                _ => None,
-            })
-            .filter(|pos| crate::pencil::is_pen_release(lift, *pos));
-    }
-
     /// A backend's numbers are a device's: keep what is finite and in range, within the caps.
     pub(crate) fn sanitize(&mut self) {
         self.samples.retain(|s| s.pos.is_finite() && s.time.is_finite());
@@ -290,9 +279,218 @@ impl PenFrame {
     }
 }
 
+/// The stream's `buttons` bits for a pen: the tip in contact, the barrel button, a second button
+/// on the barrel, and the eraser. A backend whose platform numbers them otherwise turns them into
+/// these.
+const TIP: u16 = 1;
+const BARREL: u16 = 2;
+const SIDE: u16 = 4;
+const ERASER: u16 = 32;
+/// The pressure a platform may report for a contact whose hardware has none.
+const NO_PRESSURE: f32 = 0.5;
+
+/// The pen in range.
+#[derive(Clone, Copy, Debug)]
+struct Active {
+    pointer: i64,
+    pen: PenId,
+    contact: bool,
+    at: Pos2,
+    /// When it was last heard of, in seconds.
+    time: f64,
+    tool: PenTool,
+    /// The buttons held at any point of the contact: the lift is that contact's, whatever the lift
+    /// itself reports (a tip and a barrel button let go together report none).
+    held: PenButtons,
+}
+
+/// Reads the pen's events in the platform's raw pointer stream into the model's samples.
+#[derive(Debug, Default)]
+pub struct PenMapper {
+    active: Option<Active>,
+    pens: u32,
+    /// What the pen has shown it can do. It outlives a pointer id: some platforms give each
+    /// contact of a pen a new one.
+    caps: PenCaps,
+}
+
+impl PenMapper {
+    /// This frame's pen and taps: the samples of the pen's events in `input`, what `pointers`
+    /// makes of the same frame, and which of egui's `events` are the pen's.
+    pub fn frame(&mut self, pointers: &mut Pointers, input: PointerFrame, events: &[Event]) -> (PlatformTaps, PenFrame) {
+        let mut out = PenFrame { caps: self.caps, ..Default::default() };
+        let mut contacts: Vec<Pos2> = self.contact_at().into_iter().collect();
+        for e in input.events.iter().filter(|e| e.is_pen()) {
+            self.map(e, &mut out);
+            contacts.extend(self.contact_at());
+        }
+        if input.lost {
+            self.lose(&mut out);
+        }
+        let mut taps = pointers.begin_frame(input, events);
+        // A touch that starts where the pen is in contact is the pen's, whether or not the
+        // platform said so.
+        for e in events {
+            if let Event::Touch { id, phase: egui::TouchPhase::Start, pos, .. } = e
+                && contacts.iter().any(|c| crate::pencil::is_pen_release(Some(*c), *pos))
+                && !taps.stylus.contains(id)
+            {
+                taps.stylus.push(*id);
+            }
+        }
+        for id in &taps.stylus {
+            out.mark_touch(*id);
+        }
+        out.pen_release = taps.pen_release;
+        out.finger_down = taps.finger_down;
+        out.caps = self.caps;
+        (taps, out)
+    }
+
+    /// Add what `e` means to `out`.
+    pub fn map(&mut self, e: &PointerEvent, out: &mut PenFrame) {
+        out.caps = self.caps;
+        let here = Some(e.sample.pos).filter(|p| p.is_finite());
+        let active = self.active.filter(|a| a.pointer == e.id);
+        let time = e.sample.time;
+        // A pen that ends is told so even when the event's time is no number.
+        let ended = |a: Active| Some(time).filter(|t| t.is_finite()).unwrap_or(a.time);
+        match e.phase {
+            Phase::Cancel => {
+                if let Some(a) = active.filter(|a| a.contact) {
+                    self.active = Some(Active { contact: false, ..a });
+                    out.push(PenSample::new(a.pen, PenPhase::Cancel, here.unwrap_or(a.at), ended(a)));
+                }
+                return;
+            }
+            // The canvas holds a pen in contact (pointer capture), so only a hovering pen leaves.
+            Phase::Leave => {
+                if let Some(a) = active.filter(|a| !a.contact) {
+                    self.leave(a, ended(a), out);
+                }
+                return;
+            }
+            Phase::Down | Phase::Move | Phase::Up | Phase::Enter => {}
+        }
+        let Some(pos) = here.filter(|_| time.is_finite()) else {
+            // A lift at no place or time still ends the contact, without counting as one.
+            if let Some(a) = active.filter(|a| a.contact && e.phase == Phase::Up) {
+                self.active = Some(Active { contact: false, held: PenButtons::default(), ..a });
+                out.push(PenSample::new(a.pen, PenPhase::Cancel, a.at, ended(a)));
+            }
+            return;
+        };
+        let pressure = e.sample.pressure.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0));
+        // shortcut: a pen's buttons and its eraser set `buttons` the same hovering as in contact
+        // (the tip's bit may be missing), and only the pressure tells the two apart. Hardware
+        // without pressure reports 0.5 for both, so its hovering button press reads as a contact;
+        // upgrade when a platform can tell.
+        let contact = e.buttons & TIP != 0 || (e.buttons != 0 && pressure.is_some_and(|p| p > 0.0));
+        let was_contact = active.is_some_and(|a| a.contact);
+        if !was_contact {
+            if !e.on_canvas {
+                // Over something else than the app: the pen is not the app's.
+                if let Some(a) = active {
+                    self.leave(a, time, out);
+                }
+                return;
+            }
+            // Pressed elsewhere and dragged over the app: not a press in the app.
+            if contact && active.is_none() && e.phase != Phase::Down {
+                return;
+            }
+        }
+        if let Some(other) = self.active.filter(|a| a.pointer != e.id) {
+            // A second pen while one is in contact is heard only when it presses the app.
+            if other.contact && !(contact && e.phase == Phase::Down) {
+                return;
+            }
+            if other.contact {
+                out.push(PenSample::new(other.pen, PenPhase::Cancel, other.at, time));
+            }
+            self.leave(other, time, out);
+        }
+        let pen = match active {
+            Some(a) => a.pen,
+            None => {
+                self.pens = self.pens.wrapping_add(1);
+                let pen = PenId(self.pens);
+                out.push(PenSample::new(pen, PenPhase::Enter, pos, time));
+                pen
+            }
+        };
+        let phase = match (was_contact, contact) {
+            (false, true) => PenPhase::Down,
+            (true, true) => PenPhase::Move,
+            (true, false) => PenPhase::Up,
+            (false, false) => PenPhase::Hover,
+        };
+        // A lift reports no buttons: it is the lift of the end that was down.
+        let tool = match (phase, active) {
+            (PenPhase::Up, Some(a)) => a.tool,
+            _ if e.source == Source::Eraser || e.buttons & ERASER != 0 => PenTool::Eraser,
+            _ => PenTool::Tip,
+        };
+        let degrees = |d: Option<f32>| d.filter(|d| d.is_finite());
+        let tilt = degrees(e.sample.tilt.x)
+            .zip(degrees(e.sample.tilt.y))
+            .map(|(x, y)| Vec2::new(x.clamp(-90.0, 90.0).to_radians(), y.clamp(-90.0, 90.0).to_radians()));
+        let twist = degrees(e.sample.twist).map(|d| d.rem_euclid(360.0).to_radians());
+        // A platform may not say what a pen has, and send 0.5 for pressure and 0 for tilt and twist
+        // when the hardware has none. So each is the pen's from the first other value it reports.
+        self.caps.hover |= phase == PenPhase::Hover && matches!(e.phase, Phase::Move | Phase::Enter);
+        self.caps.pressure |= contact && pressure.is_some_and(|p| p > 0.0 && p != NO_PRESSURE);
+        self.caps.tilt |= tilt.is_some_and(|t| t != Vec2::ZERO);
+        self.caps.twist |= twist.is_some_and(|t| t != 0.0);
+        self.caps.eraser |= tool == PenTool::Eraser;
+        let pressed = PenButtons { barrel: e.buttons & BARREL != 0, side: e.buttons & SIDE != 0 };
+        self.caps.barrel |= pressed.barrel;
+        self.caps.side |= pressed.side;
+        // A contact's samples carry every button held since it began, its lift too.
+        let held = match (was_contact, active) {
+            (true, Some(a)) => PenButtons { barrel: a.held.barrel || pressed.barrel, side: a.held.side || pressed.side },
+            _ => pressed,
+        };
+        let buttons = if was_contact || contact { held } else { pressed };
+        out.push(PenSample {
+            pen,
+            phase,
+            pos,
+            time,
+            contact,
+            pressure: pressure.filter(|_| contact && self.caps.pressure),
+            tilt: tilt.filter(|_| self.caps.tilt),
+            twist: twist.filter(|_| self.caps.twist),
+            tool,
+            buttons,
+        });
+        out.caps = self.caps;
+        self.active = Some(Active { pointer: e.id, pen, contact, at: pos, time, tool, held: if contact { held } else { PenButtons::default() } });
+    }
+
+    /// Every contact was lost (the window lost the focus): no pen will be heard lifted.
+    pub fn lose(&mut self, out: &mut PenFrame) {
+        if let Some(a) = self.active {
+            out.push(PenSample::new(a.pen, PenPhase::Cancel, a.at, a.time));
+            self.leave(a, a.time, out);
+        }
+    }
+
+    /// Where the pen is in contact, if it is.
+    pub fn contact_at(&self) -> Option<Pos2> {
+        self.active.filter(|a| a.contact).map(|a| a.at)
+    }
+
+    fn leave(&mut self, a: Active, time: f64, out: &mut PenFrame) {
+        out.push(PenSample::new(a.pen, PenPhase::Leave, a.at, time));
+        self.active = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::PointerButton;
 
     const P: Pos2 = Pos2::new(10.0, 20.0);
 
@@ -329,34 +527,6 @@ mod tests {
         let f = frame(vec![sample(PenPhase::Down, P), sample(PenPhase::Up, P), sample(PenPhase::Cancel, P), sample(PenPhase::Down, q)]);
         assert_eq!(f.tip_lift(), None);
         assert_eq!(f.tip_press(), Some(q));
-    }
-
-    /// An Apple Pencil tap on an iPad, as Safari reported it: `pointerup` at (197, 272) and
-    /// `touchend` at (199.5, 274), and eframe's two releases in one frame. It is a pen tap.
-    #[test]
-    fn safari_reports_a_pencil_lift_twice_a_few_points_apart() {
-        let (up, end) = (egui::pos2(197.0, 272.0), egui::pos2(199.5, 274.0));
-        let mut f = frame(vec![sample(PenPhase::Up, up)]);
-        f.claim_release(&[release(up), Event::PointerGone, release(end)]);
-        assert_eq!(f.pen_release, Some(end));
-    }
-
-    /// The lift is matched to the frame's last primary release, and only near it.
-    #[test]
-    fn a_release_far_from_the_lift_or_without_one_is_not_the_pens() {
-        let far = P + egui::vec2(40.0, 0.0);
-        let mut f = frame(vec![sample(PenPhase::Up, far)]);
-        f.claim_release(&[release(P)]);
-        assert_eq!(f.pen_release, None, "the lift was elsewhere");
-        let mut f = frame(vec![sample(PenPhase::Up, P)]);
-        f.claim_release(&[release(P), release(far)]);
-        assert_eq!(f.pen_release, None, "a later release elsewhere is the frame's last");
-        let mut f = frame(vec![sample(PenPhase::Down, P)]);
-        f.claim_release(&[release(P)]);
-        assert_eq!(f.pen_release, None, "no lift");
-        let mut f = frame(vec![sample(PenPhase::Up, P)]);
-        f.claim_release(&[]);
-        assert_eq!(f.pen_release, None, "no release");
     }
 
     /// A frame holds at most `MAX_SAMPLES`, and its last sample is the newest.
@@ -421,7 +591,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        app.raw_input_hook_with_pen(&ctx, &mut raw, PenFrame { finger_down: Some(at), ..Default::default() });
+        let mut input = PointerFrame::default();
+        input.push(PointerEvent::new(Source::Touch, 3, Phase::Down, at, 0.0));
+        app.raw_input_hook_with_input(&ctx, &mut raw, input);
         let touch = raw.events.iter().find(|e| matches!(e, Event::Touch { .. }));
         assert!(matches!(touch, Some(Event::Touch { phase: egui::TouchPhase::Start, force: None, pos, .. }) if *pos == at), "{:?}", raw.events);
     }

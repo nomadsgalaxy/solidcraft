@@ -1,9 +1,11 @@
 # Pen recordings
 
-Each pen backend is a thin listener and a pure mapping function into the pen model
-(`crates/ui-egui/src/pen.rs`). We can't put every pen on every platform in CI, so the mapping is
-tested from recordings: the raw events a platform reported, one JSON object a line, and next to
-each the samples they must map to.
+Each platform hands the app its raw pointer events (`input_sources`, docs/input-sources.md), and
+`PenMapper` in `crates/ui-egui/src/pen.rs` reads the pen's into the pen model. We can't put every
+pen on every platform in CI, so that path is tested from recordings: the raw events a platform
+reported, one JSON object a line, and next to each the samples they must map to. The web tests
+turn each line back into the browser event it was and run it through `pointer_stream`, as the app
+does.
 
 | File | Backend | Where it comes from |
 |---|---|---|
@@ -24,8 +26,8 @@ each the samples they must map to.
 | `chrome155-linux-elan2513-taps.jsonl` | the app's click rule (`crates/ui-egui/src/pen.rs`) | The HP Envy x360's pen in Chrome 155 on Linux, from a beta session, 2026-11-30: its 29 taps of under 150 ms, each as its moves and lift relative to the press (points, milliseconds). Not a pointer event recording, so it has no expected file. |
 | `chrome55-android7-directstylus.jsonl` | web | NVIDIA Shield Tablet, its passive DirectStylus, Android 7.0, Chrome 55. Recorded 2026-11-29. The first three of nine strokes. |
 
-The three device recordings were made with a test page that logged every pointer event, before
-`?pen-record` existed, and converted to its format: the pen's `pointerdown`, `pointermove`,
+The three device recordings were made with a test page that logged every pointer event, and
+converted to this format: the pen's `pointerdown`, `pointermove`,
 `pointerup`, `pointercancel`, `lostpointercapture` and `pointerleave`, with `on_canvas` true. The
 Shield's page did not log `pointerleave`, and Chrome 55 has no `twist`, which is 0 there.
 
@@ -38,17 +40,18 @@ is doing, and each run of hovers or moves between them as its phase and how many
 
 ## Recording a session in the web app
 
-1. Open the web app with `?pen-record` added to its address and open the browser's console.
-2. With the pen: hover in, tap, drag with the barrel button held, flip to the eraser and rub,
-   hover out. Leave out what your pen doesn't have.
-3. Copy the console's lines that are JSON objects into `<browser>-<system>-<pen>.jsonl` in this
-   folder, and add a row to the table above with the device, the system and the browser version.
-4. Write its expected file and read it before committing: every phase should be what you did.
+1. Record a session in a Pen Preview beta of the web app, which keeps its pointer and touch
+   events. With the pen: hover in, tap, drag with the barrel button held, flip to the eraser and
+   rub, hover out. Leave out what your pen doesn't have.
+2. Turn the session's pointer events into `<browser>-<system>-<pen>.jsonl` in this folder (the
+   beta portal's `to-pen-fixture`), and add a row to the table above with the device, the system
+   and the browser version.
+3. Write its expected file and read it before committing: every phase should be what you did.
 
    ```sh
    SOLIDCRAFT_PEN_EXPECTED="$PWD/crates/ui-egui/src/test_data/pen" cargo test -p solidcraft-web recordings_map
    ```
 
-5. Add the pair to `RECORDINGS` in `apps/solidcraft-web/src/pen.rs`.
+4. Add the pair to `RECORDINGS` in `apps/solidcraft-web/src/pen.rs`.
 
 A recording holds positions on the canvas and nothing of the design, the page or the machine.

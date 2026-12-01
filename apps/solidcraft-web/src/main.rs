@@ -4,8 +4,7 @@
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
-//! host page (no application bar or start page; nothing kept in the browser; #8517),
-//! `?pen-record` writes a pen's raw events to the console, to record a test fixture (`pen`).
+//! host page (no application bar or start page; nothing kept in the browser; #8517).
 //! `?touch-log` (on by itself on a `beta.` host) writes warnings about fingers: each `touchstart`
 //! and finger `pointerdown` (its target, whether it was prevented), what eframe made of each
 //! frame's touches, and whether touchscreen navigation took a finger and why not
@@ -36,6 +35,7 @@ mod linked;
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
 mod pen;
+mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
@@ -560,8 +560,8 @@ mod web {
         wheel_samples: Rc<std::cell::RefCell<Vec<solidcraft_ui_egui::wheel_hint::WheelSample>>>,
         /// The mouse buttons the browser holds, which egui's are kept to (`mouse_buttons`).
         mouse_buttons: Rc<std::cell::RefCell<crate::mouse_buttons::Tracker>>,
-        /// What the browser's pen and fingers did since the last frame (`pen`).
-        pen: Rc<std::cell::RefCell<crate::pen::Backend>>,
+        /// The canvas's pointer events since the last frame, source and all (`pointer_stream`).
+        pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
         prefs_warning: Option<String>,
@@ -1535,10 +1535,14 @@ mod web {
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-            // First, so the pen's release is found among eframe's own events and everything after
-            // sees the buttons the browser holds.
-            let pen = self.pen.borrow_mut().take(&raw.events);
-            let from_eframe = crate::pen::touch_log().then(|| crate::pen::touch_frame_summary(&raw.events, pen.finger_down.is_some())).flatten();
+            // First, so everything after sees the buttons the browser holds.
+            let from_eframe = crate::pen::touch_log()
+                .then(|| {
+                    use solidcraft_ui_egui::input_sources::{Phase, Source};
+                    let finger_down = self.pointer_stream.borrow().events.iter().any(|e| e.source == Source::Touch && e.phase == Phase::Down && e.on_canvas);
+                    crate::pen::touch_frame_summary(&raw.events, finger_down)
+                })
+                .flatten();
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
@@ -1560,7 +1564,9 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            self.app.raw_input_hook_with_pen(ctx, raw, pen);
+            // The raw pointer stream: the pen model, Pencil mode and pen clicks read the source from it.
+            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
+            self.app.raw_input_hook_with_input(ctx, raw, input);
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
@@ -1812,7 +1818,7 @@ mod web {
                             }
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
-                        let pen = crate::pen::install(&window, &mouse_canvas, &cc.egui_ctx, crate::query_flag(&query(), "pen-record"));
+                        let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
                         // On by itself in the beta portal's sessions, which record console warnings.
                         let beta = window.location().hostname().is_ok_and(|host| host.starts_with("beta."));
                         if crate::query_flag(&query(), "touch-log") || beta {
@@ -1870,7 +1876,7 @@ mod web {
                             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::default(),
                             wheel_samples,
                             mouse_buttons,
-                            pen,
+                            pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
                             prefs_warning: None,
                             other_tab_prefs,

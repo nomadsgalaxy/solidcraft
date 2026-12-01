@@ -17,7 +17,8 @@
 //! hidden text input whenever a text field takes or gives up the keyboard, as a value box does
 //! while its manipulator is dragged.
 //! (A shim here, not a patch to eframe: its listeners stay as they are, this only adds what
-//! they miss.)
+//! they miss.) What made the input (a mouse, a pen, a finger) is not tracked here: the raw
+//! pointer stream (`pointer_stream`, `solidcraft_ui_egui::input_sources`) keeps it.
 
 use egui::{Event, Modifiers, NUM_POINTER_BUTTONS, PointerButton, Pos2};
 use solidcraft_ui_egui::context_menu::BrowserMenu;
@@ -279,7 +280,7 @@ pub fn egui_down(ctx: &egui::Context) -> [bool; NUM_POINTER_BUTTONS] {
 }
 
 #[cfg(target_arch = "wasm32")]
-/// Add the button events egui is missing.
+/// Add the button events egui is missing to hold what the browser holds.
 pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw: &mut egui::RawInput) {
     let mut tracker = tracker.borrow_mut();
     let Some(observed) = tracker.take() else { return };

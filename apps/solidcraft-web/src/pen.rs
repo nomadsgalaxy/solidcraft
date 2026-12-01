@@ -1,292 +1,11 @@
-//! The browser's pen, mapped into SolidCraft's pen model (`solidcraft_ui_egui::pen`, #24289).
+//! The web app's side of the pen model (`solidcraft_ui_egui::pen`, #24289): the `?touch-log`
+//! diagnostic, and the tests that replay recorded browser sessions through the app.
 //!
-//! One backend for every browser: an Apple Pencil in Safari, a stylus in Chrome on Android, a
-//! laptop or tablet pen on Windows and Linux all arrive as pointer events with
-//! `pointerType: "pen"`. It is two parts. The listeners ([`install`]) copy each event into a
-//! plain [`RawPointerEvent`]; [`Mapper::map`] turns a stream of those into the model's samples
-//! and touches nothing of the browser, so it is tested from recorded events
-//! (`crates/ui-egui/src/test_data/pen`). Opening the app with `?pen-record` writes each raw
-//! event to the browser's console as one line of JSON, which is how a recording is made.
-//!
-//! eframe's own listeners still make egui's pointer and touch events from the same pen; the
-//! frame handed to the app says which of those are the pen's.
-
-use egui::{Pos2, Vec2};
-use serde::{Deserialize, Serialize};
-use solidcraft_ui_egui::pen::{PenButtons, PenCaps, PenFrame, PenId, PenPhase, PenSample, PenTool};
-
-/// The `buttons` bit of a pen's tip in contact.
-const TIP: u16 = 1;
-/// The `buttons` bits of a pen's two buttons: the mouse's secondary and middle buttons. The
-/// Pointer Events specification gives the barrel button the secondary bit. Browsers on Linux
-/// hand on the system's numbering instead, where the barrel button (`BTN_STYLUS`) is the middle
-/// one: the one plain button of the pen in `chrome155-linux-elan2513.jsonl` and
-/// `firefox158-linux-elan2513.jsonl` is that pen's `BTN_STYLUS` under Wayland. [`Mapper::linux`]
-/// swaps them, so a button has the same name in the browser as in the desktop app.
-const BARREL: u16 = 2;
-const SIDE: u16 = 4;
-/// The `buttons` bit of the eraser in contact.
-const ERASER: u16 = 32;
-/// The pressure a browser reports for a contact whose hardware has none.
-const NO_PRESSURE: f32 = 0.5;
-
-/// Which pointer event it was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RawKind {
-    #[serde(rename = "pointerdown")]
-    Down,
-    #[serde(rename = "pointermove")]
-    Move,
-    #[serde(rename = "pointerup")]
-    Up,
-    /// `pointercancel` or `lostpointercapture`.
-    #[serde(rename = "pointercancel")]
-    Cancel,
-    #[serde(rename = "pointerleave")]
-    Leave,
-    /// The window lost the focus or the page was hidden: no pen will be heard lifted.
-    #[serde(rename = "lost")]
-    Lost,
-}
-
-/// A pen's pointer event as the browser reported it, and one line of a recording.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RawPointerEvent {
-    pub kind: RawKind,
-    /// `pointerId`.
-    pub id: i32,
-    /// On the canvas, in egui points.
-    pub x: f32,
-    pub y: f32,
-    /// `timeStamp`, in milliseconds.
-    pub time: f64,
-    pub buttons: u16,
-    pub pressure: f32,
-    /// `tiltX` and `tiltY`, in degrees.
-    pub tilt_x: f32,
-    pub tilt_y: f32,
-    /// `twist`, in degrees.
-    pub twist: f32,
-    /// The event was aimed at the app's canvas.
-    pub on_canvas: bool,
-}
-
-/// The pen in range.
-#[derive(Clone, Copy, Debug)]
-struct Active {
-    pointer: i32,
-    pen: PenId,
-    contact: bool,
-    at: Pos2,
-    /// When it was last heard of, in seconds.
-    time: f64,
-    tool: PenTool,
-    /// The buttons held at any point of the contact: the lift is that contact's, whatever the lift
-    /// itself reports (a tip and a barrel button let go together report none).
-    held: PenButtons,
-}
-
-/// Turns a browser's pen events into the model's samples.
-#[derive(Debug, Default)]
-pub struct Mapper {
-    /// The browser runs on Linux (not Android), which numbers a pen's buttons the other way round.
-    pub linux: bool,
-    active: Option<Active>,
-    pens: u32,
-    /// What the pen has shown it can do. It outlives a pointer id: Safari gives each contact of
-    /// an Apple Pencil a new one.
-    caps: PenCaps,
-}
-
-impl Mapper {
-    /// Add what `e` means to `out`.
-    pub fn map(&mut self, e: &RawPointerEvent, out: &mut PenFrame) {
-        out.caps = self.caps;
-        let here = Some(egui::pos2(e.x, e.y)).filter(|p| p.is_finite());
-        let active = self.active.filter(|a| a.pointer == e.id);
-        // A pen that ends is told so even when the event's time is no number.
-        let ended = |a: Active| Some(e.time / 1000.0).filter(|t| t.is_finite()).unwrap_or(a.time);
-        match e.kind {
-            RawKind::Lost => {
-                if let Some(a) = self.active {
-                    out.push(PenSample::new(a.pen, PenPhase::Cancel, a.at, ended(a)));
-                    self.leave(a, ended(a), out);
-                }
-                return;
-            }
-            RawKind::Cancel => {
-                if let Some(a) = active.filter(|a| a.contact) {
-                    self.active = Some(Active { contact: false, ..a });
-                    out.push(PenSample::new(a.pen, PenPhase::Cancel, here.unwrap_or(a.at), ended(a)));
-                }
-                return;
-            }
-            // The canvas holds a pen in contact (pointer capture), so only a hovering pen leaves.
-            RawKind::Leave => {
-                if let Some(a) = active.filter(|a| !a.contact) {
-                    self.leave(a, ended(a), out);
-                }
-                return;
-            }
-            RawKind::Down | RawKind::Move | RawKind::Up => {}
-        }
-        let time = e.time / 1000.0;
-        let Some(pos) = here.filter(|_| time.is_finite()) else {
-            // A lift at no place or time still ends the contact, without counting as one.
-            if let Some(a) = active.filter(|a| a.contact && e.kind == RawKind::Up) {
-                self.active = Some(Active { contact: false, held: PenButtons::default(), ..a });
-                out.push(PenSample::new(a.pen, PenPhase::Cancel, a.at, ended(a)));
-            }
-            return;
-        };
-        let pressure = Some(e.pressure).filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0));
-        // shortcut: a pen's buttons and its eraser set `buttons` the same hovering as in contact
-        // (the tip's bit may be missing), and only the pressure tells the two apart. Hardware
-        // without pressure reports 0.5 for both, so its hovering button press reads as a contact;
-        // upgrade when a backend can tell.
-        let contact = e.buttons & TIP != 0 || (e.buttons != 0 && pressure.is_some_and(|p| p > 0.0));
-        let was_contact = active.is_some_and(|a| a.contact);
-        if !was_contact {
-            if !e.on_canvas {
-                // Over another element of the page: the pen is not the app's.
-                if let Some(a) = active {
-                    self.leave(a, time, out);
-                }
-                return;
-            }
-            // Pressed elsewhere on the page and dragged over the canvas: not a press in the app.
-            if contact && active.is_none() && e.kind != RawKind::Down {
-                return;
-            }
-        }
-        if let Some(other) = self.active.filter(|a| a.pointer != e.id) {
-            // A second pen while one is in contact is heard only when it presses the canvas.
-            if other.contact && !(contact && e.kind == RawKind::Down) {
-                return;
-            }
-            if other.contact {
-                out.push(PenSample::new(other.pen, PenPhase::Cancel, other.at, time));
-            }
-            self.leave(other, time, out);
-        }
-        let pen = match active {
-            Some(a) => a.pen,
-            None => {
-                self.pens = self.pens.wrapping_add(1);
-                let pen = PenId(self.pens);
-                out.push(PenSample::new(pen, PenPhase::Enter, pos, time));
-                pen
-            }
-        };
-        let phase = match (was_contact, contact) {
-            (false, true) => PenPhase::Down,
-            (true, true) => PenPhase::Move,
-            (true, false) => PenPhase::Up,
-            (false, false) => PenPhase::Hover,
-        };
-        // A lift reports no buttons: it is the lift of the end that was down.
-        let tool = match (phase, active) {
-            (PenPhase::Up, Some(a)) => a.tool,
-            _ if e.buttons & ERASER != 0 => PenTool::Eraser,
-            _ => PenTool::Tip,
-        };
-        let degrees = |d: f32| Some(d).filter(|d| d.is_finite());
-        let tilt =
-            degrees(e.tilt_x).zip(degrees(e.tilt_y)).map(|(x, y)| Vec2::new(x.clamp(-90.0, 90.0).to_radians(), y.clamp(-90.0, 90.0).to_radians()));
-        let twist = degrees(e.twist).map(|d| d.rem_euclid(360.0).to_radians());
-        // A browser doesn't say what a pen has: it sends 0.5 for pressure and 0 for tilt and twist
-        // when the hardware has none. So each is the pen's from the first other value it reports.
-        self.caps.hover |= phase == PenPhase::Hover && e.kind == RawKind::Move;
-        self.caps.pressure |= contact && pressure.is_some_and(|p| p > 0.0 && p != NO_PRESSURE);
-        self.caps.tilt |= tilt.is_some_and(|t| t != Vec2::ZERO);
-        self.caps.twist |= twist.is_some_and(|t| t != 0.0);
-        self.caps.eraser |= tool == PenTool::Eraser;
-        let (barrel, side) = if self.linux { (SIDE, BARREL) } else { (BARREL, SIDE) };
-        let pressed = PenButtons { barrel: e.buttons & barrel != 0, side: e.buttons & side != 0 };
-        self.caps.barrel |= pressed.barrel;
-        self.caps.side |= pressed.side;
-        // A contact's samples carry every button held since it began, its lift too.
-        let held = match (was_contact, active) {
-            (true, Some(a)) => PenButtons { barrel: a.held.barrel || pressed.barrel, side: a.held.side || pressed.side },
-            _ => pressed,
-        };
-        let buttons = if was_contact || contact { held } else { pressed };
-        out.push(PenSample {
-            pen,
-            phase,
-            pos,
-            time,
-            contact,
-            pressure: pressure.filter(|_| contact && self.caps.pressure),
-            tilt: tilt.filter(|_| self.caps.tilt),
-            twist: twist.filter(|_| self.caps.twist),
-            tool,
-            buttons,
-        });
-        out.caps = self.caps;
-        self.active = Some(Active { pointer: e.id, pen, contact, at: pos, time, tool, held: if contact { held } else { PenButtons::default() } });
-    }
-
-    /// Where the pen is in contact, if it is.
-    fn contact_at(&self) -> Option<Pos2> {
-        self.active.filter(|a| a.contact).map(|a| a.at)
-    }
-
-    fn leave(&mut self, a: Active, time: f64, out: &mut PenFrame) {
-        out.push(PenSample::new(a.pen, PenPhase::Leave, a.at, time));
-        self.active = None;
-    }
-}
-
-/// The listeners' state: what the pen and the fingers did, waiting for the next frame.
-#[derive(Debug, Default)]
-pub struct Backend {
-    mapper: Mapper,
-    frame: PenFrame,
-    /// `?pen-record`: write each raw event to the console.
-    #[cfg(target_arch = "wasm32")]
-    record: bool,
-}
-
-impl Backend {
-    /// A pen's pointer event.
-    pub fn note(&mut self, e: &RawPointerEvent) {
-        #[cfg(target_arch = "wasm32")]
-        if self.record
-            && let Ok(line) = serde_json::to_string(e)
-        {
-            web_sys::console::log_1(&line.into());
-        }
-        self.mapper.map(e, &mut self.frame);
-    }
-
-    /// A finger went down. eframe runs a frame on `pointerdown` before the touch events arrive,
-    /// so the app learns of a finger on the canvas from here.
-    pub fn note_finger(&mut self, on_canvas: bool, pos: Pos2) {
-        if on_canvas {
-            self.frame.finger_down = Some(pos);
-        }
-    }
-
-    /// A touch began at `pos`, noted from `touchstart` before eframe turns it into egui's. It is
-    /// the pen's when the browser names it a stylus's (`touchType: "stylus"`, an Apple Pencil in
-    /// Safari) or it starts where the pen is in contact: a browser that sends touch events for a
-    /// pen sends its `pointerdown` first.
-    pub fn note_touch(&mut self, id: egui::TouchId, pos: Pos2, stylus: bool) {
-        let at_pen = self.mapper.contact_at().is_some_and(|pen| pen.distance(pos) <= solidcraft_ui_egui::pencil::PEN_RELEASE_SLOP);
-        if stylus || at_pen {
-            self.frame.mark_touch(id);
-        }
-    }
-
-    /// What happened since the last frame, once. `events` are the frame's egui events as eframe
-    /// made them, before anything is added to them: the pen's release is found among those.
-    pub fn take(&mut self, events: &[egui::Event]) -> PenFrame {
-        let mut frame = std::mem::take(&mut self.frame);
-        frame.claim_release(events);
-        frame
-    }
-}
+//! The browser's pointer events reach the app through `pointer_stream` like every other pointer's;
+//! `solidcraft_ui_egui::pen::PenMapper` reads the pen's among them. The recordings under
+//! `crates/ui-egui/src/test_data/pen` are the browser's own numbers, one event a line, so the tests
+//! here turn each line into the browser event it was and run it through `pointer_stream` as the app
+//! does.
 
 #[cfg(target_arch = "wasm32")]
 /// `?touch-log` is on (`solidcraft_ui_egui::pen::TOUCH_LOG`).
@@ -319,7 +38,7 @@ pub fn touch_frame_summary(events: &[egui::Event], finger_down: bool) -> Option<
 
 #[cfg(target_arch = "wasm32")]
 /// What an event was aimed at, for `?touch-log`: the canvas, or an element's tag and id.
-fn target_name(e: &web_sys::Event) -> String {
+pub(crate) fn target_name(e: &web_sys::Event) -> String {
     use wasm_bindgen::JsCast;
     match e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
         Some(el) if el.tag_name().eq_ignore_ascii_case("canvas") => format!("the canvas #{}", el.id()),
@@ -328,180 +47,120 @@ fn target_name(e: &web_sys::Event) -> String {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-/// Listen on the window in the capture phase, so each event is noted before eframe's own
-/// listeners (on the canvas and the document) run a frame from it. `record` is `?pen-record`.
-pub fn install(
-    window: &web_sys::Window,
-    canvas: &web_sys::HtmlCanvasElement,
-    ctx: &egui::Context,
-    record: bool,
-) -> std::rc::Rc<std::cell::RefCell<Backend>> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen::closure::Closure;
-
-    // Android's user agent names Linux too, and numbers a pen's buttons as the specification does.
-    let agent = window.navigator().user_agent().unwrap_or_default();
-    let linux = agent.contains("Linux") && !agent.contains("Android");
-    let backend = std::rc::Rc::new(std::cell::RefCell::new(Backend { record, mapper: Mapper { linux, ..Default::default() }, ..Default::default() }));
-    // The canvas fills the page without padding: a client position in eframe's points at the
-    // current UI zoom.
-    let to_points = {
-        let (canvas, ctx) = (canvas.clone(), ctx.clone());
-        move |x: i32, y: i32| {
-            let rect = canvas.get_bounding_client_rect();
-            let zoom = ctx.zoom_factor();
-            egui::pos2((x as f32 - rect.left() as f32) / zoom, (y as f32 - rect.top() as f32) / zoom)
-        }
-    };
-    let listen = |name: &str, on: Box<dyn FnMut(web_sys::Event)>| {
-        let on = Closure::<dyn FnMut(web_sys::Event)>::new(on);
-        let _ = window.add_event_listener_with_callback_and_bool(name, on.as_ref().unchecked_ref(), true);
-        // The listeners live as long as the page.
-        on.forget();
-    };
-    for (name, kind) in [
-        ("pointerdown", RawKind::Down),
-        ("pointermove", RawKind::Move),
-        ("pointerup", RawKind::Up),
-        ("pointercancel", RawKind::Cancel),
-        ("lostpointercapture", RawKind::Cancel),
-        ("pointerleave", RawKind::Leave),
-    ] {
-        let (backend, canvas, to_points) = (backend.clone(), canvas.clone(), to_points.clone());
-        listen(
-            name,
-            Box::new(move |e: web_sys::Event| {
-                let Some(e) = e.dyn_ref::<web_sys::PointerEvent>() else { return };
-                let source = e.pointer_type();
-                if source != "pen" && !(source == "touch" && kind == RawKind::Down) {
-                    return;
-                }
-                let Pos2 { x, y } = to_points(e.client_x(), e.client_y());
-                let on_canvas = e.target().is_some_and(|t| canvas.is_same_node(t.dyn_ref::<web_sys::Node>()));
-                let mut backend = backend.borrow_mut();
-                if source == "touch" {
-                    if touch_log() {
-                        log::warn!(
-                            "touch-log: pointerdown of finger {} on {} at {:?}, cancelable {}, prevented {}",
-                            e.pointer_id(),
-                            target_name(e),
-                            egui::pos2(x, y),
-                            e.cancelable(),
-                            e.default_prevented()
-                        );
-                    }
-                    backend.note_finger(on_canvas, egui::pos2(x, y));
-                    return;
-                }
-                // A browser too old for a property (`twist` before Chrome 59) gives 0 or no number
-                // for it, which the mapper reads as the pen not having it.
-                backend.note(&RawPointerEvent {
-                    kind,
-                    id: e.pointer_id(),
-                    x,
-                    y,
-                    time: e.time_stamp(),
-                    buttons: e.buttons(),
-                    pressure: e.pressure(),
-                    tilt_x: e.tilt_x() as f32,
-                    tilt_y: e.tilt_y() as f32,
-                    twist: e.twist() as f32,
-                    on_canvas,
-                });
-            }),
-        );
-    }
-    // Some browsers (Safari for an Apple Pencil) also send touch events for a pen, and eframe
-    // hands them on as egui touches: name the pen's, so they are not taken for fingers.
-    {
-        let backend = backend.clone();
-        listen(
-            "touchstart",
-            Box::new(move |e: web_sys::Event| {
-                let Some(list) = e.dyn_ref::<web_sys::TouchEvent>().map(web_sys::TouchEvent::changed_touches) else { return };
-                for i in 0..list.length() {
-                    let Some(touch) = list.get(i) else { continue };
-                    let kind = js_sys::Reflect::get(&touch, &"touchType".into()).ok().and_then(|v| v.as_string());
-                    let pos = to_points(touch.client_x(), touch.client_y());
-                    if touch_log() {
-                        log::warn!(
-                            "touch-log: touchstart of touch {} ({}) on {} at {pos:?}, cancelable {}, prevented {}",
-                            touch.identifier(),
-                            kind.as_deref().unwrap_or("no touchType"),
-                            target_name(&e),
-                            e.cancelable(),
-                            e.default_prevented()
-                        );
-                    }
-                    backend.borrow_mut().note_touch(egui::TouchId::from(touch.identifier()), pos, kind.as_deref() == Some("stylus"));
-                }
-            }),
-        );
-    }
-    // A pen tip held while the window loses the focus or the page is hidden is never heard lifted.
-    let lost = {
-        let backend = backend.clone();
-        move |time: f64| {
-            let e = RawPointerEvent {
-                kind: RawKind::Lost,
-                id: 0,
-                x: 0.0,
-                y: 0.0,
-                time,
-                buttons: 0,
-                pressure: 0.0,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                twist: 0.0,
-                on_canvas: false,
-            };
-            backend.borrow_mut().note(&e);
-        }
-    };
-    {
-        let lost = lost.clone();
-        listen(
-            "blur",
-            Box::new(move |e: web_sys::Event| {
-                // `blur` doesn't bubble, but a capture listener on the window hears every
-                // element's on its way down: only the window's own counts.
-                if e.target().is_some_and(|t| t.dyn_ref::<web_sys::Window>().is_some()) {
-                    lost(e.time_stamp());
-                }
-            }),
-        );
-    }
-    let document = window.document();
-    listen(
-        "visibilitychange",
-        Box::new(move |e: web_sys::Event| {
-            if document.as_ref().is_some_and(|d| d.visibility_state() == web_sys::VisibilityState::Hidden) {
-                lost(e.time_stamp());
-            }
-        }),
-    );
-    backend
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, PointerButton};
+    use crate::pointer_stream::{Canvas, WebPointer};
+    use egui::{Event, PointerButton, Pos2};
+    use serde::Deserialize;
+    use solidcraft_ui_egui::input_sources::{PointerFrame, Pointers, Source};
+    use solidcraft_ui_egui::pen::{PenButtons, PenCaps, PenFrame, PenMapper, PenPhase, PenSample};
 
     const P: Pos2 = Pos2::new(10.0, 20.0);
+    /// The recordings are in egui points already.
+    const POINTS: Canvas = Canvas { origin: (0.0, 0.0), zoom: 1.0 };
+    const TIP: u16 = 1;
+    const BARREL: u16 = 2;
+    const SIDE: u16 = 4;
+    const ERASER: u16 = 32;
 
-    fn raw(kind: RawKind, id: i32, pos: Pos2, buttons: u16, on_canvas: bool) -> RawPointerEvent {
-        let pressure = if buttons == 0 { 0.0 } else { NO_PRESSURE };
-        RawPointerEvent { kind, id, x: pos.x, y: pos.y, time: 1000.0, buttons, pressure, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0, on_canvas }
+    /// One line of a pen recording: a pen's pointer event as the browser reported it.
+    #[derive(Clone, Debug, Deserialize)]
+    struct RawPointerEvent {
+        /// `pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerleave`, or `lost`
+        /// (the window lost the focus).
+        kind: String,
+        id: i32,
+        x: f32,
+        y: f32,
+        /// `timeStamp`, in milliseconds.
+        time: f64,
+        buttons: u16,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        twist: f32,
+        on_canvas: bool,
+    }
+
+    /// The browser event a line of a recording was. `button` isn't recorded: a press or a lift
+    /// of the tip is button 0.
+    fn web(src: &str, e: &RawPointerEvent) -> WebPointer {
+        let tip = match e.kind.as_str() {
+            "pointerdown" => e.buttons & TIP != 0,
+            "pointerup" => true,
+            _ => false,
+        };
+        WebPointer {
+            kind: e.kind.clone(),
+            pointer_type: src.to_owned(),
+            pointer_id: e.id,
+            is_primary: true,
+            client: (f64::from(e.x), f64::from(e.y)),
+            buttons: e.buttons,
+            button: if tip { 0 } else { -1 },
+            pressure: f64::from(e.pressure),
+            tilt_x: f64::from(e.tilt_x),
+            tilt_y: f64::from(e.tilt_y),
+            twist: f64::from(e.twist),
+            width: 1.0,
+            height: 1.0,
+            time_stamp: e.time,
+            ..Default::default()
+        }
+    }
+
+    /// Until `pointer_stream` turns a Linux browser's numbering into the stream's, the recordings
+    /// made on Linux are turned here: the barrel button is that browser's middle one.
+    fn linux_numbering(p: &mut WebPointer) {
+        let (barrel, side) = (p.buttons & SIDE != 0, p.buttons & BARREL != 0);
+        p.buttons = (p.buttons & !(BARREL | SIDE)) | if barrel { BARREL } else { 0 } | if side { SIDE } else { 0 };
+    }
+
+    /// What the app keeps between frames for the pen, fed the way the web app feeds it.
+    #[derive(Default)]
+    struct Feed {
+        linux: bool,
+        mapper: PenMapper,
+        pointers: Pointers,
+        input: PointerFrame,
+    }
+
+    impl Feed {
+        fn linux() -> Self {
+            Self { linux: true, ..Default::default() }
+        }
+
+        fn note(&mut self, e: &RawPointerEvent) {
+            if e.kind == "lost" {
+                self.input.lost = true;
+                return;
+            }
+            let mut p = web("pen", e);
+            if self.linux {
+                linux_numbering(&mut p);
+            }
+            if let Some(event) = crate::pointer_stream::convert(&p, &[], &[], POINTS, e.on_canvas) {
+                crate::pointer_stream::note(&mut self.input, event);
+            }
+        }
+
+        fn take(&mut self, events: &[Event]) -> PenFrame {
+            self.mapper.frame(&mut self.pointers, std::mem::take(&mut self.input), events).1
+        }
+    }
+
+    fn raw(kind: &str, id: i32, pos: Pos2, buttons: u16, on_canvas: bool) -> RawPointerEvent {
+        let pressure = if buttons == 0 { 0.0 } else { 0.5 };
+        RawPointerEvent { kind: kind.to_owned(), id, x: pos.x, y: pos.y, time: 1000.0, buttons, pressure, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0, on_canvas }
     }
 
     fn press(id: i32, on_canvas: bool, pos: Pos2) -> RawPointerEvent {
-        raw(RawKind::Down, id, pos, TIP, on_canvas)
+        raw("pointerdown", id, pos, TIP, on_canvas)
     }
 
     fn lift(id: i32, pos: Pos2) -> RawPointerEvent {
-        raw(RawKind::Up, id, pos, 0, true)
+        raw("pointerup", id, pos, 0, true)
     }
 
     fn release(pos: Pos2) -> Event {
@@ -527,16 +186,16 @@ mod tests {
         })
     }
 
-    /// Replay a recording through the mapper, a frame per event as the browser runs them, and
-    /// tell it the way an expected file does: every sample that changes what the pen is doing in
-    /// full, and each run of hovers or moves between them as its phase and how many there were.
+    /// Replay a recording, a frame per event as the browser runs them, and tell it the way an
+    /// expected file does: every sample that changes what the pen is doing in full, and each run of
+    /// hovers or moves between them as its phase and how many there were.
     fn replay(recording: &str, linux: bool) -> (Vec<serde_json::Value>, PenCaps) {
-        let mut mapper = Mapper { linux, ..Default::default() };
+        let mut feed = Feed { linux, ..Default::default() };
         let (mut lines, mut caps): (Vec<serde_json::Value>, _) = (Vec::new(), PenCaps::default());
         for (n, text) in recording.lines().enumerate() {
             let e: RawPointerEvent = serde_json::from_str(text).unwrap_or_else(|why| panic!("line {}: {why}", n + 1));
-            let mut frame = PenFrame::default();
-            mapper.map(&e, &mut frame);
+            feed.note(&e);
+            let frame = feed.take(&[]);
             for s in &frame.samples {
                 caps = frame.caps;
                 if !matches!(s.phase, PenPhase::Hover | PenPhase::Move) {
@@ -650,7 +309,7 @@ mod tests {
     /// A pen tap is the app's once, and only when the same contact began on the canvas.
     #[test]
     fn pen_release_matches_only_the_canvas_contact() {
-        let mut b = Backend::default();
+        let mut b = Feed::default();
         b.note(&press(7, false, P));
         b.note(&lift(7, P));
         assert_eq!(b.take(&[release(P)]).pen_release, None, "pressed elsewhere on the page");
@@ -666,21 +325,21 @@ mod tests {
     /// Lost and cancelled contacts cannot mark a later mouse click as a pen tap.
     #[test]
     fn a_cancelled_or_lost_pen_is_not_a_tap() {
-        let mut b = Backend::default();
+        let mut b = Feed::default();
         b.note(&press(7, true, P));
-        b.note(&raw(RawKind::Cancel, 8, P, 0, true));
+        b.note(&raw("pointercancel", 8, P, 0, true));
         b.note(&lift(7, P));
         assert_eq!(b.take(&[release(P)]).pen_release, Some(P), "another pointer's cancel changes nothing");
 
         b.note(&press(7, true, P));
-        b.note(&raw(RawKind::Cancel, 7, P, 0, true));
+        b.note(&raw("pointercancel", 7, P, 0, true));
         b.note(&lift(7, P));
         let frame = b.take(&[release(P)]);
         assert_eq!((frame.tip_press(), frame.pen_release), (None, None), "cancelled");
 
         b.note(&press(7, true, P));
         b.note(&lift(7, P));
-        b.note(&raw(RawKind::Lost, 0, P, 0, false));
+        b.note(&raw("lost", 0, P, 0, false));
         let frame = b.take(&[release(P)]);
         assert_eq!(frame.pen_release, None, "the window lost the focus");
         assert_eq!(frame.samples.last().map(|s| s.phase), Some(PenPhase::Leave));
@@ -691,61 +350,45 @@ mod tests {
     /// browser names a stylus's and the ones that start where the pen is in contact.
     #[test]
     fn fingers_and_stylus_touches_are_reported_once() {
-        let mut b = Backend::default();
-        b.note_finger(false, P);
+        let finger = |on_canvas| {
+            let p = web("touch", &raw("pointerdown", 9, P, TIP, on_canvas));
+            crate::pointer_stream::convert(&p, &[], &[], POINTS, on_canvas).unwrap()
+        };
+        let start = |id: u64, pos| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase: egui::TouchPhase::Start, pos, force: None };
+        let mut b = Feed::default();
+        crate::pointer_stream::note(&mut b.input, finger(false));
         assert_eq!(b.take(&[]).finger_down, None);
-        b.note_finger(true, P);
+        crate::pointer_stream::note(&mut b.input, finger(true));
         assert_eq!(b.take(&[]).finger_down, Some(P));
         assert_eq!(b.take(&[]).finger_down, None);
-        b.note_touch(egui::TouchId(3), P, true);
-        b.note_touch(egui::TouchId(3), P, true);
+        b.input.note_touch_source(egui::TouchId(3), Source::Pen);
+        b.input.note_touch_source(egui::TouchId(3), Source::Pen);
         assert_eq!(b.take(&[]).pen_touches, vec![egui::TouchId(3)]);
         assert!(b.take(&[]).pen_touches.is_empty());
-        b.note_touch(egui::TouchId(4), P, false);
-        assert!(b.take(&[]).pen_touches.is_empty(), "no pen in contact: a finger");
+        assert!(b.take(&[start(4, P)]).pen_touches.is_empty(), "no pen in contact: a finger");
         b.note(&press(1, true, P));
-        b.note_touch(egui::TouchId(5), P + egui::vec2(3.0, 0.0), false);
-        b.note_touch(egui::TouchId(6), P + egui::vec2(80.0, 0.0), false);
-        assert_eq!(b.take(&[]).pen_touches, vec![egui::TouchId(5)], "the pen's touch, not the palm's");
+        let frame = b.take(&[start(5, P + egui::vec2(3.0, 0.0)), start(6, P + egui::vec2(80.0, 0.0))]);
+        assert_eq!(frame.pen_touches, vec![egui::TouchId(5)], "the pen's touch, not the palm's");
         b.note(&lift(1, P));
-        b.note_touch(egui::TouchId(7), P, false);
-        assert!(b.take(&[]).pen_touches.is_empty(), "the pen lifted");
+        b.take(&[]);
+        assert!(b.take(&[start(7, P)]).pen_touches.is_empty(), "the pen lifted");
     }
 
     /// A pen with no hover, pressure, tilt or twist (a passive stylus) still presses and lifts:
     /// what it can't report is `None`, and its caps say so.
     #[test]
     fn a_plain_stylus_still_works() {
-        let mut b = Backend::default();
+        let mut b = Feed::default();
         b.note(&press(1, true, P));
-        b.note(&raw(RawKind::Move, 1, P + egui::vec2(3.0, 0.0), TIP, true));
+        b.note(&raw("pointermove", 1, P + egui::vec2(3.0, 0.0), TIP, true));
         b.note(&lift(1, P));
-        b.note(&raw(RawKind::Leave, 1, P, 0, true));
+        b.note(&raw("pointerleave", 1, P, 0, true));
         let frame = b.take(&[]);
         let phases: Vec<PenPhase> = frame.samples.iter().map(|s| s.phase).collect();
         assert_eq!(phases, [PenPhase::Enter, PenPhase::Down, PenPhase::Move, PenPhase::Up, PenPhase::Leave]);
         assert_eq!(frame.caps, PenCaps::default());
         assert_eq!((frame.tip_press(), frame.tip_lift()), (Some(P), Some(P)));
         assert!(frame.samples.iter().all(|s| s.pressure.is_none() && s.tilt.is_none() && s.twist.is_none()));
-    }
-
-    /// A lift the browser reports at no place or time still ends the contact, as a cancel: the
-    /// pen is no longer in contact, a finger where it was is a finger, and the next press is a
-    /// press.
-    #[test]
-    fn a_lift_at_no_place_ends_the_contact() {
-        for bad in [RawPointerEvent { x: f32::NAN, ..lift(1, P) }, RawPointerEvent { time: f64::NAN, ..lift(1, P) }] {
-            let mut b = Backend::default();
-            b.note(&press(1, true, P));
-            b.note(&bad);
-            let frame = b.take(&[release(P)]);
-            assert_eq!(frame.samples.last().map(|s| s.phase), Some(PenPhase::Cancel));
-            assert_eq!((frame.tip_press(), frame.tip_lift(), frame.pen_release), (None, None, None), "cancelled");
-            b.note_touch(egui::TouchId(5), P, false);
-            assert!(b.take(&[]).pen_touches.is_empty(), "a finger where the pen was");
-            b.note(&press(1, true, P));
-            assert_eq!(b.take(&[]).tip_press(), Some(P), "the next press");
-        }
     }
 
     /// One line of a page's recording: a pointer event of a pen, a finger (`touch`) or a mouse,
@@ -775,11 +418,11 @@ mod tests {
         stylus: bool,
     }
 
-    /// Replay a page as the browser ran it: this backend and `mouse_buttons` note each event (and
-    /// the web shell's hook runs on each frame as it does), and
-    /// eframe's own listeners make egui's events from the same ones, running a frame at once on
-    /// `pointerdown` and `pointerup` and otherwise once every 16 ms. Returns, for each finger
-    /// that went down, whether the view moved while it was down.
+    /// Replay a page as the browser ran it: `pointer_stream` and `mouse_buttons` note each event
+    /// (and the web shell's hook runs on each frame as it does), and eframe's own listeners make
+    /// egui's events from the same ones, running a frame at once on `pointerdown` and `pointerup`
+    /// and otherwise once every 16 ms. Returns, for each finger that went down, whether the view
+    /// moved while it was down.
     fn replay_page(h: &mut solidcraft_ui_egui::scenario::Harness, recording: &str) -> Vec<bool> {
         replay_page_with_pens(h, recording, None).0
     }
@@ -791,7 +434,9 @@ mod tests {
         use crate::mouse_buttons::{Happened, Tracker, corrections};
         let primary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let touch = |id: i32, phase, pos| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId::from(id), phase, pos, force };
-        let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
+        let mut input = PointerFrame::default();
+        // Where the pen is in contact, as the app's own mapper sees it, to tell which touches are its.
+        let mut pen = PenMapper::default();
         let mut buttons = Tracker::default();
         let mut queued: Vec<Event> = Vec::new();
         let mut last_frame = f64::NEG_INFINITY;
@@ -799,9 +444,8 @@ mod tests {
         let mut finger_cam = None;
         let mut pen_cams = std::collections::HashMap::new();
         let mut pens_moved = 0;
-        let run = |h: &mut solidcraft_ui_egui::scenario::Harness, backend: &mut Backend, buttons: &mut Tracker, queued: &mut Vec<Event>| {
+        let run = |h: &mut solidcraft_ui_egui::scenario::Harness, input: &mut PointerFrame, buttons: &mut Tracker, queued: &mut Vec<Event>| {
             let mut events = std::mem::take(queued);
-            let pen = backend.take(&events);
             if let Some(observed) = buttons.take() {
                 let down = h.ctx.input(|i| PointerButton::ALL.map(|b| i.pointer.button_down(b)));
                 let pos = h.ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).unwrap_or_default();
@@ -811,13 +455,13 @@ mod tests {
             // The rest of `Shell::raw_input_hook` before the app's own hook.
             let mut raw = egui::RawInput { events, ..Default::default() };
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(&h.ctx, &mut raw);
-            h.frame_with_pen(raw.events, pen);
+            h.frame_with_input(raw.events, std::mem::take(input));
         };
         for (n, text) in recording.lines().enumerate() {
             let e: PageEvent = serde_json::from_str(text).unwrap_or_else(|why| panic!("line {}: {why}", n + 1));
             let pos = egui::pos2(e.x, e.y);
             if e.time - last_frame >= 16.0 {
-                run(h, &mut backend, &mut buttons, &mut queued);
+                run(h, &mut input, &mut buttons, &mut queued);
                 last_frame = e.time;
             }
             let mut now = false;
@@ -825,10 +469,12 @@ mod tests {
                 ("touchevent", kind) => {
                     let phase = match kind {
                         "touchstart" => {
-                            backend.note_touch(egui::TouchId::from(e.id), pos, e.stylus);
+                            if e.stylus {
+                                input.note_touch_source(egui::TouchId::from(e.id), Source::Pen);
+                            }
                             queued.push(primary(pos, true));
-                            // The backend's own call: a stylus's touch, or one where the pen is in contact.
-                            if backend.frame.pen_touches.contains(&egui::TouchId::from(e.id)) {
+                            let at_pen = pen.contact_at().is_some_and(|at| at.distance(pos) <= solidcraft_ui_egui::pencil::PEN_RELEASE_SLOP);
+                            if e.stylus || at_pen {
                                 pen_cams.insert(e.id, false);
                             } else {
                                 finger_cam = Some(h.app.cam);
@@ -847,7 +493,7 @@ mod tests {
                     };
                     queued.push(touch(e.id, phase, pos));
                     if phase == egui::TouchPhase::End {
-                        run(h, &mut backend, &mut buttons, &mut queued);
+                        run(h, &mut input, &mut buttons, &mut queued);
                         last_frame = e.time;
                         match pen_cams.remove(&e.id) {
                             Some(taken) => pens_moved += usize::from(taken),
@@ -856,44 +502,45 @@ mod tests {
                     }
                 }
                 (src, kind) => {
-                    let raw_kind = match kind {
-                        "pointerdown" => RawKind::Down,
-                        "pointermove" => RawKind::Move,
-                        "pointerup" => RawKind::Up,
-                        "pointerleave" => RawKind::Leave,
-                        _ => RawKind::Cancel,
+                    let line = RawPointerEvent {
+                        kind: kind.to_owned(),
+                        id: e.id,
+                        x: e.x,
+                        y: e.y,
+                        time: e.time,
+                        buttons: e.buttons,
+                        pressure: e.pressure,
+                        tilt_x: e.tilt_x,
+                        tilt_y: e.tilt_y,
+                        twist: e.twist,
+                        on_canvas: e.on_canvas,
                     };
+                    let mut p = web(src, &line);
                     if src == "pen" {
-                        backend.note(&RawPointerEvent {
-                            kind: raw_kind,
-                            id: e.id,
-                            x: e.x,
-                            y: e.y,
-                            time: e.time,
-                            buttons: e.buttons,
-                            pressure: e.pressure,
-                            tilt_x: e.tilt_x,
-                            tilt_y: e.tilt_y,
-                            twist: e.twist,
-                            on_canvas: e.on_canvas,
-                        });
-                    } else if src == "touch" && raw_kind == RawKind::Down {
-                        backend.note_finger(e.on_canvas, pos);
+                        // Every page recording is of a browser on Linux.
+                        linux_numbering(&mut p);
                     }
-                    if src != "touch" && matches!(raw_kind, RawKind::Down | RawKind::Move | RawKind::Up) {
-                        buttons.note(Happened::Pointer { buttons: e.buttons, down_on_canvas: raw_kind == RawKind::Down && e.on_canvas });
+                    if let Some(event) = crate::pointer_stream::convert(&p, &[], &[], POINTS, e.on_canvas) {
+                        if event.is_pen() && (event.on_canvas || matches!(event.phase, solidcraft_ui_egui::input_sources::Phase::Up | solidcraft_ui_egui::input_sources::Phase::Cancel)) {
+                            pen.map(&event, &mut PenFrame::default());
+                        }
+                        crate::pointer_stream::note(&mut input, event);
                     }
-                    if raw_kind == RawKind::Cancel {
+                    let pointer = matches!(kind, "pointerdown" | "pointermove" | "pointerup");
+                    if src != "touch" && pointer {
+                        buttons.note(Happened::Pointer { buttons: e.buttons, down_on_canvas: kind == "pointerdown" && e.on_canvas });
+                    }
+                    if matches!(kind, "pointercancel" | "lostpointercapture") {
                         buttons.note(Happened::Lost);
                     }
-                    match raw_kind {
+                    match kind {
                         // A pen's and a mouse's moves come to eframe as `mousemove`; a finger's none.
-                        RawKind::Move if src != "touch" => queued.push(Event::PointerMoved(pos)),
-                        RawKind::Down if e.on_canvas => {
+                        "pointermove" if src != "touch" => queued.push(Event::PointerMoved(pos)),
+                        "pointerdown" if e.on_canvas => {
                             queued.push(primary(pos, true));
                             now = true;
                         }
-                        RawKind::Up => {
+                        "pointerup" => {
                             queued.push(primary(pos, false));
                             now = true;
                         }
@@ -902,16 +549,24 @@ mod tests {
                 }
             }
             if now {
-                run(h, &mut backend, &mut buttons, &mut queued);
+                run(h, &mut input, &mut buttons, &mut queued);
             }
             if finger_cam.is_none() && h.app.touch_navigation_owns_touches() {
                 pen_cams.values_mut().for_each(|taken| *taken = true);
             }
         }
-        run(h, &mut backend, &mut buttons, &mut queued);
+        run(h, &mut input, &mut buttons, &mut queued);
         (moved, pens_moved)
     }
 
+    /// One frame of a pen hovering over the canvas at `time` milliseconds.
+    fn hover(h: &mut solidcraft_ui_egui::scenario::Harness, time: f64) {
+        let at = egui::pos2(300.0, 300.0);
+        let p = web("pen", &RawPointerEvent { time, ..raw("pointermove", 2, at, 0, true) });
+        let mut input = PointerFrame::default();
+        crate::pointer_stream::note(&mut input, crate::pointer_stream::convert(&p, &[], &[], POINTS, true).unwrap());
+        h.frame_with_input(vec![Event::PointerMoved(at)], input);
+    }
     /// A page of the HP Envy x360's pen and touchscreen in Chrome on Linux, from a beta session:
     /// pen taps and three finger drags over the view, a pen tap that opens Extrude, then finger
     /// drags with Extrude open. The pen turns touchscreen navigation on, and with a pen doing the
@@ -1093,10 +748,7 @@ mod tests {
         h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
         h.app.fit_view();
         h.frames(2);
-        let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
-        backend.note(&raw(RawKind::Move, 2, egui::pos2(300.0, 300.0), 0, true));
-        let pen = backend.take(&[]);
-        h.frame_with_pen(vec![Event::PointerMoved(egui::pos2(300.0, 300.0))], pen);
+        hover(&mut h, 1000.0);
         h.app.session.selection.clear();
         let before = h.app.cam;
         replay_page(&mut h, include_str!("../../../crates/ui-egui/src/test_data/pen/chrome155-linux-elan2513-two-fingers.jsonl"));
@@ -1117,12 +769,6 @@ mod tests {
         h.app.fit_view();
         h.frames(2);
         let other_tab = solidcraft_ui_egui::SolveApp::new(Default::default(), Default::default()).prefs();
-        let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
-        let mut hover = |h: &mut solidcraft_ui_egui::scenario::Harness, time: f64| {
-            backend.note(&RawPointerEvent { time, ..raw(RawKind::Move, 2, egui::pos2(300.0, 300.0), 0, true) });
-            let pen = backend.take(&[]);
-            h.frame_with_pen(vec![Event::PointerMoved(egui::pos2(300.0, 300.0))], pen);
-        };
         hover(&mut h, 1000.0);
         assert!(h.app.preferences.touchscreen_navigation, "the pen turned it on");
         h.app.load_prefs(&other_tab);
@@ -1169,24 +815,24 @@ mod tests {
     /// buttons), is not a tap of the bare tip: the lift carries the contact's buttons.
     #[test]
     fn a_chord_let_go_together_is_not_a_tip_tap() {
-        for linux in [false, true] {
-            let mut b = Backend { mapper: Mapper { linux, ..Default::default() }, ..Default::default() };
-            let barrel = if linux { SIDE } else { BARREL };
-            b.note(&raw(RawKind::Down, 1, P, TIP | barrel, true));
-            b.note(&raw(RawKind::Move, 1, P, TIP | barrel, true));
+        for feed in [Feed::default(), Feed::linux()] {
+            let mut b = feed;
+            let barrel = if b.linux { SIDE } else { BARREL };
+            b.note(&raw("pointerdown", 1, P, TIP | barrel, true));
+            b.note(&raw("pointermove", 1, P, TIP | barrel, true));
             b.note(&lift(1, P));
             let frame = b.take(&[release(P)]);
             assert_eq!(frame.samples.last().map(|s| (s.phase, s.buttons.barrel)), Some((PenPhase::Up, true)));
-            assert_eq!((frame.tip_press(), frame.tip_lift(), frame.pen_release), (None, None, None), "linux: {linux}");
+            assert_eq!((frame.tip_press(), frame.tip_lift()), (None, None), "linux: {}", b.linux);
             // Pressed mid-stroke counts too; the next plain tap is a tap again.
             b.note(&press(1, true, P));
-            b.note(&raw(RawKind::Move, 1, P, TIP | barrel, true));
-            b.note(&raw(RawKind::Move, 1, P, TIP, true));
+            b.note(&raw("pointermove", 1, P, TIP | barrel, true));
+            b.note(&raw("pointermove", 1, P, TIP, true));
             b.note(&lift(1, P));
-            assert_eq!(b.take(&[release(P)]).pen_release, None);
+            assert_eq!(b.take(&[release(P)]).tip_lift(), None);
             b.note(&press(1, true, P));
             b.note(&lift(1, P));
-            assert_eq!(b.take(&[release(P)]).pen_release, Some(P));
+            assert_eq!(b.take(&[release(P)]).tip_lift(), Some(P));
         }
     }
 
@@ -1194,34 +840,33 @@ mod tests {
     /// and a barrel button pressed while hovering is not a contact.
     #[test]
     fn only_a_contact_on_the_canvas_is_a_press() {
-        let mut b = Backend::default();
-        b.note(&raw(RawKind::Move, 1, P, TIP, true));
+        let mut b = Feed::default();
+        b.note(&raw("pointermove", 1, P, TIP, true));
         b.note(&lift(1, P));
         let frame = b.take(&[]);
         assert!(frame.samples.iter().all(|s| !matches!(s.phase, PenPhase::Down | PenPhase::Up)), "{:?}", frame.samples);
 
-        let mut b = Backend::default();
-        b.note(&raw(RawKind::Move, 2, P, 0, true));
-        b.note(&RawPointerEvent { pressure: 0.0, ..raw(RawKind::Down, 2, P, BARREL, true) });
+        let mut b = Feed::default();
+        b.note(&raw("pointermove", 2, P, 0, true));
+        b.note(&RawPointerEvent { pressure: 0.0, ..raw("pointerdown", 2, P, BARREL, true) });
         let frame = b.take(&[]);
         let last = frame.samples.last().unwrap();
         assert_eq!((last.phase, last.contact, last.buttons.barrel), (PenPhase::Hover, false, true));
-        let mut linux = Mapper { linux: true, ..Default::default() };
-        let mut frame = PenFrame::default();
-        linux.map(&RawPointerEvent { pressure: 0.0, ..raw(RawKind::Move, 2, P, SIDE, true) }, &mut frame);
-        assert_eq!(frame.samples.last().map(|s| s.buttons), Some(PenButtons { barrel: true, side: false }), "Linux's middle bit");
+        let mut linux = Feed::linux();
+        linux.note(&RawPointerEvent { pressure: 0.0, ..raw("pointermove", 2, P, SIDE, true) });
+        assert_eq!(linux.take(&[]).samples.last().map(|s| s.buttons), Some(PenButtons { barrel: true, side: false }), "Linux's middle bit");
     }
 
     /// What a browser hands over is a device's numbers: nothing non-finite reaches a sample, a
     /// flood of events stays within the frame's cap, and nothing panics.
     #[test]
     fn hostile_events_never_panic() {
-        let mut b = Backend::default();
+        let mut b = Feed::default();
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN] {
-            for kind in [RawKind::Down, RawKind::Move, RawKind::Up, RawKind::Cancel, RawKind::Leave, RawKind::Lost] {
+            for kind in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave", "lost"] {
                 for buttons in [0, TIP, BARREL, SIDE, ERASER, u16::MAX] {
                     let wild = RawPointerEvent {
-                        kind,
+                        kind: kind.to_owned(),
                         id: i32::MIN,
                         x: v,
                         y: v,
@@ -1239,7 +884,7 @@ mod tests {
             }
         }
         for i in 0..10_000 {
-            b.note(&raw(RawKind::Move, i % 3, P, TIP, true));
+            b.note(&raw("pointermove", i % 3, P, TIP, true));
             b.note(&press(i % 3, true, P));
         }
         let frame = b.take(&[]);

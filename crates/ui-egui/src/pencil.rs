@@ -10,18 +10,20 @@
 //!   (touchscreen orbit, pan and pinch read the touch events, not the press). A finger on a
 //!   panel, a window, a button over the view or the view's axes still clicks as usual;
 //! - a finger double-tap on a planar face selects the face and starts a sketch on it
-//!   ([`finger_double_tap`]).
+//!   ([`finger_double_tap`]);
+//! - a palm, one touch that lands while the pen tip is down, neither clicks nor moves the view
+//!   until it lifts; a second touch landing beside it makes both fingers of one gesture, which
+//!   still pans and zooms the view while the pen is down (`palm`).
 //!
-//! The platform says what a contact is, through the pen model ([`PenFrame`]): the web app's
-//! pointer listeners see `pointerType` before eframe does. eframe runs a frame on `pointerdown`,
-//! before the browser's touch events arrive, so a finger is known from `finger_down` in that
-//! frame and from its touch events after it.
+//! The platform says what a contact is: the raw pointer stream (`input_sources`,
+//! docs/input-sources.md) keeps each event's source, and [`PlatformTaps`] is worked out from it.
+//! eframe runs a frame on `pointerdown`, before the browser's touch events arrive, so a finger is
+//! known from `finger_down` in that frame and from its touch events after it.
 
 use egui::{Event, PointerButton, Pos2, RawInput, TouchPhase};
 use serde_json::json;
 
 use crate::SolveApp;
-use crate::pen::PenFrame;
 use crate::viewport::{Hit, Proj};
 use solidcraft_engine::Sel;
 
@@ -53,7 +55,7 @@ pub(crate) fn is_pen_release(pen: Option<Pos2>, at: Pos2) -> bool {
 /// The first pen turns touchscreen navigation on, so fingers move the view on a device with a pen,
 /// until the user has set it themselves. `seen` is the setting as the last frame left it: a change
 /// since then is the user's, and from then on their choice stays. Returns whether a pen was here.
-pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Option<bool>, pen: &PenFrame) -> bool {
+pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Option<bool>, pen: &crate::pen::PenFrame) -> bool {
     let log = crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed);
     if seen.is_some_and(|s| s != prefs.touchscreen_navigation) {
         prefs.touchscreen_navigation_set_by_user = true;
@@ -76,6 +78,24 @@ pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Opt
     }
     *seen = Some(prefs.touchscreen_navigation);
     pen_here
+}
+
+/// What the platform knows about this frame's contacts and egui doesn't.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlatformTaps {
+    /// Where a pen tip was pressed in this frame.
+    pub pen_press: Option<Pos2>,
+    /// Where a pen tip was lifted: the primary release at this point is a pen tap.
+    pub pen_release: Option<Pos2>,
+    /// Where a finger went down on the app's canvas since the last frame.
+    pub finger_down: Option<Pos2>,
+    /// A pen tip is on the screen now.
+    pub pen_down: bool,
+    /// Touches the platform names a stylus's since the last frame. Safari sends touch events for
+    /// an Apple Pencil as well as pen pointer events, and eframe hands them on as egui touches.
+    pub stylus: Vec<egui::TouchId>,
+    /// Every contact was lost (the window lost the focus): none of them will be heard lifted.
+    pub lost: bool,
 }
 
 /// One finger on the screen.
@@ -105,6 +125,17 @@ pub(crate) struct Fingers {
     pub(crate) double_tap: Option<Pos2>,
     /// Touches that are a pen's, not a finger's: they are left out of the frame.
     pens: Vec<egui::TouchId>,
+    /// Palms: a single touch that landed while the pen tip was down, with where it is and
+    /// whether it landed in the open view. It neither clicks nor moves the view until it lifts
+    /// ([`filter`]).
+    palms: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2, bool)>,
+    /// Touches that landed while the pen was down but with another finger: a gesture, not a palm.
+    promoted: Vec<egui::TouchId>,
+    /// This frame's touches that are palms, for navigation to leave alone.
+    pub(crate) ignore_now: Vec<(egui::TouchDeviceId, egui::TouchId)>,
+    /// Palms that became fingers this frame (a second finger landed), with where each is now:
+    /// navigation starts them there.
+    pub(crate) promote_now: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2)>,
 }
 
 /// Whether `p` is on the open view: inside it, not under a panel or a window over it, and not on
@@ -121,20 +152,28 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 
 /// Before the frame: while a finger that went down in the open view is down, take the primary
 /// presses and releases the browser makes for it out of the frame, and note finger double-taps.
-/// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
-/// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
-/// With Pencil mode off only the pen's touches go.
-pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, pen: &PenFrame) {
-    // A pen's touches are never a finger's, Pencil mode or not: with touchscreen navigation on,
-    // an Apple Pencil's touches in Safari would otherwise move the view instead of selecting.
-    take_pen_touches(&mut app.viewport.fingers.pens, raw, pen);
-    let finger_down = pen.finger_down;
+/// A pen's touches (`PlatformTaps::stylus`: the ones the platform names a pen's, and the ones that
+/// start where the pen is in contact) are not a finger's: they leave the frame, Pencil mode or
+/// not, so neither this nor touchscreen navigation takes the pen for a finger, and its presses
+/// stay. With Pencil mode off only the pen's touches go.
+pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, taps: &PlatformTaps) {
+    // With touchscreen navigation on (the first pen turns it on), a pen's own touches would
+    // otherwise move the view instead of selecting.
+    take_pen_touches(&mut app.viewport.fingers.pens, raw, taps);
+    let finger_down = taps.finger_down;
     if !app.preferences.pencil_mode {
         let pens = std::mem::take(&mut app.viewport.fingers.pens);
         app.viewport.fingers = Fingers { pens, ..Fingers::default() };
         return;
     }
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    app.viewport.fingers.ignore_now.clear();
+    app.viewport.fingers.promote_now.clear();
+    if taps.lost {
+        // Their lifts won't come: no palm may stay to be joined by a later touch.
+        app.viewport.fingers.palms.clear();
+        app.viewport.fingers.promoted.clear();
+    }
     if let Some(p) = finger_down
         && in_view(app, ctx, p)
     {
@@ -154,6 +193,9 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
         .collect();
     for (device, id, phase, pos) in touches {
         let starts_in_view = phase == TouchPhase::Start && in_view(app, ctx, pos);
+        if palm(&mut app.viewport.fingers, device, id, phase, pos, taps.pen_down, starts_in_view, now) {
+            continue;
+        }
         let fingers = &mut app.viewport.fingers;
         match phase {
             TouchPhase::Start => {
@@ -214,11 +256,10 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     // A touch's press is also where egui learns the finger is (eframe sends no move before it):
     // the press becomes a move there, so the view still knows the finger is over it and
     // touchscreen navigation can take the gesture, but nothing is clicked.
-    let pen_press = pen.tip_press();
     for e in &mut raw.events {
         if let Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } = *e {
-            let tip = if pressed { pen_press } else { pen.pen_release };
-            if !is_pen_release(tip, pos) {
+            let pen = if pressed { taps.pen_press } else { taps.pen_release };
+            if !is_pen_release(pen, pos) {
                 *e = Event::PointerMoved(pos);
             }
         }
@@ -234,13 +275,86 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     }
 }
 
+/// Palm rejection while the pen tip is down. A single touch that lands while the pen is down
+/// is a palm: it is followed here, kept from clicking in the view (as any finger there is) and
+/// left out of navigation and finger taps until it lifts. A second touch that lands while that
+/// palm is still down makes both fingers: a two-finger gesture still pans and zooms the view
+/// while the pen draws. Returns whether the touch is a palm and is done with.
+#[allow(clippy::too_many_arguments)]
+fn palm(
+    fingers: &mut Fingers,
+    device: egui::TouchDeviceId,
+    id: egui::TouchId,
+    phase: TouchPhase,
+    pos: Pos2,
+    pen_down: bool,
+    in_view: bool,
+    now: f64,
+) -> bool {
+    if let Some(i) = fingers.palms.iter().position(|(d, t, _, _)| *d == device && *t == id) {
+        match phase {
+            TouchPhase::Move => {
+                if let Some(palm) = fingers.palms.get_mut(i)
+                    && pos.is_finite()
+                {
+                    palm.2 = pos;
+                }
+            }
+            TouchPhase::End | TouchPhase::Cancel => {
+                fingers.palms.remove(i);
+            }
+            TouchPhase::Start => {}
+        }
+        fingers.ignore_now.push((device, id));
+        return true;
+    }
+    if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+        fingers.promoted.retain(|p| *p != id);
+    }
+    if phase != TouchPhase::Start || !pen_down || fingers.promoted.contains(&id) {
+        return false;
+    }
+    if fingers.palms.is_empty() {
+        if pos.is_finite() && fingers.palms.len() < MAX_CONTACTS {
+            fingers.palms.push((device, id, pos, in_view));
+        }
+        if in_view {
+            if !fingers.holding {
+                fingers.held_since = now;
+            }
+            fingers.holding = true;
+        }
+        fingers.ignore_now.push((device, id));
+        return true;
+    }
+    // A second touch while the palm is down: both are fingers of one gesture. A palm that
+    // landed off the view (on a panel) can't take the view by joining one: navigation never
+    // hears of it, as of any touch that starts there.
+    for (d, t, at, landed_in_view) in std::mem::take(&mut fingers.palms) {
+        fingers.ignore_now.retain(|(id_d, id_t)| !(*id_d == d && *id_t == t));
+        if landed_in_view {
+            fingers.promote_now.push((d, t, at));
+        }
+        if fingers.promoted.len() < MAX_CONTACTS {
+            fingers.promoted.push(t);
+        }
+        if fingers.contacts.len() < MAX_CONTACTS && !fingers.contacts.iter().any(|c| c.device == d && c.id == t) {
+            fingers.contacts.push(Contact { device: d, id: t, start: at, at, since: now, moved: true });
+        }
+    }
+    if fingers.promoted.len() < MAX_CONTACTS {
+        fingers.promoted.push(id);
+    }
+    false
+}
+
 /// Name the frame's touches that are the pen's (`pens` follows them from their start), and take
 /// them out of the frame ([`drop_pen_touches`]).
-fn take_pen_touches(pens: &mut Vec<egui::TouchId>, raw: &mut RawInput, pen: &PenFrame) {
+fn take_pen_touches(pens: &mut Vec<egui::TouchId>, raw: &mut RawInput, taps: &PlatformTaps) {
     let mut ids = Vec::new();
     for e in &raw.events {
         let Event::Touch { id, phase, .. } = e else { continue };
-        let is_pen = if *phase == TouchPhase::Start { pen.pen_touches.contains(id) } else { pens.contains(id) };
+        let is_pen = if *phase == TouchPhase::Start { taps.stylus.contains(id) } else { pens.contains(id) };
         if !is_pen {
             continue;
         }
