@@ -185,12 +185,13 @@ fn recorded_two_finger_drag_pans_when_touch_navigation_is_enabled() {
 }
 
 #[test]
-fn recorded_pen_does_not_enable_touch_navigation() {
+fn recorded_pen_turns_on_touch_navigation() {
     let mut h = harness(834.0, 1078.0, 2.0);
     let result = replay(&mut h, PENCIL, Some(0.5));
     assert!(result.pointer_events > 0);
     assert!(result.touch_starts > 0);
-    assert!(!h.app.preferences.touchscreen_navigation);
+    assert!(h.app.preferences.touchscreen_navigation, "the first pen turns it on");
+    assert!(!h.app.preferences.touchscreen_navigation_set_by_user);
 }
 
 #[test]
