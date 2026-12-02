@@ -166,7 +166,7 @@ pub enum Target {
     },
     /// The quick menu at the cursor: the commands that take the selection (#5501).
     Quick,
-    /// A pen or finger tap on the selection: a few of the viewport menu's rows ([`TAP_ITEMS`]).
+    /// A pen or finger tap on the selection: a few of the viewport menu's rows.
     Tap,
     /// The Parts Library header's Sort by button: the card orders (#23334).
     PartsLibrarySort,
@@ -643,9 +643,6 @@ pub fn isolate_component_item(app: &SolveApp, id: u64, bodies: &[String]) -> Opt
     Some(isolate_bodies_item(app, bodies))
 }
 
-/// The viewport menu's rows a tap on the selection keeps, Exit Isolation added beside Isolate.
-const TAP_ITEMS: &[&str] = &["ui.selectOther", "ui.delete", "ui.hide", "ui.show", "browser.visibility", "ui.isolate", "ui.isolateOccurrence"];
-
 /// Open the tap menu at `at` over the selection (`select_other::tap_menu`): no ring, and Select
 /// Other… lists what is under the tap.
 pub(crate) fn open_tap(app: &mut SolveApp, at: Pos2) {
@@ -772,7 +769,12 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Quick => crate::quick_menu::items(app),
         Target::Tap => {
             let mut v = viewport_items(app);
-            v.retain(|item| TAP_ITEMS.contains(&item.id.as_str()));
+            v.retain(|item| {
+                matches!(
+                    item.id.as_str(),
+                    "ui.selectOther" | "ui.delete" | "ui.hide" | "ui.show" | "browser.visibility" | "ui.isolate" | "ui.isolateOccurrence"
+                )
+            });
             v
         }
         Target::HistoryControls => crate::timeline::transport_items(app),
