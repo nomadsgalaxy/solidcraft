@@ -41,10 +41,7 @@ impl Action {
 /// Whether to offer Pencil mode: a pen has been used, Pencil mode is off, the offer hasn't been
 /// answered, and it hasn't gone for this run. No side effects.
 pub(crate) fn offerable(app: &SolveApp) -> bool {
-    app.pointers.pen_caps().pen
-        && !app.preferences.pencil_mode
-        && !app.preferences.pen_offered
-        && !app.pen_offer.hidden
+    app.pointers.pen_caps().pen && !app.preferences.pencil_mode && !app.preferences.pen_offered && !app.pen_offer.hidden
 }
 
 /// Whether the offer is due this frame, for the shared toast (`viewport::transient_messages`) to
@@ -105,7 +102,12 @@ mod tests {
         let mut h = Harness::new();
         h.app.home.open = false;
         let mut frame = PointerFrame::default();
-        frame.push(PointerEvent { buttons: 1, button: Some(0), on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Down, egui::pos2(300.0, 300.0), 0.0) });
+        frame.push(PointerEvent {
+            buttons: 1,
+            button: Some(0),
+            on_canvas: true,
+            ..PointerEvent::new(Source::Pen, 1, Phase::Down, egui::pos2(300.0, 300.0), 0.0)
+        });
         h.app.pointers.begin_frame(frame, &[]);
         h.frames(3);
         h
@@ -153,7 +155,12 @@ mod tests {
         h.app.preferences.pencil_mode = true;
         h.app.home.open = false;
         let mut frame = PointerFrame::default();
-        frame.push(PointerEvent { buttons: 1, button: Some(0), on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Down, egui::pos2(300.0, 300.0), 0.0) });
+        frame.push(PointerEvent {
+            buttons: 1,
+            button: Some(0),
+            on_canvas: true,
+            ..PointerEvent::new(Source::Pen, 1, Phase::Down, egui::pos2(300.0, 300.0), 0.0)
+        });
         h.app.pointers.begin_frame(frame, &[]);
         h.frames(3);
         assert!(crate::scenario::rect_of("toast:pen_offer").is_none());
