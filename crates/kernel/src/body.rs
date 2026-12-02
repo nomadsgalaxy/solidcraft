@@ -3703,17 +3703,17 @@ impl Body {
     }
 
     /// The stretches of another body's contact `run` (from [`Body::edges_on_faces`] or
-    /// [`crate::flush_edges`]) that this body leaves open beside it, `air` that contact's own
-    /// ([`solidcore_ops::Body::open_stretches`]): where this body does not stand on it. This body
-    /// is only read.
+    /// [`crate::flush_edges`], or a stretch of one this gave) that this body leaves open beside
+    /// it, `gap` and `air` that contact's own ([`solidcore_ops::Body::open_stretches`]): where this
+    /// body does not stand on it, with the gap at each stretch's ends. This body is only read.
     ///
     /// # Errors
-    /// [`KernelError::Invalid`] for a `tol` that is not finite and positive or a coordinate that
-    /// is not finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
-    pub fn open_stretches(&self, run: [[f64; 3]; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
+    /// [`KernelError::Invalid`] for a `tol` that is not finite and positive or a coordinate or gap
+    /// that is not finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn open_stretches(&self, run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
         let form = self.exact_form("open stretches")?;
         let (body, _) = &*form;
-        body.open_stretches(run, air, tol).map_err(|e| ops_failure("open stretches", e))
+        body.open_stretches(run, gap, air, tol).map_err(|e| ops_failure("open stretches", e))
     }
 
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their
@@ -3932,12 +3932,19 @@ impl Body {
         if let Some((faces, _)) = self.held_answer(|h| h.counts()) {
             return faces;
         }
+        // A kernel that gives no counts is counted by the topology it gives.
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().face_count();
+        }
         if self.mesh.is_some() { 1 } else { self.record.topology().faces.len() }
     }
     /// B-rep edges (none for a mesh body).
     pub fn edge_count(&self) -> usize {
         if let Some((_, edges)) = self.held_answer(|h| h.counts()) {
             return edges;
+        }
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().edge_count();
         }
         self.record.topology().edges.len()
     }
