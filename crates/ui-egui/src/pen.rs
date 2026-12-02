@@ -332,7 +332,8 @@ impl PenMapper {
             Phase::Cancel => {
                 if let Some(a) = active.filter(|a| a.contact) {
                     self.active = Some(Active { contact: false, ..a });
-                    out.push(PenSample::new(a.pen, PenPhase::Cancel, here.unwrap_or(a.at), ended(a)));
+                    // A cancel's position may be made up (an end with no position): the pen was last seen at `a.at`.
+                    out.push(PenSample::new(a.pen, PenPhase::Cancel, a.at, ended(a)));
                 }
                 return;
             }
