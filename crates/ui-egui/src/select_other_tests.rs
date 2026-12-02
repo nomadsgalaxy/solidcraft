@@ -328,6 +328,8 @@ fn a_pen_or_finger_tap_on_the_selection_opens_the_tap_menu_instead_of_cycling() 
         h.frames(30);
         tap(&mut h, &at, source);
         assert_eq!(curves(&h), ["l1"], "{source:?}: the repeat tap keeps the selection");
+        assert!(h.app.viewport.context_menu.is_none(), "{source:?}: not until the double-tap window has passed");
+        h.frames(30);
         assert_eq!(h.app.menu.target, crate::context_menu::Target::Tap, "{source:?}");
         let menu = h.call("ui.menu", json!({}))["result"].clone();
         let items: Vec<&str> = menu["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).collect();
@@ -343,6 +345,7 @@ fn a_pen_or_finger_tap_on_the_selection_opens_the_tap_menu_instead_of_cycling() 
     tap(&mut h, &at, Source::Mouse);
     h.frames(30);
     tap(&mut h, &at, Source::Mouse);
+    h.frames(30);
     assert_eq!(curves(&h), ["l2"]);
     assert!(h.app.viewport.context_menu.is_none());
 }
