@@ -1,8 +1,9 @@
 //! Pencil mode (Preferences › Sketch, web app): pen and finger taps select; fingers move the view.
 //!
 //! With the preference on:
-//! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
-//!   clears the selection (`viewport::show`, `pen_select`);
+//! - a pen tap adds an item to the selection, a pen tap on a selected item opens the tap menu
+//!   (`select_other::tap_menu`), and a pen tap on empty space clears the selection
+//!   (`viewport::show`, `pen_select`);
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
 //! - a short, still finger tap in the open view clicks on lift ([`filter`]). Presses stay out

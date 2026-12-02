@@ -18,6 +18,8 @@
 //!   Esc or a click elsewhere closes the list.
 //! - Clicking again on the same spot with nothing changed selects the next thing in that list
 //!   (click cycling). The second click of a double-click keeps its own actions.
+//! - A pen or finger tap on something already selected opens a short menu at the tap instead
+//!   ([`tap_menu`]); its "Select Other…" row still reaches what lies underneath.
 //!
 //! The control channel's `ui.selectOther` opens, describes and picks from the list.
 
@@ -40,6 +42,9 @@ use solidcraft_theme::Tokens;
 pub const HOLD_SECS: f64 = 0.5;
 /// How far (screen points) a repeat click may be from the last one and still cycle.
 const CYCLE_SLOP: f32 = 4.0;
+/// A pen or finger tapping again where a mouse click would cycle opens the tap menu (whose
+/// "Select Other…" row reaches the rest). False: the repeat tap cycles, as a mouse click does.
+const TAP_MENU_BEFORE_CYCLING: bool = true;
 /// Indentation per nesting level in the tree view.
 const INDENT_STEP: f32 = 14.0;
 /// Popup width when category filter chips or tree nesting are shown.
@@ -1014,17 +1019,47 @@ pub fn note_click(app: &mut SolveApp, at: Pos2, sel: Option<Sel>) {
     remember(app, at, sel);
 }
 
+/// The last click and the rows a click at `at` would cycle through: none unless it repeats the
+/// last one with two things or more under it.
+fn cycle_rows(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(Cycle, Vec<Row>)> {
+    let c = app.viewport.select_other.cycle.clone()?;
+    if c.at.distance(at) > CYCLE_SLOP || c.key != cycle_key(app) || c.selection != app.session.selection {
+        return None;
+    }
+    let rows = rows_capped(app, proj, at, false).0;
+    (rows.len() >= 2).then_some((c, rows))
+}
+
+/// A plain tap at `at` by a pen or a finger (`pen`: Pencil mode already knows it for a pen) on
+/// `under`, which is already selected: open the tap menu there and return true. A mouse click is
+/// left to cycling and selecting as before.
+pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, pen: bool) -> bool {
+    use crate::input_sources::Source;
+    if !pen && !app.pointers.latest().is_some_and(|(source, _)| matches!(source, Source::Pen | Source::Touch)) {
+        return false;
+    }
+    // A pen's lift on Safari can clear the hover in the same frame as the release.
+    let under = match under {
+        Some(sel) => Some(sel.clone()),
+        None => {
+            let hits = crate::viewport::pick_cached(app, proj, at);
+            crate::viewport::candidate(app, &hits).map(|(_, sel)| sel)
+        }
+    };
+    if !under.is_some_and(|sel| crate::context_menu::in_selection(app, &sel)) {
+        return false;
+    }
+    if !TAP_MENU_BEFORE_CYCLING && cycle_rows(app, proj, at).is_some() {
+        return false;
+    }
+    crate::context_menu::open_tap(app, at);
+    true
+}
+
 /// A plain click at `at`: when it repeats the last one (same spot, nothing changed since), select
 /// the next thing under the cursor and return true.
 pub fn cycle_click(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
-    let Some(c) = app.viewport.select_other.cycle.clone() else { return false };
-    if c.at.distance(at) > CYCLE_SLOP || c.key != cycle_key(app) || c.selection != app.session.selection {
-        return false;
-    }
-    let rows = rows_capped(app, proj, at, false).0;
-    if rows.len() < 2 {
-        return false;
-    }
+    let Some((c, rows)) = cycle_rows(app, proj, at) else { return false };
     let next = rows.iter().position(|r| crate::selection::same_item(&r.sel, &c.chosen)).map_or(0, |k| (k + 1) % rows.len());
     let Some(row) = rows.get(next).cloned() else { return false };
     apply(app, &row, false, false);
