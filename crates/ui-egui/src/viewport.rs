@@ -10507,6 +10507,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         // Clicking again on the same spot selects the next thing under it (not
                         // the second click of a double-click, which has its own actions).
+                        // A pen or finger tap on the selection opens a short menu of what to do with it.
+                        None if !add
+                            && !resp.double_clicked()
+                            && crate::select_other::tap_menu(app, &proj, p, cand.as_ref().and_then(|(_, sel)| sel.as_ref()), pen_select) => {}
                         None if !pen_select && !add && !resp.double_clicked() && crate::select_other::cycle_click(app, &proj, p) => {}
                         None => {
                             // Clicking empty space clears the selection, and the woken centre
@@ -13779,9 +13783,9 @@ mod tests {
         tap(&mut h, a, true, Modifiers::NONE);
         assert_eq!(h.app.session.selection.len(), 2);
         tap(&mut h, a, true, Modifiers::NONE);
-        assert_eq!(h.app.session.selection, only_b, "a repeated tap removes only the tapped line");
-        tap(&mut h, a, true, Modifiers::NONE);
-        assert_eq!(h.app.session.selection.len(), 2);
+        assert_eq!(h.app.session.selection.len(), 2, "a repeated tap keeps the selection");
+        assert_eq!(h.app.menu.target, crate::context_menu::Target::Tap, "and opens the tap menu for it");
+        crate::context_menu::close(&mut h.app);
         tap(&mut h, empty, true, Modifiers::NONE);
         assert!(!h.app.session.has_selection());
 

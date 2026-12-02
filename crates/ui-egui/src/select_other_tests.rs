@@ -301,6 +301,51 @@ fn a_double_click_does_not_cycle() {
     assert!(curves(&h).contains(&"l1".to_string()), "{:?}", h.app.session.selection);
 }
 
+/// A tap at `at` by `source` as the web app reports it: egui's press and release beside the
+/// platform's pointer events.
+fn tap(h: &mut Harness, at: &Value, source: crate::input_sources::Source) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame};
+    let pos = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let stream = |phase: Phase| {
+        let mut input = PointerFrame::default();
+        input.push(PointerEvent { buttons: u16::from(phase == Phase::Down), button: Some(0), ..PointerEvent::new(source, 1, phase, pos, 0.0) });
+        input
+    };
+    h.frame_with_input(vec![egui::Event::PointerMoved(pos), button(true)], stream(Phase::Down));
+    h.frame_with_input(vec![button(false)], stream(Phase::Up));
+    h.frames(2);
+}
+
+#[test]
+fn a_pen_or_finger_tap_on_the_selection_opens_the_tap_menu_instead_of_cycling() {
+    use crate::input_sources::Source;
+    for source in [Source::Pen, Source::Touch] {
+        let (mut h, at) = two_lines();
+        tap(&mut h, &at, source);
+        assert_eq!(curves(&h), ["l1"], "{source:?}: the first tap selects");
+        h.frames(30);
+        tap(&mut h, &at, source);
+        assert_eq!(curves(&h), ["l1"], "{source:?}: the repeat tap keeps the selection");
+        assert_eq!(h.app.menu.target, crate::context_menu::Target::Tap, "{source:?}");
+        let menu = h.call("ui.menu", json!({}))["result"].clone();
+        let items: Vec<&str> = menu["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).collect();
+        assert_eq!(items, ["ui.selectOther", "ui.delete"], "{source:?}");
+        // Select Other… still reaches the line underneath.
+        let r = h.call("ui.menuPick", json!({"item": "ui.selectOther"}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.call("ui.selectOther", json!({"pick": 1}))["ok"], true);
+        assert_eq!(curves(&h), ["l2"], "{source:?}");
+    }
+    // A mouse still cycles.
+    let (mut h, at) = two_lines();
+    tap(&mut h, &at, Source::Mouse);
+    h.frames(30);
+    tap(&mut h, &at, Source::Mouse);
+    assert_eq!(curves(&h), ["l2"]);
+    assert!(h.app.viewport.context_menu.is_none());
+}
+
 #[test]
 fn the_viewport_menu_offers_select_other() {
     let (mut h, at) = two_lines();

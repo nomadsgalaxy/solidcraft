@@ -166,6 +166,8 @@ pub enum Target {
     },
     /// The quick menu at the cursor: the commands that take the selection (#5501).
     Quick,
+    /// A pen or finger tap on the selection: a few of the viewport menu's rows ([`TAP_ITEMS`]).
+    Tap,
     /// The Parts Library header's Sort by button: the card orders (#23334).
     PartsLibrarySort,
     /// A projection (link) listed under its sketch.
@@ -641,6 +643,24 @@ pub fn isolate_component_item(app: &SolveApp, id: u64, bodies: &[String]) -> Opt
     Some(isolate_bodies_item(app, bodies))
 }
 
+/// The viewport menu's rows a tap on the selection keeps, Exit Isolation added beside Isolate.
+const TAP_ITEMS: &[&str] = &["ui.selectOther", "ui.delete", "ui.hide", "ui.show", "browser.visibility", "ui.isolate", "ui.isolateOccurrence"];
+
+/// Open the tap menu at `at` over the selection (`select_other::tap_menu`): no ring, and Select
+/// Other… lists what is under the tap.
+pub(crate) fn open_tap(app: &mut SolveApp, at: Pos2) {
+    app.menu.opened = Some((at, crate::tool_modifiers::Held::default()));
+    app.menu.picked = None;
+    app.menu.over_geometry = true;
+    app.menu.section_plane = None;
+    app.menu.face = None;
+    app.menu.plane = None;
+    app.menu.axis = None;
+    crate::select_other::close(app);
+    // Not open_for: a tap is not a right-click the browser could have taken.
+    open_target(app, at, Target::Tap);
+}
+
 /// The eight radial commands, clockwise from the top.
 pub fn radial_items(app: &SolveApp) -> Vec<Item> {
     let key = crate::keymap::display_for(app, "edit.repeat").unwrap_or_default();
@@ -750,6 +770,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::WorkspaceOptions => crate::workspace::options_items(app),
         Target::AppBar { id } => crate::app_bar_custom::items(app, id.as_deref()),
         Target::Quick => crate::quick_menu::items(app),
+        Target::Tap => {
+            let mut v = viewport_items(app);
+            v.retain(|item| TAP_ITEMS.contains(&item.id.as_str()));
+            v
+        }
         Target::HistoryControls => crate::timeline::transport_items(app),
         Target::Timeline2dOptions => crate::timeline_2d::option_items(app),
         Target::PartsLibrarySort => crate::parts_library::sort_items(app),
@@ -3717,7 +3742,7 @@ fn pick_body(sel: &Sel) -> Option<&str> {
 /// above), a face, edge or vertex of a selected body counts, whether the body is selected on its
 /// own or through an occurrence: the menu is then about the bodies, and the right-click leaves
 /// the selection alone (#5849).
-fn in_selection(app: &SolveApp, sel: &Sel) -> bool {
+pub(crate) fn in_selection(app: &SolveApp, sel: &Sel) -> bool {
     context_target_selected(&app.session.selection, sel)
         || crate::brush_3d::selected_by_sketch(app, sel)
         || pick_body(sel).is_some_and(|body| crate::selection::holds_body(&app.session, body))
@@ -3995,7 +4020,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::WorkspaceOptions
         | Target::NamedViews
         | Target::ViewGizmo
-        | Target::Quick => true,
+        | Target::Quick
+        | Target::Tap => true,
         Target::Body { name } => crate::open_meshing::session_world(&app.session).body(name).is_some(),
         Target::Sketch { id } | Target::ReplaceSketchFile { sketch: id, .. } => {
             doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
@@ -4148,7 +4174,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && app.synthetic.is_empty()
     {
         app.menu.pending = None;
-        if target == Target::Viewport { open(app, at, crate::tool_modifiers::Held::default()) } else { open_for(app, at, target) }
+        match target {
+            Target::Viewport => open(app, at, crate::tool_modifiers::Held::default()),
+            Target::Tap => open_tap(app, at),
+            target => open_for(app, at, target),
+        }
     }
     let marking = app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     let can_start = app.tool.is_none()
