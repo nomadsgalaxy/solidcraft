@@ -301,6 +301,7 @@ pub mod panel_runtime;
 pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
+pub mod pen_buttons;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -1208,6 +1209,8 @@ pub struct SolveApp {
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
     /// frame to frame (`input_sources`, docs/input-sources.md).
     pub pointers: input_sources::Pointers,
+    /// What the pen's buttons with a job are doing (`pen_buttons`).
+    pub(crate) pen_buttons: pen_buttons::State,
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
     held_pen_release: Option<egui::Pos2>,
@@ -1536,6 +1539,7 @@ impl SolveApp {
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
+            pen_buttons: pen_buttons::State::default(),
             pen_release: None,
             held_pen_release: None,
             synthetic_press: false,
@@ -5393,6 +5397,7 @@ impl SolveApp {
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         let taps = self.pointers.begin_frame(input, &raw.events);
+        pen_buttons::apply(self, raw);
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
 
