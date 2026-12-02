@@ -540,7 +540,6 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut linetype = None;
     let mut construction = false;
     let mut look = false;
-    let mut finish = false;
     let mut cancel = false;
     let mut slice_changed = false;
     let mut tie = false;
@@ -648,14 +647,6 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             frame_image = frame_mode_row(ui, framing);
             ui.add_space(t.space_6);
         }
-        // A way out of the tool without a keyboard or a right button, for a pen or a finger (#15006).
-        if tool_out {
-            let button = crate::ui_kit::button(ui, tr!("ui.palette_finish_tool"), crate::ui_kit::Button::Normal);
-            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
-            crate::scenario::publish_handle("sketch_palette:finish_tool", button.rect.center());
-            finish_tool = button.clicked();
-            ui.add_space(t.space_6);
-        }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
             // selection a click converts it; without, it picks the mode new curves use.
@@ -719,17 +710,25 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         section_alias("sketch_palette:options_fold", more);
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
-        // Cancel Sketch beside Finish Sketch, Cancel left of OK as in every dialog footer; the same
-        // discard as the ribbon's X (#19961). "Cancel Sketch", not "Cancel": an open dialog's Cancel
-        // stays the only one.
-        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), "Finish Sketch");
+        // Cancel Sketch, and while a tool runs Done beside it, Cancel left of OK as in every dialog
+        // footer. Cancel Sketch is the same discard as the ribbon's X (#19961), named so an open
+        // dialog's Cancel stays the only one. Done is the tool's way out without a keyboard or a
+        // right button, for a pen or a finger (#15006); Finish Sketch is the ribbon's.
+        let (cancel_button, done_button) = if tool_out {
+            let (cancel, done) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), tr!("ui.dialog_done"));
+            (cancel, Some(done))
+        } else {
+            (crate::ui_kit::wide_secondary_button(ui, tr!("cmd.sketch_cancel")), None)
+        };
         crate::panel_runtime::register_content_focus(ui.ctx(), &cancel_button);
-        crate::panel_runtime::register_content_focus(ui.ctx(), &button);
-        for (name, response) in [("sketch_palette:finish", &button), ("sketch_palette:cancel", &cancel_button)] {
-            crate::scenario::publish_rect(name, response.rect);
-            crate::scenario::publish_handle(name, response.rect.center());
+        crate::scenario::publish_rect("sketch_palette:cancel", cancel_button.rect);
+        crate::scenario::publish_handle("sketch_palette:cancel", cancel_button.rect.center());
+        if let Some(done) = done_button {
+            crate::panel_runtime::register_content_focus(ui.ctx(), &done);
+            crate::scenario::publish_rect("sketch_palette:done", done.rect);
+            crate::scenario::publish_handle("sketch_palette:done", done.rect.center());
+            finish_tool = done.clicked();
         }
-        finish = button.clicked();
         cancel = cancel_button.clicked();
         let (at, slice) = crate::ui_kit::button_pair(
             ui,
@@ -843,9 +842,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if finish_tool {
         crate::toolbar::finish_tool(app);
     }
-    if finish {
-        app.finish_sketch();
-    } else if cancel {
+    if cancel {
         app.cancel_sketch();
     }
 }
@@ -1018,22 +1015,31 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none());
     }
 
+    /// The palette's footer is Cancel Sketch across its row, and Cancel Sketch | Done while a
+    /// tool runs (#15006); Finish Sketch is the ribbon's. Done takes no extra row, so the footer
+    /// keeps its height.
     #[test]
-    fn palette_has_a_finish_sketch_button_that_finishes_the_sketch() {
+    fn palette_footer_is_cancel_sketch_and_done_while_a_tool_runs() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.settle();
-        let at = crate::scenario::handle_at("sketch_palette:finish").expect("the palette ends in Finish Sketch");
         let look = crate::scenario::rect_of("sketch_palette:look_at").expect("Look At | Slice stay");
         let slice = crate::scenario::rect_of("sketch_palette:slice").unwrap();
-        let finish = crate::scenario::rect_of("sketch_palette:finish").unwrap();
-        let cancel = crate::scenario::rect_of("sketch_palette:cancel").expect("Cancel Sketch beside it (#19961)");
-        assert_eq!((cancel.left(), finish.right()), (look.left(), slice.right()), "Cancel {cancel:?} | Finish {finish:?} share the pair's inset");
-        assert_eq!(finish.height(), Tokens::get().form_button_height);
-        assert!(look.top() - finish.bottom() >= Tokens::get().space_6, "the footer rows remain distinct");
-        assert!(crate::scenario::handle_at("button:sketch.finish").is_some(), "and so does the ribbon's Finish");
-        h.call("ui.click", json!({"x":at.x,"y":at.y}));
-        assert!(h.app.session.active_sketch.is_none());
+        let alone = crate::scenario::rect_of("sketch_palette:cancel").expect("Cancel Sketch (#19961)");
+        assert!(crate::scenario::rect_of("sketch_palette:done").is_none(), "no Done without a tool");
+        assert_eq!((alone.left(), alone.right()), (look.left(), slice.right()), "Cancel Sketch {alone:?} spans the pair's inset");
+        assert_eq!(alone.height(), Tokens::get().form_button_height);
+        assert!(look.top() - alone.bottom() >= Tokens::get().space_6, "the footer rows remain distinct");
+        assert!(crate::scenario::handle_at("button:sketch.finish").is_some(), "Finish Sketch is the ribbon's");
+        h.app.start("sketch.line");
+        h.settle();
+        let cancel = crate::scenario::rect_of("sketch_palette:cancel").unwrap();
+        let done = crate::scenario::rect_of("sketch_palette:done").expect("Done while a tool runs");
+        let look_now = crate::scenario::rect_of("sketch_palette:look_at").unwrap();
+        // The tool's own options open above the footer and push it down; Done adds no row of its own.
+        assert_eq!((cancel.left(), done.right()), (look_now.left(), slice.right()), "Cancel {cancel:?} | Done {done:?} share the row");
+        assert_eq!((cancel.top(), cancel.height()), (done.top(), alone.height()), "one row, as tall as Cancel Sketch alone");
+        assert_eq!(look_now.top() - cancel.bottom(), look.top() - alone.bottom(), "and as far from Look At | Slice");
     }
 
     #[test]
@@ -1188,7 +1194,7 @@ mod tests {
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(h.app.session.doc.to_json(), baseline);
             h.settle();
-            let at = crate::scenario::handle_at("sketch_palette:finish").unwrap();
+            let at = crate::scenario::handle_at("button:sketch.finish").unwrap();
             h.call("ui.click", json!({"x":at.x,"y":at.y}));
             h.settle();
             assert!(h.app.session.active_sketch.is_none(), "Finish Sketch must work at scale{scale} height{height}");
@@ -1216,7 +1222,7 @@ mod tests {
                     h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(400.0 + i as f32 * 7.3, 400.0 + i as f32 * 3.1)));
                     h.frame();
                     let pane = h.app.viewport.palette_rect.expect("the pane is shown while sketching");
-                    seen.push((pane, crate::scenario::rect_of("sketch_palette:finish")));
+                    seen.push((pane, crate::scenario::rect_of("sketch_palette:done")));
                 }
                 assert!(seen.windows(2).all(|w| w[0] == w[1]), "{layout:?} at scale {scale}, {width}x{height}: the pane moved: {seen:?}");
             }
