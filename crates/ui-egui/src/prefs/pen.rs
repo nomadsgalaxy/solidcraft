@@ -32,7 +32,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                             (caps.hover, "ui.pen_hover"),
                         ] {
                             if has {
-                                ui_kit::settings_state_badge(ui, tr!(app, name), ui_kit::SettingsBadgeTone::Neutral);
+                                ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
                             }
                         }
                     } else {
