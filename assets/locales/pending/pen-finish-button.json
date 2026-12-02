@@ -1,0 +1,65 @@
+{
+  "en": {
+    "ui.palette_finish_tool": "Finish"
+  },
+  "ar": {
+    "ui.palette_finish_tool": "إنهاء"
+  },
+  "ca": {
+    "ui.palette_finish_tool": "Acabar"
+  },
+  "cs": {
+    "ui.palette_finish_tool": "Dokončit"
+  },
+  "de": {
+    "ui.palette_finish_tool": "Fertigstellen"
+  },
+  "es": {
+    "ui.palette_finish_tool": "Terminar"
+  },
+  "fi": {
+    "ui.palette_finish_tool": "Valmis"
+  },
+  "fr": {
+    "ui.palette_finish_tool": "Terminer"
+  },
+  "he": {
+    "ui.palette_finish_tool": "סיום"
+  },
+  "ja": {
+    "ui.palette_finish_tool": "完了"
+  },
+  "ka": {
+    "ui.palette_finish_tool": "დასრულება"
+  },
+  "ko": {
+    "ui.palette_finish_tool": "완료"
+  },
+  "pl": {
+    "ui.palette_finish_tool": "Zakończ"
+  },
+  "pt-BR": {
+    "ui.palette_finish_tool": "Concluir"
+  },
+  "ru": {
+    "ui.palette_finish_tool": "Готово"
+  },
+  "sr": {
+    "ui.palette_finish_tool": "Заврши"
+  },
+  "tr": {
+    "ui.palette_finish_tool": "Bitir"
+  },
+  "uk": {
+    "ui.palette_finish_tool": "Завершити"
+  },
+  "vi": {
+    "ui.palette_finish_tool": "Hoàn tất"
+  },
+  "zh-TW": {
+    "ui.palette_finish_tool": "完成"
+  },
+  "zh": {
+    "ui.palette_finish_tool": "完成"
+  }
+}

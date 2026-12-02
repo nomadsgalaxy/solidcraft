@@ -1259,3 +1259,25 @@ fn a_line_started_on_a_circle_is_drawn_and_held_on_it() {
     let start = sketch.point(a).unwrap();
     assert!((start.x - 70.0).abs() < 1e-3 && start.y.abs() < 1e-3, "the line's start is at {start:?}");
 }
+
+/// #15006: the Sketch Palette's Finish button is the way out of a tool for a pen or a finger.
+/// One press keeps the Line tool's open chain and puts the tool down, where Esc takes two.
+#[test]
+fn finish_button_keeps_the_chain_and_leaves_the_tool_in_one_press() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch;
+    h.app.start("sketch.line");
+    h.settle();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [30, 10]}})).unwrap();
+    h.settle();
+    assert_eq!(tool(&h), Some("sketch.line"));
+    h.step(&json!({"click": {"handle": "sketch_palette:finish_tool"}})).unwrap();
+    h.settle();
+    assert!(tool(&h).is_none(), "one press puts the tool down");
+    assert_eq!(h.app.session.active_sketch, sketch, "and stays in the sketch");
+    let id = sketch.unwrap();
+    let curves = h.app.session.world_state().unwrap().sketches.iter().find(|s| s.feature == id).map_or(0, |s| s.sketch.curves.len());
+    assert_eq!(curves, 1, "the line drawn is kept");
+}
