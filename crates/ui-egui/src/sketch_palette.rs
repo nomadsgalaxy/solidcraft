@@ -545,6 +545,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut slice_changed = false;
     let mut tie = false;
     let mut start = None;
+    let mut finish_tool = false;
+    let tool_out = app.tool.is_some();
     let feature = active_feature(app);
     // The Canvas and Decal tools' mode (#18405): whether the image they place on this sketch's
     // plane gets a construction rectangle in it to follow. A tool's mode, so it is here and not
@@ -644,6 +646,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         if image_tool {
             frame_image = frame_mode_row(ui, framing);
+            ui.add_space(t.space_6);
+        }
+        // A way out of the tool without a keyboard or a right button, for a pen or a finger (#15006).
+        if tool_out {
+            let button = crate::ui_kit::button(ui, tr!("ui.palette_finish_tool"), crate::ui_kit::Button::Normal);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            crate::scenario::publish_handle("sketch_palette:finish_tool", button.rect.center());
+            finish_tool = button.clicked();
             ui.add_space(t.space_6);
         }
         crate::ui_kit::row(ui, "Line Type", |ui| {
@@ -829,6 +839,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::viewport::refresh_layout(app, &ctx);
         }
         crate::dialogs::look_at_sketch_again(app);
+    }
+    if finish_tool {
+        crate::toolbar::finish_tool(app);
     }
     if finish {
         app.finish_sketch();
