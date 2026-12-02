@@ -5462,11 +5462,12 @@ impl SolveApp {
 
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
-    pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let _ = self.pointers.begin_frame(input, &raw.events);
+        pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook(raw);
     }
 
@@ -5500,6 +5501,7 @@ impl SolveApp {
         self.touch_trace = pen::touch_starts(&raw.events);
         self.log_touch_stage("reached the app's input hook", &raw.events, ctx);
         pencil::filter(self, ctx, raw, &taps);
+        pencil::pen_hold_menu(self, ctx, raw);
         self.log_touch_stage("after the pen's touches left", &raw.events, ctx);
         self.input_hook(raw, pen);
         self.log_touch_stage("after the app's input hook", &raw.events, ctx);

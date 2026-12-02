@@ -267,6 +267,8 @@ pub struct Pointers {
     frame: PointerFrame,
     /// What the pens used since the app started have shown they can do.
     pen_caps: PenCaps,
+    /// A pen hold opened a row's menu: the tip's lift is dropped (`pencil::pen_hold_menu`).
+    pub(crate) hold_menu: bool,
 }
 
 /// What a pen has shown it can do, by name of the feature, never the device: each is set the
