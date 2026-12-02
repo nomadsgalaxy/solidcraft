@@ -68,7 +68,6 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-<<<<<<< HEAD
 /// What each pen button does: a row for each button the pen has shown it has, or that has a job
 /// saved, with the same searchable list of jobs a 3D mouse button gets, plus the pen's own.
 fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -173,7 +172,7 @@ fn pen_job_picker(
     let chosen = chosen?;
     jobs.into_iter().zip(entries).find_map(|(job, (value, _))| (value == chosen).then_some(job))
 }
-=======
+
 /// What the pen and the fingers report, as the platform reports it: a diagnostic for testers, with
 /// no interpretation beyond naming the source and splitting the button bits.
 fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -245,4 +244,3 @@ mod tests {
         assert_eq!(super::button_bits(33), "33 = 1 + 32");
     }
 }
->>>>>>> 9d71682d6b4 (Pen & Touch page: show what the pen reports, and name the eraser truly)
