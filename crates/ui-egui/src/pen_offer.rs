@@ -129,7 +129,9 @@ mod tests {
     fn turning_pencil_mode_on_from_the_offer_records_it() {
         let mut h = with_a_pen();
         assert!(crate::scenario::rect_of("toast:pen_offer").is_some(), "the offer is drawn");
-        click(&mut h, "toast:pen_offer:button:0");
+        h.frames(3);
+        h.step(&serde_json::json!({"widget": "Turn on Pencil mode"})).unwrap();
+        h.frames(2);
         assert!(h.app.preferences.pencil_mode);
         assert!(h.app.preferences.pen_offered);
         assert!(crate::scenario::rect_of("toast:pen_offer").is_none());
