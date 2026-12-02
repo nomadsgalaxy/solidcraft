@@ -1541,7 +1541,8 @@ mod web {
             let from_eframe = crate::pen::touch_log()
                 .then(|| {
                     use solidcraft_ui_egui::input_sources::{Phase, Source};
-                    let finger_down = self.pointer_stream.borrow().events.iter().any(|e| e.source == Source::Touch && e.phase == Phase::Down && e.on_canvas);
+                    let finger_down =
+                        self.pointer_stream.borrow().events.iter().any(|e| e.source == Source::Touch && e.phase == Phase::Down && e.on_canvas);
                     crate::pen::touch_frame_summary(&raw.events, finger_down)
                 })
                 .flatten();

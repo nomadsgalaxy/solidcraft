@@ -5447,7 +5447,8 @@ impl SolveApp {
     /// down) and nothing more of the pen: Pencil mode first keeps a finger in the view from
     /// clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
-        let pen = pen::PenFrame { pen_touches: taps.stylus.clone(), pen_release: taps.pen_release, finger_down: taps.finger_down, ..Default::default() };
+        let pen =
+            pen::PenFrame { pen_touches: taps.stylus.clone(), pen_release: taps.pen_release, finger_down: taps.finger_down, ..Default::default() };
         self.input_with_pen(ctx, raw, taps, pen);
     }
 
