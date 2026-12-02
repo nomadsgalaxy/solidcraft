@@ -67,7 +67,8 @@ fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     if shown.is_empty() {
         return;
     }
-    let columns = [ui_kit::Column::new(tr!("ui.3d_mouse_buttons"), 1.0).flex(), ui_kit::Column::new(solidcraft_ui_text::tr_label("Actions"), 2.0).flex()];
+    let columns =
+        [ui_kit::Column::new(tr!("ui.3d_mouse_buttons"), 1.0).flex(), ui_kit::Column::new(solidcraft_ui_text::tr_label("Actions"), 2.0).flex()];
     let mut picked = Vec::new();
     let mut rows = Vec::new();
     ui_kit::table_fitted(ui, "pen_buttons", &columns, tr!(app, "ui.pen_buttons_hint"), |ui, table| {
