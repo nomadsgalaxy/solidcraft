@@ -979,7 +979,22 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.
-    let sources = TouchSources { ignore: &app.viewport.fingers.ignore_now, promote: &app.viewport.fingers.promote_now };
+    // With a tool or a dialog open, fingers navigate only because a pen is in use: the pen's own
+    // touches (the ones the platform names a pen's) stay out, or the pen would turn the view.
+    let mut ignore = app.viewport.fingers.ignore_now.clone();
+    if app.tool.is_some() || app.dialog.is_some() {
+        let named = &app.pointers.frame().touch_sources;
+        let pen_touch = |id: &egui::TouchId| {
+            named.iter().any(|(t, s)| t == id && matches!(s, crate::input_sources::Source::Pen | crate::input_sources::Source::Eraser))
+        };
+        ui.input(|i| {
+            ignore.extend(i.events.iter().filter_map(|e| match e {
+                egui::Event::Touch { device_id, id, phase: egui::TouchPhase::Start, .. } if pen_touch(id) => Some((*device_id, *id)),
+                _ => None,
+            }))
+        });
+    }
+    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now };
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
     if crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed) {
         touch_log(app, ui, resp, input_rect, hover, inside, touch_enabled, pen, caps, &touch, [axes, nav_bar, readout.unwrap_or(Rect::NOTHING)]);
@@ -2159,7 +2174,7 @@ struct TouchSources<'a> {
 }
 
 impl TouchNavigation {
-    /// The fingers down move the view (touchscreen navigation took them).
+    /// Touchscreen navigation has the fingers now: their presses are its, not a tool's.
     pub(crate) fn owned(&self) -> bool {
         self.owned
     }
@@ -5873,6 +5888,40 @@ mod tests {
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 
+    /// The pen's check keeps its baseline across a settings load and a Preferences Cancel, so a
+    /// user's change right after a load counts as theirs, and a pen's change never does.
+    #[test]
+    fn touchscreen_navigation_baseline_survives_loads_and_cancel() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use serde_json::json;
+        let at = egui::pos2(300.0, 300.0);
+        let pen = || {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent::new(Source::Pen, 2, Phase::Move, at, 1.0));
+            input
+        };
+        // Loaded on, then turned off before any frame: the user's choice, which the pen keeps.
+        let mut on = crate::SolveApp::new(Default::default(), Default::default());
+        on.preferences.touchscreen_navigation = true;
+        let mut h = crate::scenario::Harness::new();
+        h.app.load_prefs(&on.prefs());
+        h.app.preferences.touchscreen_navigation = false;
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation_set_by_user, "turned off right after a load");
+        assert!(!h.app.preferences.touchscreen_navigation, "and it stays off");
+
+        // Preferences open with it off; a pen turns it on; Cancel keeps the pen's on, as no choice.
+        let mut h = crate::scenario::Harness::new();
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+        crate::prefs::control(&mut h.app, &json!({"open":"Navigation"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation, "the pen with the dialog open");
+        crate::prefs::control(&mut h.app, &json!({"button":"cancel"})).unwrap();
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen());
+        assert!(h.app.preferences.touchscreen_navigation, "Cancel undoes the user's edits, not the pen's");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user, "the pen's change isn't the user's choice");
+    }
+
     #[test]
     fn touchscreen_tool_cancels_an_existing_gesture() {
         use egui::TouchPhase::{Move, Start};
@@ -5915,6 +5964,24 @@ mod tests {
         events.push(finger(2, Move, 420.0, 370.0));
         touchscreen_frame(&mut app, &ctx, events, &mut time, true);
         assert_ne!(app.cam, before, "a finger orbits during a tool once a pen has been used");
+        let mut events = pointer(420.0, 370.0, Some(false));
+        events.extend([finger(2, egui::TouchPhase::End, 420.0, 370.0), egui::Event::PointerGone]);
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        // The pen's own touch (a Pencil's in Safari, named by the platform) never turns the view.
+        let mut named = crate::input_sources::PointerFrame::default();
+        named.note_touch_source(egui::TouchId(3), crate::input_sources::Source::Pen);
+        let _ = app.pointers.begin_frame(named, &[]);
+        let before = app.cam;
+        let mut events = pointer(300.0, 300.0, Some(true));
+        events.push(finger(3, Start, 300.0, 300.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        for step in 1..=4 {
+            let (x, y) = (300.0 + 20.0 * step as f32, 300.0 + 10.0 * step as f32);
+            let mut events = pointer(x, y, None);
+            events.push(finger(3, Move, x, y));
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        }
+        assert_eq!(app.cam, before, "the pen's own touch leaves the view alone during a tool");
     }
 
     #[test]

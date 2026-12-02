@@ -1221,14 +1221,14 @@ pub struct SolveApp {
     held_pen_release: Option<egui::Pos2>,
     /// What the app was last used with ([`SolveApp::last_input`]).
     last_input: pen::InputKind,
-    /// A bare pen tip's press goes on from the last frame (`Pointers::bare_tip_press`).
-    tip_pressing: bool,
+    /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
+    tip_pressing: Option<i64>,
     /// egui's click distance before a pen press widened it, to put back when the press ends.
     click_dist_before_pen: Option<f32>,
     /// Touchscreen navigation as the last pen frame left it (`pencil::pen_turns_on_touch`).
     touch_nav_seen: Option<bool>,
-    /// A pen has been used since the app started: it does the tools' work, so fingers move the
-    /// view during a tool or a dialog too (`navigation::handle`).
+    /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
+    /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
     /// `?touch-log`: the fingers that started in the frame the app's input hook last saw, followed
     /// on their way into the ui pass ([`SolveApp::trace_touch_stage`]).
@@ -1565,7 +1565,7 @@ impl SolveApp {
             pen_buttons: pen_buttons::State::default(),
             held_pen_release: None,
             last_input: pen::InputKind::default(),
-            tip_pressing: false,
+            tip_pressing: None,
             click_dist_before_pen: None,
             touch_nav_seen: None,
             pen_seen: false,
@@ -1909,10 +1909,6 @@ impl SolveApp {
     /// Restore preferences saved with [`SolveApp::prefs`].
     pub fn load_prefs(&mut self, prefs: &str) {
         let Ok(v) = serde_json::from_str::<Value>(prefs) else { return };
-        // Loaded settings (another tab's, or an older build's that never saw a pen) are where the
-        // pen's check starts from, not a change the user made here: a choice made in another tab
-        // comes with its own `touchscreen_navigation_set_by_user`.
-        self.touch_nav_seen = None;
         let flag = |k: &str| v.get(k).and_then(Value::as_bool);
         self.home.opened_at = v.get("recent_opened_at").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default();
         if let Some(d) = flag("dark") {
@@ -2044,6 +2040,10 @@ impl SolveApp {
         } else {
             policy::enforce(self);
         }
+        // Loaded settings (another tab's, or an older build's that never saw a pen) are where the
+        // pen's check starts from, not a change the user made here: a choice made in another tab
+        // comes with its own `touchscreen_navigation_set_by_user`. A change after this is the user's.
+        self.touch_nav_seen = Some(self.preferences.touchscreen_navigation);
     }
 
     /// Keep approved plugin grants in the plugins folder's grant store, which the command line and
@@ -5430,12 +5430,18 @@ impl SolveApp {
     /// readable in [`Self::pointers`] for navigation and tools. The web app calls this before each
     /// frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
+        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
         pen_buttons::apply(self, raw);
         // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
         // to the frame it lifts in; then the old distance comes back. egui uses the same distance
-        // for a double click's nearness, so a pen's double tap gets the room too.
+        // for a double click's nearness, so a pen's double tap gets the room too. The distance is
+        // egui's one setting for its one pointer, so while the pen is down a mouse or finger click
+        // gets it too, and so does anything else that reads it (Select Other's hold-still slop).
+        // Judging the tap from the pen contact's own travel would mean holding back its moves until
+        // it went 12 points, which would make every pen drag start late.
         let (pressing, after) = self.pointers.bare_tip_press(self.tip_pressing);
         self.tip_pressing = after;
         match (pressing, self.click_dist_before_pen) {
@@ -5443,7 +5449,9 @@ impl SolveApp {
                 self.click_dist_before_pen = Some(ctx.options(|o| o.input_options.max_click_dist));
                 ctx.options_mut(|o| o.input_options.max_click_dist = input_sources::PEN_CLICK_DIST);
             }
-            (false, Some(before)) => {
+            // A click held back after typing (`hold_click_after_typing`) replays this frame: it keeps
+            // the distance it was pressed with.
+            (false, Some(before)) if self.held_click.is_empty() => {
                 self.click_dist_before_pen = None;
                 ctx.options_mut(|o| o.input_options.max_click_dist = before);
             }
@@ -5455,7 +5463,9 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
+        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let _ = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook(raw);
     }
@@ -5464,7 +5474,8 @@ impl SolveApp {
     /// down) and nothing more of the pen: Pencil mode first keeps a finger in the view from
     /// clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
-        let pen = pen::PenFrame { pen_touches: taps.stylus.clone(), pen_release: taps.pen_release, finger_down: taps.finger_down, ..Default::default() };
+        let pen =
+            pen::PenFrame { pen_touches: taps.stylus.clone(), pen_release: taps.pen_release, finger_down: taps.finger_down, ..Default::default() };
         self.input_with_pen(ctx, raw, taps, pen);
     }
 

@@ -151,7 +151,19 @@ mod tests {
 
     fn raw(kind: &str, id: i32, pos: Pos2, buttons: u16, on_canvas: bool) -> RawPointerEvent {
         let pressure = if buttons == 0 { 0.0 } else { 0.5 };
-        RawPointerEvent { kind: kind.to_owned(), id, x: pos.x, y: pos.y, time: 1000.0, buttons, pressure, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0, on_canvas }
+        RawPointerEvent {
+            kind: kind.to_owned(),
+            id,
+            x: pos.x,
+            y: pos.y,
+            time: 1000.0,
+            buttons,
+            pressure,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            on_canvas,
+        }
     }
 
     fn press(id: i32, on_canvas: bool, pos: Pos2) -> RawPointerEvent {
@@ -353,7 +365,13 @@ mod tests {
             let p = web("touch", &raw("pointerdown", 9, P, TIP, on_canvas));
             crate::pointer_stream::convert(&p, &[], &[], POINTS, on_canvas).unwrap()
         };
-        let start = |id: u64, pos| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase: egui::TouchPhase::Start, pos, force: None };
+        let start = |id: u64, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase: egui::TouchPhase::Start,
+            pos,
+            force: None,
+        };
         let mut b = Feed::default();
         crate::pointer_stream::note(&mut b.input, finger(false));
         assert_eq!(b.take(&[]).finger_down, None);
@@ -520,7 +538,13 @@ mod tests {
                         linux_numbering(&mut p);
                     }
                     if let Some(event) = crate::pointer_stream::convert(&p, &[], &[], POINTS, e.on_canvas) {
-                        if event.is_pen() && (event.on_canvas || matches!(event.phase, solidcraft_ui_egui::input_sources::Phase::Up | solidcraft_ui_egui::input_sources::Phase::Cancel)) {
+                        if event.is_pen()
+                            && (event.on_canvas
+                                || matches!(
+                                    event.phase,
+                                    solidcraft_ui_egui::input_sources::Phase::Up | solidcraft_ui_egui::input_sources::Phase::Cancel
+                                ))
+                        {
                             pen.map(&event, &mut PenFrame::default());
                         }
                         crate::pointer_stream::note(&mut input, event);
