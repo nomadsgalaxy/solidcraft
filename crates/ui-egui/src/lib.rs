@@ -87,6 +87,7 @@ pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
 pub mod dialogs_plastic;
@@ -169,6 +170,8 @@ mod length_input;
 pub mod link_folders_prompt;
 mod linked_source;
 pub mod links;
+#[cfg(test)]
+mod loft_centerline_dialog_tests;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
 pub mod log_file;
@@ -299,6 +302,8 @@ pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
 pub mod pen;
+pub mod pen_buttons;
+pub mod pen_offer;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -1210,6 +1215,8 @@ pub struct SolveApp {
     pen_mapper: pen::PenMapper,
     /// What the platform said about the pen in this frame (`pen`).
     pub(crate) pen: pen::PenFrame,
+    /// What the pen's buttons with a job are doing (`pen_buttons`).
+    pub(crate) pen_buttons: pen_buttons::State,
     /// The pen-tip release of a held click.
     held_pen_release: Option<egui::Pos2>,
     /// What the app was last used with ([`SolveApp::last_input`]).
@@ -1277,6 +1284,8 @@ pub struct SolveApp {
     pub parts_library: parts_library::LibraryState,
     /// The 3D mouse: which device, its reading, and the calibration window.
     pub space_mouse: space_mouse::Input,
+    /// The first-pen offer of Pencil mode, for this run (`pen_offer`).
+    pub(crate) pen_offer: pen_offer::State,
     /// The one-time question to make a smooth-scrolling mouse wheel zoom (`wheel_hint`).
     pub wheel_hint: wheel_hint::State,
     pub file_load: file_load::FileLoad,
@@ -1553,6 +1562,7 @@ impl SolveApp {
             pointers: input_sources::Pointers::default(),
             pen_mapper: pen::PenMapper::default(),
             pen: pen::PenFrame::default(),
+            pen_buttons: pen_buttons::State::default(),
             held_pen_release: None,
             last_input: pen::InputKind::default(),
             tip_pressing: false,
@@ -1589,6 +1599,7 @@ impl SolveApp {
             home: home::HomeState::default(),
             parts_library: parts_library::LibraryState::default(),
             space_mouse: Default::default(),
+            pen_offer: Default::default(),
             wheel_hint: Default::default(),
             file_load: file_load::FileLoad::default(),
             open_meshing: None,
@@ -2616,6 +2627,20 @@ impl SolveApp {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // The view navigator is the app's too.
             Ok(v) if id == "view.navigator" => view_gizmo::command(self, &v),
+            // The History timeline bar is a panel of the layout: closing it from its host menu
+            // left no way back, so this command opens or closes it (#25216). If the layout refuses
+            // the reopen (e.g. dock full or panel unavailable), propagate the error so the caller
+            // and status bar see the failure instead of reporting success.
+            Ok(v) if id == "view.timeline" => {
+                let visible = v.get("visible").and_then(Value::as_bool).unwrap_or(!timeline::panel_open(self));
+                if visible {
+                    panel_runtime::reopen_history_panel(self).map(|()| v).map_err(solidcraft_engine::panels::commands::error_text)
+                } else {
+                    self.ui.show_timeline = false;
+                    browser::close_shared_panel(self, "history");
+                    Ok(v)
+                }
+            }
             r => r,
         };
         let r = r.and_then(|value| {
@@ -3257,6 +3282,7 @@ impl SolveApp {
                 | "view.ground_shadow"
                 | "view.navigation_bar"
                 | "view.browser"
+                | "view.timeline"
                 | "view.parts_library"
                 | "view.next_tab"
                 | "view.previous_tab"
@@ -5406,6 +5432,7 @@ impl SolveApp {
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
+        pen_buttons::apply(self, raw);
         // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
         // to the frame it lifts in; then the old distance comes back. egui uses the same distance
         // for a double click's nearness, so a pen's double tap gets the room too.
@@ -5960,7 +5987,7 @@ impl SolveApp {
             // Held requests go first, in order, once nothing makes them wait.
             let held = if waits || shot_waits { None } else { self.control_held.pop_front() };
             let Some(mut req) = held.or_else(|| rx.as_ref().and_then(|rx| rx.try_recv().ok())) else { break };
-            if req.refuse_cancelled_chat() {
+            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
             // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
@@ -6037,7 +6064,7 @@ impl SolveApp {
                 break;
             }
             let Some(mut req) = self.chat_jobs.held.pop_front() else { break };
-            if req.refuse_cancelled_chat() {
+            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
             if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
@@ -6075,7 +6102,7 @@ impl SolveApp {
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
     pub(crate) fn run_control(&mut self, ctx: &egui::Context, req: ControlRequest) {
-        if req.refuse_cancelled_chat() {
+        if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
         if req.method == control_joint_drive::METHOD {
