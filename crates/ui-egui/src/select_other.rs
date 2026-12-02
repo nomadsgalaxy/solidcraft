@@ -203,6 +203,9 @@ pub struct State {
     /// doesn't also click, drag or box-select with it.
     held: bool,
     cycle: Option<Cycle>,
+    /// A tap on the selection whose menu waits out the double-tap window: where, when, and the
+    /// selection then ([`tap_menu_due`]).
+    tap: Option<(Pos2, f64, Vec<Sel>)>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -996,10 +999,11 @@ fn cycle_rows(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(Cycle, Vec<Row>)
     (rows.len() >= 2).then_some((c, rows))
 }
 
-/// A plain tap at `at` by a pen or a finger (`pen`: Pencil mode already knows it for a pen) on
-/// `under`, which is already selected: open the tap menu there and return true. A mouse click is
-/// left to cycling and selecting as before.
-pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, pen: bool) -> bool {
+/// A plain tap at `at` and time `now` by a pen or a finger (`pen`: Pencil mode already knows it for
+/// a pen) on `under`, which is already selected: the tap menu opens there once the double-tap
+/// window has passed ([`tap_menu_due`]); returns true. A mouse click is left to cycling and
+/// selecting as before.
+pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, pen: bool, now: f64) -> bool {
     use crate::input_sources::Source;
     if !pen && !app.pointers.latest().is_some_and(|(source, _)| matches!(source, Source::Pen | Source::Touch)) {
         return false;
@@ -1018,8 +1022,28 @@ pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, 
     if !TAP_MENU_BEFORE_CYCLING && cycle_rows(app, proj, at).is_some() {
         return false;
     }
-    crate::context_menu::open_tap(app, at);
+    app.viewport.select_other.tap = Some((at, now, app.session.selection.clone()));
     true
+}
+
+/// Every frame, before the view's clicks: open the waiting tap menu once egui's double-click
+/// window has passed. A press since the tap (a double-tap's second tap, or anything else) or a
+/// changed selection drops it, so a double-tap still does its own thing.
+pub fn tap_menu_due(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some((at, when, selection)) = app.viewport.select_other.tap.as_ref() else { return };
+    if ctx.input(|i| i.pointer.any_pressed()) || *selection != app.session.selection {
+        app.viewport.select_other.tap = None;
+        return;
+    }
+    let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+    let waited = ctx.input(|i| i.time) - when;
+    if waited <= delay {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((delay - waited).max(0.0) + 0.01));
+        return;
+    }
+    let at = *at;
+    app.viewport.select_other.tap = None;
+    crate::context_menu::open_tap(app, at);
 }
 
 /// A plain click at `at`: when it repeats the last one (same spot, nothing changed since), select
