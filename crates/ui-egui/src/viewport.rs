@@ -9741,7 +9741,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
-    let held = crate::select_other::track_hold(app, ui.ctx(), &proj, inside, primary_pressed, primary_down, hover, navigating_from_press);
+    let (held, hold_box) = crate::select_other::track_hold(app, ui.ctx(), &proj, inside, primary_pressed, primary_down, hover, navigating_from_press);
     crate::select_other::hover_override(app);
     list_hover(app);
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
@@ -10364,7 +10364,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A right click while the middle button is held is the preset's middle + right chord (NX's
         // pan, #22063), not a click of its own.
         let chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some();
-        if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord {
+        // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
+        let finger_hold = crate::select_other::holding(app);
+        if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
             if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);
@@ -10708,10 +10710,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::plane_resize::drag_end(app);
     }
-    // Box selection: a primary drag on the model when no navigation mode is on.
-    if app.tool.is_none()
-        && !ink_drag
-        && !held
+    // Box selection: a primary drag on the model when no navigation mode is on, or a pen's or a
+    // finger's moved on after a hold (in a tool too).
+    if (hold_box || app.tool.is_none() && !ink_drag && !held)
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
@@ -10741,7 +10742,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // A shell card disables its underlying widgets. The release still ends a
         // rubber band even when egui no longer sends drag_stopped to the viewport.
-        if !primary_down && !inside {
+        // A touch's release comes with the pointer gone: that release still selects.
+        if !primary_down && !inside && !resp.drag_stopped() {
             app.viewport.boxsel = None;
         }
         if resp.drag_stopped()
@@ -13514,6 +13516,25 @@ mod tests {
         finger_tap(&mut h, top, 6);
         h.frames(30);
         assert!(h.app.session.active_sketch.is_some(), "a double-tap on the top face sketches on it");
+    }
+
+    /// Pencil mode: a finger double-tap on a curved face selects it and zooms to it; there is no
+    /// plane there to sketch on.
+    #[test]
+    fn pencil_mode_finger_double_tap_on_a_curved_face_zooms_to_it() {
+        let mut h = pencil_box();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [100, 0, 0], "operation": "new"})).unwrap();
+        h.app.animate_fit_all();
+        h.frames(30);
+        let target = h.app.cam.target;
+        let side = screen(&mut h, [100.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, -5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0]);
+        finger_tap(&mut h, side, 1);
+        finger_tap(&mut h, side, 2);
+        h.frames(30);
+        assert!(h.app.session.active_sketch.is_none(), "no sketch on a curved face");
+        assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
+        assert!(h.app.cam.target.x > target.x + 20.0, "the view framed the cylinder: {:?} from {:?}", h.app.cam.target, target);
     }
 
     /// Pencil mode: a pen double-tap selects the whole body under it, and keeps what was
