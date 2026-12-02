@@ -136,8 +136,7 @@ pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut R
         let before = raw.events.len();
         raw.events.retain(|e| !release(e));
         // Done once the lift is dropped, or a new press comes first (a lift lost with the focus).
-        app.pointers.hold_menu =
-            raw.events.len() == before && !raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
+        app.pointers.hold_menu = raw.events.len() == before && !raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
         return;
     }
     let pen_off_view = app.pointers.contacts().iter().any(|c| c.source == crate::input_sources::Source::Pen && !in_view(app, ctx, c.start));
@@ -147,11 +146,11 @@ pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut R
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
     // The press as egui saw it last frame: still down, still a click, and when and where it began.
     // Touches mean the platform hands egui the pen as a touch, and egui's own long touch has it.
-    let (still, since, origin, limit, slop) = ctx.input(|i| {
+    let (still, since, origin) = ctx.input(|i| {
         let p = &i.pointer;
-        let still = p.primary_down() && p.could_any_button_be_click() && !i.any_touches();
-        (still, p.press_start_time(), p.press_origin(), i.options.input_options.max_click_duration, i.options.input_options.max_click_dist)
+        (p.primary_down() && p.could_any_button_be_click() && !i.any_touches(), p.press_start_time(), p.press_origin())
     });
+    let (limit, slop) = ctx.options(|o| (o.input_options.max_click_duration, o.input_options.max_click_dist));
     let (Some(since), Some(at)) = (since, origin) else { return };
     let moved = raw.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if p.distance(at) > slop));
     if !still || moved {
