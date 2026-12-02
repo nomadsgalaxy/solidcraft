@@ -1220,8 +1220,8 @@ pub struct SolveApp {
     click_dist_before_pen: Option<f32>,
     /// Touchscreen navigation as the last pen frame left it (`pencil::pen_turns_on_touch`).
     touch_nav_seen: Option<bool>,
-    /// A pen has been used since the app started: it does the tools' work, so fingers move the
-    /// view during a tool or a dialog too (`navigation::handle`).
+    /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
+    /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
     /// `?touch-log`: the fingers that started in the frame the app's input hook last saw, followed
     /// on their way into the ui pass ([`SolveApp::trace_touch_stage`]).
@@ -1898,10 +1898,6 @@ impl SolveApp {
     /// Restore preferences saved with [`SolveApp::prefs`].
     pub fn load_prefs(&mut self, prefs: &str) {
         let Ok(v) = serde_json::from_str::<Value>(prefs) else { return };
-        // Loaded settings (another tab's, or an older build's that never saw a pen) are where the
-        // pen's check starts from, not a change the user made here: a choice made in another tab
-        // comes with its own `touchscreen_navigation_set_by_user`.
-        self.touch_nav_seen = None;
         let flag = |k: &str| v.get(k).and_then(Value::as_bool);
         self.home.opened_at = v.get("recent_opened_at").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default();
         if let Some(d) = flag("dark") {
@@ -2033,6 +2029,10 @@ impl SolveApp {
         } else {
             policy::enforce(self);
         }
+        // Loaded settings (another tab's, or an older build's that never saw a pen) are where the
+        // pen's check starts from, not a change the user made here: a choice made in another tab
+        // comes with its own `touchscreen_navigation_set_by_user`. A change after this is the user's.
+        self.touch_nav_seen = Some(self.preferences.touchscreen_navigation);
     }
 
     /// Keep approved plugin grants in the plugins folder's grant store, which the command line and
@@ -5404,7 +5404,9 @@ impl SolveApp {
     /// readable in [`Self::pointers`] for navigation and tools. The web app calls this before each
     /// frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
+        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
         // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
         // to the frame it lifts in; then the old distance comes back. egui uses the same distance
@@ -5428,7 +5430,9 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
+        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let _ = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook(raw);
     }
