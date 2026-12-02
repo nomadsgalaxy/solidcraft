@@ -11,7 +11,7 @@ macro_rules! pen_preferences {
             /// Web app Pencil mode: pen taps toggle items and a pen double-tap takes the whole body or
             /// sketch; finger touches in the view only navigate, and a finger double-tap on a flat face
             /// starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
-            pencil_mode: bool = false, PAGE_PEN => check_id_help("prefs.pencil_mode", "prefs.pencil_mode_tip");
+            pencil_mode: bool = false, PAGE_PEN;
         }
     };
 }
