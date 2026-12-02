@@ -11134,7 +11134,9 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
             countdown: Some((crate::pen_offer::left(app, ui.ctx()), crate::space_mouse_offer::SHOW_SECONDS)),
             ..Default::default()
         };
-        if let Some(toast) = paint_toast_ext(ui, free, tr!("ui.pen_offer").to_string(), ToastLead::Dot(false), &[(label.as_str(), ToastKind::Primary)], extras) {
+        if let Some(toast) =
+            paint_toast_ext(ui, free, tr!("ui.pen_offer").to_string(), ToastLead::Dot(false), &[(label.as_str(), ToastKind::Primary)], extras)
+        {
             let r = toast.rect;
             crate::scenario::publish_rect("toast:pen_offer", r);
             for (index, button) in toast.buttons.iter().enumerate() {
