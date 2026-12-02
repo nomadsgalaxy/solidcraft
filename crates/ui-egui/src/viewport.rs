@@ -9743,6 +9743,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
     let held = crate::select_other::track_hold(app, ui.ctx(), &proj, inside, primary_pressed, primary_down, hover, navigating_from_press);
     crate::select_other::hover_override(app);
+    crate::select_other::tap_menu_due(app, ui.ctx());
     list_hover(app);
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
@@ -10207,7 +10208,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         // A pen or finger tap on the selection opens a short menu of what to do with it.
                         None if !add
                             && !resp.double_clicked()
-                            && crate::select_other::tap_menu(app, &proj, p, cand.as_ref().and_then(|(_, sel)| sel.as_ref()), pen_select) => {}
+                            && crate::select_other::tap_menu(
+                                app,
+                                &proj,
+                                p,
+                                cand.as_ref().and_then(|(_, sel)| sel.as_ref()),
+                                pen_select,
+                                ui.input(|i| i.time),
+                            ) => {}
                         None if !pen_select && !add && !resp.double_clicked() && crate::select_other::cycle_click(app, &proj, p) => {}
                         None => {
                             // Clicking empty space clears the selection, and the woken centre
@@ -13522,6 +13530,30 @@ mod tests {
 
     /// Pencil mode: a pen double-tap selects the whole body under it, and keeps what was
     /// selected before; on the sketch being edited it selects every curve of the sketch.
+    #[test]
+    fn pencil_mode_tap_menu_waits_for_the_double_tap_window() {
+        let mut h = pencil_box();
+        let side = screen(&mut h, [10.0, 5.0, 5.0]);
+        pen_tap(&mut h, side);
+        h.frames(30);
+        let face = h.app.session.selection.clone();
+        assert_eq!(face.len(), 1, "{face:?}");
+        // One more tap on the selected face: the menu opens once a second tap can no longer come.
+        pen_tap(&mut h, side);
+        h.frames(2);
+        assert!(h.app.viewport.context_menu.is_none(), "not inside the double-tap window");
+        h.frames(30);
+        assert_eq!(h.app.viewport.context_menu.is_some().then(|| h.app.menu.target.clone()), Some(crate::context_menu::Target::Tap));
+        assert_eq!(h.app.session.selection, face, "the menu keeps the selection");
+        crate::context_menu::close(&mut h.app);
+        // A double-tap on the selected face: no menu, and the body joins the selection.
+        pen_tap(&mut h, side);
+        pen_tap(&mut h, side);
+        h.frames(30);
+        assert!(h.app.viewport.context_menu.is_none(), "a double-tap opens no menu");
+        assert!(h.app.session.selection.contains(&solidcraft_engine::Sel::Body { name: "Body1".into() }), "{:?}", h.app.session.selection);
+    }
+
     #[test]
     fn pencil_mode_pen_double_tap_selects_the_whole_body_or_sketch() {
         let mut h = pencil_box();
