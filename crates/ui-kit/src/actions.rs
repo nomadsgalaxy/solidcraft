@@ -829,12 +829,25 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
 /// Accent action across its container inside `button_pair`'s inset, label centred. Tokens:
 /// `form_primary, on_accent, form_button_height, font_label, control_radius, space_6/10`.
 pub fn wide_primary_button(ui: &mut Ui, label: &str) -> Response {
+    wide_button(ui, label, ButtonTone::Primary)
+}
+
+/// A secondary action across its container, the same size and inset as [`wide_primary_button`]
+/// and [`wide_secondary_and_primary`], so a footer that swaps between them keeps its height.
+pub fn wide_secondary_button(ui: &mut Ui, label: &str) -> Response {
+    wide_button(ui, label, ButtonTone::Normal)
+}
+
+fn wide_button(ui: &mut Ui, label: &str, tone: ButtonTone) -> Response {
     let t = Tokens::get();
-    let text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
+    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
+    if matches!(tone, ButtonTone::Primary) {
+        text = text.bold_face();
+    }
     let response = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
         .show(ui, |ui| {
-            let button = styled_button(ui, text.bold_face().into(), ButtonTone::Primary).corner_radius(t.control_radius);
+            let button = styled_button(ui, text.into(), tone).corner_radius(t.control_radius);
             ui.add_sized(vec2(dimension(ui.available_width()), t.form_button_height), button)
         })
         .inner;

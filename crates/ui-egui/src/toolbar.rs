@@ -2970,7 +2970,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     true
 }
 
-/// The Finish button: what Esc does, repeated until the tool is down, so one press keeps what
+/// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
 /// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
 pub(crate) fn finish_tool(app: &mut SolveApp) {
     // Bounded: a tool that keeps itself after Esc must not hang the frame.
