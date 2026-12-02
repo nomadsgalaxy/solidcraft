@@ -948,7 +948,8 @@ impl InputState {
     ///
     /// Returns `true` only on one frame.
     pub(crate) fn is_long_touch(&self) -> bool {
-        self.any_touches() && self.pointer.is_long_press()
+        // SolidCraft: a pen's hold too, where the app says it may be one (`RawInput::pen_long_touch`).
+        (self.any_touches() || self.raw.pen_long_touch) && self.pointer.is_long_press()
     }
 }
 

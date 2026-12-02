@@ -126,6 +126,12 @@ pub(crate) struct Fingers {
     pub(crate) promote_now: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2)>,
 }
 
+/// Whether a pen tip pressed off the open view is down: held still there, it opens the pressed
+/// row's menu as a finger's hold does (egui's long touch). In the view a hold is Select Other.
+pub(crate) fn pen_long_touch(app: &SolveApp, ctx: &egui::Context) -> bool {
+    app.pointers.contacts().iter().any(|c| c.source == crate::input_sources::Source::Pen && !in_view(app, ctx, c.start))
+}
+
 /// Whether `p` is on the open view: inside it, not under a panel or a window over it, and not on
 /// the view's axes.
 fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
