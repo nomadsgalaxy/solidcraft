@@ -140,13 +140,6 @@ SolidCraft changes to egui and eframe:
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
 
-- `crates/egui/src/data/input/raw_input.rs`, `crates/egui/src/input_state/mod.rs`:
-  `RawInput::pen_long_touch` (default false) makes a still hold of the primary press a long touch
-  (the pressed widget's secondary click) without a touch event. egui hears a pen as a mouse, so
-  only a finger's hold opened a row's menu. SolidCraft sets it while a pen tip pressed off the
-  open 3D view is down (`pencil::pen_long_touch` in `crates/ui-egui`). Test:
-  `a_pen_held_on_a_row_opens_its_menu` (`crates/ui-egui`).
-
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
 motion queued over those frames is joined by the app, in its raw input hook

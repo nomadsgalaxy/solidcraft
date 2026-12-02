@@ -68,11 +68,6 @@ pub struct RawInput {
     /// motion now. Defaults to `true`.
     pub repaint_on_pointer_move: bool,
 
-    /// SolidCraft: the primary press is a pen tip that may hold for a context menu. egui hears a
-    /// pen as a mouse, so without this only a finger's still hold is a long touch (the pressed
-    /// widget's secondary click). Defaults to `false`.
-    pub pen_long_touch: bool,
-
     /// Dragged files hovering over egui.
     pub hovered_files: Vec<HoveredFile>,
 
@@ -115,7 +110,6 @@ impl Default for RawInput {
             predicted_dt: 1.0 / 60.0,
             events: vec![],
             repaint_on_pointer_move: true,
-            pen_long_touch: false,
             hovered_files: Default::default(),
             dropped_files: Default::default(),
             focused: true, // integrations opt into global focus tracking
@@ -151,7 +145,6 @@ impl RawInput {
             predicted_dt: self.predicted_dt,
             events: core::mem::take(&mut self.events),
             repaint_on_pointer_move: self.repaint_on_pointer_move,
-            pen_long_touch: self.pen_long_touch,
             hovered_files: self.hovered_files.clone(),
             dropped_files: core::mem::take(&mut self.dropped_files),
             focused: self.focused,
@@ -170,7 +163,6 @@ impl RawInput {
             predicted_dt,
             mut events,
             repaint_on_pointer_move,
-            pen_long_touch,
             mut hovered_files,
             mut dropped_files,
             focused,
@@ -186,7 +178,6 @@ impl RawInput {
         self.predicted_dt = predicted_dt; // use latest dt
         self.events.append(&mut events);
         self.repaint_on_pointer_move = repaint_on_pointer_move;
-        self.pen_long_touch = pen_long_touch;
         self.hovered_files.append(&mut hovered_files);
         self.dropped_files.append(&mut dropped_files);
         self.focused = focused;
@@ -206,7 +197,6 @@ impl RawInput {
             predicted_dt,
             events,
             repaint_on_pointer_move,
-            pen_long_touch,
             hovered_files,
             dropped_files,
             focused,
@@ -218,7 +208,6 @@ impl RawInput {
         ui.label(format!(
             "repaint_on_pointer_move: {repaint_on_pointer_move}"
         ));
-        ui.label(format!("pen_long_touch: {pen_long_touch}"));
         let ordered_viewports = viewports
             .iter()
             .map(|(id, value)| (*id, value))
