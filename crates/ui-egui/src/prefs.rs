@@ -7984,6 +7984,7 @@ mod tests {
                 "Tools",
                 "Navigation",
                 "3D mouse",
+                "Pen",
                 "Shortcuts",
                 "Assistant",
                 "Plugins",

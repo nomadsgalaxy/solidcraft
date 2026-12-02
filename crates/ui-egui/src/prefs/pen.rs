@@ -45,6 +45,6 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_rect("prefs:pen_device_card", card.response.rect);
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
-        setting::pencil_mode(app, ui);
+        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
     });
 }
