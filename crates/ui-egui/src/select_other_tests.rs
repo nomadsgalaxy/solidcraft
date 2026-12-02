@@ -1698,6 +1698,7 @@ fn spline_holds_leave_other_curves_and_empty_space_alone() {
         assert!(!super::insert_held_spline_point(&mut h.app, &proj, at), "{command}, selected={selected}, active={active}");
         assert_eq!(h.app.session.doc.to_json(), before);
     }
+}
 
 /// Screen point of a harness `ui.at` reply.
 fn pos(at: &Value) -> egui::Pos2 {
