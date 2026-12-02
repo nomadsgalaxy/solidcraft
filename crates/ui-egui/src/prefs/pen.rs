@@ -75,7 +75,7 @@ fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
             table.headers(ui, |_, _| false);
         }
         for &button in &shown {
-            let name = tr!(app, button.label()).to_string();
+            let name = app.tr_by_id(button.label()).to_string();
             let current = app.preferences.pen_buttons.get(&button).cloned();
             ui_kit::settings_search::set_control(ui, &name);
             let response = table.row(ui, &name, false, |row| {
