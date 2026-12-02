@@ -1,5 +1,6 @@
-//! Pen preferences, laid out like the 3D mouse page: what the pen in use has shown it can do, and
-//! the settings for it. Features are named generically (barrel button, eraser), never by device.
+//! Pen & Touch preferences, laid out like the 3D mouse page: what the pen in use has shown it can
+//! do, the settings for it, and the touchscreen's. Features are named generically (barrel button,
+//! eraser), never by device.
 use super::*;
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -7,6 +8,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui_kit::settings_heading(ui, tr!(app, "prefs.structure.pen"), tr!(app, "prefs.structure.pen_note"));
         device(app, ui);
+        touch(app, ui);
         ui_kit::settings_section(ui, "pen_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| buttons(app, ui));
     });
 }
@@ -24,7 +26,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                 egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
                 |ui| {
                     if caps.pen {
-                        ui_kit::text(ui, tr!(app, "prefs.structure.pen"), ui_kit::Text::Inline);
+                        ui_kit::text(ui, tr!(app, "ui.pen"), ui_kit::Text::Inline);
                         ui_kit::settings_state_badge(ui, tr!(app, "ui.pen_in_use"), ui_kit::SettingsBadgeTone::Success);
                         for (has, name) in [
                             (caps.eraser, "ui.pen_eraser"),
@@ -47,6 +49,14 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
         super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
+    });
+}
+
+/// Finger settings: moved here from Navigation with their stored keys and defaults unchanged.
+fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
+        let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
+        crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
     });
 }
 
