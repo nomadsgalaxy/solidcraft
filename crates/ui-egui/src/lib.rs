@@ -1214,8 +1214,8 @@ pub struct SolveApp {
     held_pen_release: Option<egui::Pos2>,
     /// What the app was last used with ([`SolveApp::last_input`]).
     last_input: pen::InputKind,
-    /// A bare pen tip's press goes on from the last frame (`Pointers::bare_tip_press`).
-    tip_pressing: bool,
+    /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
+    tip_pressing: Option<i64>,
     /// egui's click distance before a pen press widened it, to put back when the press ends.
     click_dist_before_pen: Option<f32>,
     /// Touchscreen navigation as the last pen frame left it (`pencil::pen_turns_on_touch`).
@@ -1555,7 +1555,7 @@ impl SolveApp {
             pen: pen::PenFrame::default(),
             held_pen_release: None,
             last_input: pen::InputKind::default(),
-            tip_pressing: false,
+            tip_pressing: None,
             click_dist_before_pen: None,
             touch_nav_seen: None,
             pen_seen: false,
@@ -5410,7 +5410,11 @@ impl SolveApp {
         let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
         // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
         // to the frame it lifts in; then the old distance comes back. egui uses the same distance
-        // for a double click's nearness, so a pen's double tap gets the room too.
+        // for a double click's nearness, so a pen's double tap gets the room too. The distance is
+        // egui's one setting for its one pointer, so while the pen is down a mouse or finger click
+        // gets it too, and so does anything else that reads it (Select Other's hold-still slop).
+        // Judging the tap from the pen contact's own travel would mean holding back its moves until
+        // it went 12 points, which would make every pen drag start late.
         let (pressing, after) = self.pointers.bare_tip_press(self.tip_pressing);
         self.tip_pressing = after;
         match (pressing, self.click_dist_before_pen) {
@@ -5418,7 +5422,9 @@ impl SolveApp {
                 self.click_dist_before_pen = Some(ctx.options(|o| o.input_options.max_click_dist));
                 ctx.options_mut(|o| o.input_options.max_click_dist = input_sources::PEN_CLICK_DIST);
             }
-            (false, Some(before)) => {
+            // A click held back after typing (`hold_click_after_typing`) replays this frame: it keeps
+            // the distance it was pressed with.
+            (false, Some(before)) if self.held_click.is_empty() => {
                 self.click_dist_before_pen = None;
                 ctx.options_mut(|o| o.input_options.max_click_dist = before);
             }
