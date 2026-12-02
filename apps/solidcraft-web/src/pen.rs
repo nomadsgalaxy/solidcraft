@@ -110,11 +110,10 @@ mod tests {
         }
     }
 
-    /// Until `pointer_stream` turns a Linux browser's numbering into the stream's, the recordings
-    /// made on Linux are turned here: the barrel button is that browser's middle one.
+    /// The recordings hold the browser's own numbers: a Linux browser's are turned as
+    /// `pointer_stream` turns them.
     fn linux_numbering(p: &mut WebPointer) {
-        let (barrel, side) = (p.buttons & SIDE != 0, p.buttons & BARREL != 0);
-        p.buttons = (p.buttons & !(BARREL | SIDE)) | if barrel { BARREL } else { 0 } | if side { SIDE } else { 0 };
+        crate::pointer_stream::normalize_pen_buttons(p, true);
     }
 
     /// What the app keeps between frames for the pen, fed the way the web app feeds it.

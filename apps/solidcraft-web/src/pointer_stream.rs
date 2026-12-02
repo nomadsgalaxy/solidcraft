@@ -133,6 +133,23 @@ pub fn convert(p: &WebPointer, coalesced: &[WebPointer], predicted: &[WebPointer
     .sanitized()
 }
 
+fn linux_browser(agent: &str) -> bool {
+    agent.contains("Linux") && !agent.contains("Android")
+}
+
+/// Linux browsers number the pen's barrel and second side button the other way round from
+/// Pointer Events and native Wayland's BTN_STYLUS. Android uses the standard names.
+pub(crate) fn normalize_pen_buttons(p: &mut WebPointer, linux: bool) {
+    if linux && p.pointer_type == "pen" {
+        p.buttons = (p.buttons & !6) | ((p.buttons & 2) << 1) | ((p.buttons & 4) >> 1);
+        p.button = match p.button {
+            1 => 2,
+            2 => 1,
+            other => other,
+        };
+    }
+}
+
 /// The source of an Apple Pencil's or a finger's touch event (`touchType`, Safari only).
 pub fn touch_source(touch_type: Option<&str>) -> Option<Source> {
     match touch_type? {
@@ -206,6 +223,8 @@ mod web {
     /// Listen on the window in the capture phase, so each event is noted before eframe's own
     /// listeners run a frame from it. Returns the frame being filled, for the app to take.
     pub fn install(window: &web_sys::Window, canvas: &web_sys::HtmlCanvasElement, ctx: &egui::Context) -> Rc<RefCell<PointerFrame>> {
+        let agent = window.navigator().user_agent().unwrap_or_default();
+        let linux = super::linux_browser(&agent);
         let pending = Rc::new(RefCell::new(PointerFrame::default()));
         let listen = |name: &str, on: Box<dyn FnMut(web_sys::Event)>| {
             let on = Closure::<dyn FnMut(web_sys::Event)>::new(on);
@@ -222,7 +241,8 @@ mod web {
                     let on_canvas = e.target().is_some_and(|t| canvas.is_same_node(t.dyn_ref::<web_sys::Node>()));
                     let rect = canvas.get_bounding_client_rect();
                     let at = Canvas { origin: (rect.left(), rect.top()), zoom: ctx.zoom_factor() };
-                    let p = read(e);
+                    let mut p = read(e);
+                    super::normalize_pen_buttons(&mut p, linux);
                     if name == "pointerdown" && p.pointer_type == "touch" && crate::pen::touch_log() {
                         log::warn!(
                             "touch-log: pointerdown of finger {} on {} at {:?}, cancelable {}, prevented {}",
@@ -397,6 +417,39 @@ mod tests {
         assert_eq!(touch_source(Some("direct")), Some(Source::Touch));
         assert_eq!(touch_source(Some("other")), None);
         assert_eq!(touch_source(None), None);
+    }
+
+    #[test]
+    fn android_keeps_the_standard_pen_button_names() {
+        assert!(linux_browser("Mozilla/5.0 (X11; Linux x86_64)"));
+        assert!(!linux_browser("Mozilla/5.0 (Linux; Android 16)"));
+        assert!(!linux_browser("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"));
+        assert!(!linux_browser("Mozilla/5.0 (Macintosh; Intel Mac OS X)"));
+        assert!(!linux_browser(""));
+    }
+
+    #[test]
+    fn linux_pen_buttons_keep_the_same_names_as_native_wayland() {
+        for (buttons, button, expected_buttons, expected_button) in
+            [(4, 1, 2, 2), (5, 0, 3, 0), (2, 2, 4, 1), (6, -1, 6, -1), (32, 5, 32, 5), (33, 0, 33, 0), (u16::MAX, -1, u16::MAX, -1)]
+        {
+            for kind in ["pen", "mouse", "touch"] {
+                for linux in [false, true] {
+                    let mut p = pointer("pointerdown", kind);
+                    p.buttons = buttons;
+                    p.button = button;
+                    normalize_pen_buttons(&mut p, linux);
+                    let expected = if linux && kind == "pen" { (expected_buttons, expected_button) } else { (buttons, button) };
+                    assert_eq!((p.buttons, p.button), expected);
+                    let e = convert(&p, &[], &[], CANVAS, true).unwrap();
+                    assert_eq!(e.buttons, expected.0);
+                    assert_eq!(e.button, u8::try_from(expected.1).ok());
+                    if buttons & 32 != 0 {
+                        assert_eq!(e.source, if kind == "pen" { Source::Eraser } else { source(&p) });
+                    }
+                }
+            }
+        }
     }
 
     #[test]
