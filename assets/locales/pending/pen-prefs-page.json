@@ -1,7 +1,9 @@
 {
   "en": {
-    "prefs.structure.pen": "Pen",
-    "prefs.structure.pen_note": "Pens and styluses on a touchscreen or tablet.",
+    "prefs.pen.touch": "Touch",
+    "prefs.structure.pen": "Pen & Touch",
+    "prefs.structure.pen_note": "Pens, styluses and touchscreens.",
+    "ui.pen": "Pen",
     "ui.pen_barrel_button": "Barrel button",
     "ui.pen_eraser": "Eraser",
     "ui.pen_hover": "Hover",
