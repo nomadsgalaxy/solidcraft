@@ -33,7 +33,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                             (caps.hover, "ui.pen_hover"),
                         ] {
                             if has {
-                                ui_kit::settings_state_badge(ui, tr!(app, name), ui_kit::SettingsBadgeTone::Neutral);
+                                ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
                             }
                         }
                     } else {
@@ -75,7 +75,7 @@ fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
             table.headers(ui, |_, _| false);
         }
         for &button in &shown {
-            let name = tr!(app, button.label()).to_string();
+            let name = app.tr_by_id(button.label()).to_string();
             let current = app.preferences.pen_buttons.get(&button).cloned();
             ui_kit::settings_search::set_control(ui, &name);
             let response = table.row(ui, &name, false, |row| {

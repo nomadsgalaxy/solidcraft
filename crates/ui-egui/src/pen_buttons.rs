@@ -164,7 +164,8 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
         });
     }
     raw.events.extend(out);
-    let modifiers = raw.modifiers;
+    // The keyboard's modifiers as egui last heard them this frame, for a key job's events.
+    let modifiers = raw.events.iter().rev().find_map(|e| if let Event::ModifiersChanged(m) = e { Some(*m) } else { None }).unwrap_or_default();
     for job in run {
         crate::space_mouse::run_button_job(app, &job, modifiers, raw);
     }
