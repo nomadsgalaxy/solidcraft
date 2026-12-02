@@ -47,12 +47,6 @@ pub const MAX_SAMPLES: usize = 256;
 pub const MAX_ACTIONS: usize = 16;
 /// The most touches a frame names as a pen's.
 pub const MAX_PEN_TOUCHES: usize = 32;
-/// How far a pen tip may move between press and lift and still click, in points. A tip slides a
-/// little on glass as it lands: on the HP Envy x360's pen in Chrome, 22 of 29 quick taps moved
-/// more than egui's 6-point mouse click distance (`chrome155-linux-elan2513-taps.jsonl`), so a
-/// button tap did nothing and a tap in the view became a box select. 12 is what Chromium's gesture
-/// detector allows a stylus, and Pencil mode's finger tap (`pencil.rs`) allows the same.
-pub const PEN_CLICK_DIST: f32 = 12.0;
 
 /// One pen, from when it comes in range until it leaves. The backend numbers them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -188,17 +182,6 @@ pub fn input_kind(pen: &PenFrame, events: &[Event]) -> Option<InputKind> {
         return Some(InputKind::Mouse);
     }
     pen.samples.iter().any(|s| matches!(s.phase, PenPhase::Enter | PenPhase::Hover)).then_some(InputKind::Pen)
-}
-
-/// Whether this frame is part of a bare tip's press, given whether one went on from the last
-/// frame, and whether it goes on after this frame. A press runs from the frame the tip lands in
-/// to the frame it lifts or is cancelled in, the frames between without samples too; a mouse or
-/// finger press ends it.
-pub(crate) fn tip_press_frames(pen: &PenFrame, events: &[Event], was: bool) -> (bool, bool) {
-    let lands = pen.samples.iter().any(|s| s.phase == PenPhase::Down && s.plain_tip());
-    let other = matches!(input_kind(pen, events), Some(InputKind::Mouse | InputKind::Finger));
-    let now = lands || (was && !other);
-    (now, now && pen.samples.last().is_none_or(|s| s.contact))
 }
 
 /// Keep at most `MAX_SAMPLES`, the newest: what the pen did last (a lift, a leave) is what counts.
@@ -608,90 +591,6 @@ mod tests {
         assert_eq!(input_kind(&stylus, &[touch(egui::TouchId(1))]), None);
         assert_eq!(input_kind(&PenFrame::default(), &[press, release(P)]), Some(InputKind::Mouse));
         assert_eq!(input_kind(&PenFrame::default(), &[release(P), Event::PointerMoved(P)]), None);
-    }
-
-    /// A pen press, and only a pen press, gets `PEN_CLICK_DIST`: from the frame it lands to the
-    /// frame it lifts in. A mouse click while a pen hovers nearby keeps the click distance the app
-    /// had, which comes back after the pen's press.
-    #[test]
-    fn only_a_pen_press_gets_the_wider_click_distance() {
-        let mut h = crate::scenario::Harness::new();
-        let ctx = h.ctx.clone();
-        ctx.options_mut(|o| o.input_options.max_click_dist = 7.0);
-        let press = Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
-        let mut step = |events: Vec<Event>, samples: Vec<PenSample>| {
-            let mut raw = egui::RawInput { events, ..Default::default() };
-            h.app.raw_input_hook_with_pen(&ctx, &mut raw, frame(samples));
-            ctx.options(|o| o.input_options.max_click_dist)
-        };
-        assert_eq!(step(vec![press.clone()], vec![sample(PenPhase::Hover, P)]), 7.0, "a mouse click by a hovering pen");
-        assert_eq!(step(vec![release(P)], vec![sample(PenPhase::Hover, P)]), 7.0);
-        assert_eq!(step(vec![press.clone()], vec![sample(PenPhase::Down, P)]), PEN_CLICK_DIST, "the pen lands");
-        assert_eq!(step(vec![Event::PointerMoved(P)], vec![sample(PenPhase::Move, P)]), PEN_CLICK_DIST);
-        assert_eq!(step(vec![], vec![]), PEN_CLICK_DIST, "still in contact");
-        assert_eq!(step(vec![release(P)], vec![sample(PenPhase::Up, P)]), PEN_CLICK_DIST, "the lift");
-        assert_eq!(step(vec![press.clone()], vec![]), 7.0, "the next mouse click");
-        let tap = vec![sample(PenPhase::Down, P), sample(PenPhase::Up, P)];
-        assert_eq!(step(vec![press.clone(), release(P)], tap), PEN_CLICK_DIST, "a tap in one frame");
-        assert_eq!(step(vec![], vec![sample(PenPhase::Hover, P)]), 7.0);
-        let cancelled = vec![sample(PenPhase::Down, P), sample(PenPhase::Cancel, P)];
-        assert_eq!(step(vec![press], cancelled), PEN_CLICK_DIST);
-        assert_eq!(step(vec![], vec![]), 7.0, "a cancelled press ends too");
-    }
-
-    /// Taps of the HP Envy x360's pen in Chrome, recorded on a beta: each tap's moves and lift
-    /// relative to its press, in points and milliseconds. The tip slid 1 to 19 points as it
-    /// landed. Through the app's hook and egui's own click rule, a pen tap clicks when it moved no
-    /// more than `PEN_CLICK_DIST`; the same moves from a mouse click only within egui's 6 points.
-    #[test]
-    fn a_pen_tap_that_wobbles_still_clicks() {
-        let taps: Vec<serde_json::Value> =
-            include_str!("test_data/pen/chrome155-linux-elan2513-taps.jsonl").lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(taps.len(), 29);
-        let at =
-            |v: &serde_json::Value| (P + egui::vec2(v[0].as_f64().unwrap() as f32, v[1].as_f64().unwrap() as f32), v[2].as_f64().unwrap() / 1000.0);
-        let mut h = crate::scenario::Harness::new();
-        let ctx = h.ctx.clone();
-        let mut time = 100.0;
-        let frame = |h: &mut crate::scenario::Harness, event: Event, sample: Option<PenSample>, t: f64| {
-            let mut raw = egui::RawInput { time: Some(t), events: vec![event], ..Default::default() };
-            h.app.raw_input_hook_with_pen(&ctx, &mut raw, PenFrame { samples: sample.into_iter().collect(), ..Default::default() });
-            let mut clicked = false;
-            let _ = ctx.run_ui(raw, |ui| clicked = ui.add_sized(ui.available_size(), egui::Button::new("tap")).clicked());
-            clicked
-        };
-        // `pen`: the taps are the pen's; otherwise a mouse's, with a pen hovering nearby in every
-        // frame when `hovering`.
-        let mut clicks = |h: &mut crate::scenario::Harness, pen: bool, hovering: bool| {
-            let mut n = 0;
-            for tap in &taps {
-                time += 2.0;
-                let sample = |phase, pos, t| {
-                    let phase = if pen { phase } else { PenPhase::Hover };
-                    (pen || hovering).then(|| PenSample::new(PenId(1), phase, pos + egui::vec2(40.0, 0.0) * f32::from(!pen), t))
-                };
-                frame(h, Event::PointerMoved(P), sample(PenPhase::Hover, P, time), time);
-                frame(
-                    h,
-                    Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
-                    sample(PenPhase::Down, P, time),
-                    time,
-                );
-                for m in tap["moves"].as_array().unwrap() {
-                    let (pos, t) = at(m);
-                    frame(h, Event::PointerMoved(pos), sample(PenPhase::Move, pos, time + t), time + t);
-                }
-                let (pos, t) = at(&tap["up"]);
-                n += usize::from(frame(h, release(pos), sample(PenPhase::Up, pos, time + t), time + t));
-            }
-            n
-        };
-        let within = |dist: f32| taps.iter().filter(|tap| tap["moves"].as_array().unwrap().iter().all(|m| at(m).0.distance(P) <= dist)).count();
-        assert_eq!(within(PEN_CLICK_DIST), 23);
-        assert_eq!(clicks(&mut h, true, false), within(PEN_CLICK_DIST), "a pen tap");
-        assert_eq!(clicks(&mut h, false, false), 7, "a mouse that moves as much");
-        assert_eq!(clicks(&mut h, false, true), 7, "a mouse that moves as much, by a hovering pen");
-        assert_eq!(within(egui::InputOptions::default().max_click_dist), 7);
     }
 
     /// Whatever a backend hands over, the app reads finite numbers within the caps.
