@@ -35,6 +35,8 @@ mod linked;
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
 mod pen;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pen_detection;
 #[cfg(test)]
 mod pen_replay;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1823,6 +1825,7 @@ mod web {
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
+                        crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         // On by itself in the beta portal's sessions, which record console warnings.
                         let beta = window.location().hostname().is_ok_and(|host| host.starts_with("beta."));
                         if crate::query_flag(&query(), "touch-log") || beta {

@@ -303,6 +303,7 @@ pub mod parts_library;
 pub(crate) mod pattern_components;
 pub mod pen;
 pub mod pen_buttons;
+pub mod pen_detection;
 pub mod pen_offer;
 pub mod pencil;
 pub mod personal_sheet_rules;
@@ -1212,6 +1213,8 @@ pub struct SolveApp {
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
     /// frame to frame (`input_sources`, docs/input-sources.md).
     pub pointers: input_sources::Pointers,
+    /// Optional platform permission request for the pen descriptor.
+    pub pen_detector: pen_detection::Detector,
     /// Reads the pen's events among [`Self::pointers`]' into the pen model (`pen`).
     pen_mapper: pen::PenMapper,
     /// What the platform said about the pen in this frame (`pen`).
@@ -1561,6 +1564,7 @@ impl SolveApp {
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
+            pen_detector: pen_detection::Detector::default(),
             pen_mapper: pen::PenMapper::default(),
             pen: pen::PenFrame::default(),
             pen_buttons: pen_buttons::State::default(),
