@@ -304,6 +304,7 @@ pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
 pub mod pen_buttons;
+pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
