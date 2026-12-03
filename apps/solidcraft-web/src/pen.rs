@@ -384,7 +384,7 @@ mod tests {
         assert!(b.take(&[]).pen_touches.is_empty());
         assert!(b.take(&[start(4, P)]).pen_touches.is_empty(), "no pen in contact: a finger");
         b.note(&press(1, true, P));
-        let frame = b.take(&[start(5, P + egui::vec2(3.0, 0.0)), start(6, P + egui::vec2(80.0, 0.0))]);
+        let frame = b.take(&[start(5, P + egui::vec2(0.5, 0.0)), start(6, P + egui::vec2(0.75, 0.0))]);
         assert_eq!(frame.pen_touches, vec![egui::TouchId(5)], "the pen's touch, not the palm's");
         b.note(&lift(1, P));
         b.take(&[]);
