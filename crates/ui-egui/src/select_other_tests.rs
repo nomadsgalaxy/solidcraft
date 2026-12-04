@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::sketch::CurveKind;
 
 use crate::scenario::Harness;
 
@@ -299,6 +300,54 @@ fn a_double_click_does_not_cycle() {
     h.step(&json!({"click": at, "double": true})).unwrap();
     // The double-click's chain starts from the line under the cursor.
     assert!(curves(&h).contains(&"l1".to_string()), "{:?}", h.app.session.selection);
+}
+
+/// A tap at `at` by `source` as the web app reports it: egui's press and release beside the
+/// platform's pointer events.
+fn tap(h: &mut Harness, at: &Value, source: crate::input_sources::Source) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame};
+    let pos = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let stream = |phase: Phase| {
+        let mut input = PointerFrame::default();
+        input.push(PointerEvent { buttons: u16::from(phase == Phase::Down), button: Some(0), ..PointerEvent::new(source, 1, phase, pos, 0.0) });
+        input
+    };
+    h.frame_with_input(vec![egui::Event::PointerMoved(pos), button(true)], stream(Phase::Down));
+    h.frame_with_input(vec![button(false)], stream(Phase::Up));
+    h.frames(2);
+}
+
+#[test]
+fn a_pen_or_finger_tap_on_the_selection_opens_the_tap_menu_instead_of_cycling() {
+    use crate::input_sources::Source;
+    for source in [Source::Pen, Source::Touch] {
+        let (mut h, at) = two_lines();
+        tap(&mut h, &at, source);
+        assert_eq!(curves(&h), ["l1"], "{source:?}: the first tap selects");
+        h.frames(30);
+        tap(&mut h, &at, source);
+        assert_eq!(curves(&h), ["l1"], "{source:?}: the repeat tap keeps the selection");
+        assert!(h.app.viewport.context_menu.is_none(), "{source:?}: not until the double-tap window has passed");
+        h.frames(30);
+        assert_eq!(h.app.menu.target, crate::context_menu::Target::Tap, "{source:?}");
+        let menu = h.call("ui.menu", json!({}))["result"].clone();
+        let items: Vec<&str> = menu["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).collect();
+        assert_eq!(items, ["ui.selectOther", "ui.delete"], "{source:?}");
+        // Select Other… still reaches the line underneath.
+        let r = h.call("ui.menuPick", json!({"item": "ui.selectOther"}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.call("ui.selectOther", json!({"pick": 1}))["ok"], true);
+        assert_eq!(curves(&h), ["l2"], "{source:?}");
+    }
+    // A mouse still cycles.
+    let (mut h, at) = two_lines();
+    tap(&mut h, &at, Source::Mouse);
+    h.frames(30);
+    tap(&mut h, &at, Source::Mouse);
+    h.frames(30);
+    assert_eq!(curves(&h), ["l2"]);
+    assert!(h.app.viewport.context_menu.is_none());
 }
 
 #[test]
@@ -1546,6 +1595,109 @@ fn deeply_nested_tree_rows_stay_inside_the_popup() {
     assert!(rect.contains(deep_chev), "deep chevron must stay inside popup: {deep_chev:?} vs {rect:?}");
     assert!(rect.contains(deep_group), "deep group row must stay inside popup: {deep_group:?} vs {rect:?}");
     assert!(rect.contains(deep_leaf), "deep leaf row must stay inside popup: {deep_leaf:?} vs {rect:?}");
+}
+
+#[test]
+fn spline_holds_add_one_fit_point_only_for_pen_and_finger_and_undo_restores_it() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+
+    for source in [Source::Pen, Source::Touch, Source::Mouse] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let curve = h.app.run("sketch.spline.fit_point", json!({"points":[[0,0],[10,8],[20,0],[30,6]],"connect":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.frames(4);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let point = sk.exact_segs(sk.curve_index(&curve).unwrap()).unwrap()[0].point_at(0.4);
+        let [x, y] = h.at(&json!({"sketch":[point.x, point.y]})).unwrap();
+        let pos = egui::pos2(x as f32, y as f32);
+        let before = h.app.session.doc.to_json();
+        let mut down = PointerEvent::new(source, 1, Phase::Down, pos, 0.0);
+        down.button = Some(0);
+        down.buttons = 1;
+        h.frame_with_input(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            PointerFrame { events: vec![down], ..Default::default() },
+        );
+        h.frames(60);
+        let mut up = PointerEvent::new(source, 1, Phase::Up, pos, 1.0);
+        up.button = Some(0);
+        h.frame_with_input(
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            PointerFrame { events: vec![up], ..Default::default() },
+        );
+        if source == Source::Mouse {
+            assert!(super::is_open(&h.app));
+            assert_eq!(h.app.session.doc.to_json(), before);
+            continue;
+        }
+        assert!(!super::is_open(&h.app), "{source:?}: insertion consumes the hold");
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index(&curve).unwrap()].kind else { panic!("a spline") };
+        assert_eq!(pts.len(), 5, "{source:?}: one insertion, even when held past the threshold");
+        assert!(pts.iter().any(|index| sk.points[*index].pos.dist(point) < 1e-3));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before, "{source:?}: one undo restores the spline");
+    }
+}
+
+#[test]
+fn spline_holds_leave_other_curves_and_empty_space_alone() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+
+    for (command, selected, active, on_curve) in [
+        ("sketch.spline.fit_point", false, true, true),
+        ("sketch.spline.control_point", true, true, true),
+        ("sketch.spline.fit_point", true, false, true),
+        ("sketch.line", true, true, true),
+        ("sketch.spline.fit_point", true, true, false),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let curve =
+            h.app.run(command, json!({"points":[[0,0],[10,8],[20,0],[30,6]],"connect":false})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        if selected {
+            h.app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        }
+        let sid = h.app.session.active_sketch.unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.frames(4);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let point = if command == "sketch.line" {
+            solidcraft_kernel::api::record::Vec2::new(4.0, 3.2)
+        } else {
+            sk.exact_segs(sk.curve_index(&curve).unwrap()).unwrap()[0].point_at(0.4)
+        };
+        let [x, y] = h.at(&json!({"sketch":[point.x, point.y]})).unwrap();
+        let at = egui::pos2(x as f32, y as f32 + if on_curve { 0.0 } else { 200.0 });
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        if !active {
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        let before = h.app.session.doc.to_json();
+        let mut down = PointerEvent::new(Source::Pen, 1, Phase::Down, at, 0.0);
+        down.buttons = 1;
+        down.button = Some(0);
+        h.app.pointers.begin_frame(PointerFrame { events: vec![down], ..Default::default() }, &[]);
+        assert!(!super::insert_held_spline_point(&mut h.app, &proj, at), "{command}, selected={selected}, active={active}");
+        assert_eq!(h.app.session.doc.to_json(), before);
+    }
 }
 
 /// Screen point of a harness `ui.at` reply.

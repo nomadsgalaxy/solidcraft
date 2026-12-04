@@ -1,18 +1,24 @@
-//! Pencil mode (Preferences › Sketch, web app): a pen selects and fingers move the view.
+//! Pen selection and Pencil mode finger navigation.
 //!
-//! With the preference on:
-//! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
-//!   clears the selection (`viewport::show`, `pen_select`);
+//! A bare pen stroke also opens a sketch on its picked planar face or visible plane, without
+//! the preference. Movement must reach 24 screen points; shorter taps keep selection.
+//!
+//! Regardless of Pencil mode:
+//! - a pen tap adds an item to the selection, a pen tap on a selected item opens the tap menu
+//!   (`select_other::tap_menu`), and a pen tap on empty space clears the selection
+//!   (`viewport::show`, `pen_select`);
 //! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
 //!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
-//! - a finger that goes down in the open view never clicks there: the press the browser makes
-//!   for it is taken out of the frame ([`filter`]), and the touch itself is left for navigation
-//!   (touchscreen orbit, pan and pinch read the touch events, not the press). A finger on a
-//!   panel, a window, a button over the view or the view's axes still clicks as usual;
-//! - a finger double-tap on a planar face selects the face and starts a sketch on it
-//!   ([`finger_double_tap`]);
+//!
+//! With Pencil mode on:
+//! - a short, still finger tap in the open view clicks on lift ([`filter`]). Presses stay out
+//!   of the frame until then, so drags and holds remain navigation (touchscreen orbit, pan and
+//!   pinch read the touch events, not the press). A finger on a panel, a window, a button over
+//!   the view or the view's axes still clicks as usual;
+//! - a finger double-tap on a planar face selects the face and starts a sketch on it, and one on
+//!   a curved face selects it and zooms to it ([`finger_double_tap`]);
 //! - a palm, one touch that lands while the pen tip is down, neither clicks nor moves the view
 //!   until it lifts; a second touch landing beside it makes both fingers of one gesture, which
 //!   still pans and zooms the view while the pen is down (`palm`).
@@ -58,13 +64,26 @@ pub(crate) fn is_pen_release(pen: Option<Pos2>, at: Pos2) -> bool {
 /// until the user has set it themselves. `seen` is the setting as the last frame left it: a change
 /// since then is the user's, and from then on their choice stays.
 pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Option<bool>, input: &crate::input_sources::PointerFrame) {
+    let log = crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed);
     if seen.is_some_and(|s| s != prefs.touchscreen_navigation) {
         prefs.touchscreen_navigation_set_by_user = true;
+        if log {
+            log::warn!("touch-log: touchscreen navigation set to {} by the user", prefs.touchscreen_navigation);
+        }
     }
     let pen_here =
         input.events.iter().any(|e| e.is_pen() && !matches!(e.phase, crate::input_sources::Phase::Leave | crate::input_sources::Phase::Cancel));
-    if pen_here && !prefs.touchscreen_navigation && !prefs.touchscreen_navigation_set_by_user {
-        prefs.touchscreen_navigation = true;
+    if pen_here && !prefs.touchscreen_navigation {
+        if prefs.touchscreen_navigation_set_by_user {
+            if log && seen.is_none_or(|s| s) {
+                log::warn!("touch-log: a pen, and touchscreen navigation stays off: the user turned it off");
+            }
+        } else {
+            prefs.touchscreen_navigation = true;
+            if log {
+                log::warn!("touch-log: a pen: touchscreen navigation turned on");
+            }
+        }
     }
     *seen = Some(prefs.touchscreen_navigation);
 }
@@ -128,6 +147,45 @@ pub(crate) struct Fingers {
     pub(crate) promote_now: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2)>,
 }
 
+/// A pen tip held still off the open view opens the pressed row's menu, as a finger's hold does.
+/// egui's long touch only counts a hold with touch events, and a pen reaches egui as a mouse. Once
+/// the hold outlasts a click, the tip's press ends there and a right-click takes its place, so
+/// the row opens its usual menu; the tip's lift is then dropped. In the view a hold is Select Other.
+pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput) {
+    let release = |e: &Event| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. });
+    if app.pointers.hold_menu {
+        let before = raw.events.len();
+        raw.events.retain(|e| !release(e));
+        // Done once the lift is dropped, or a new press comes first (a lift lost with the focus).
+        app.pointers.hold_menu = raw.events.len() == before && !raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
+        return;
+    }
+    let pen_off_view = app.pointers.contacts().iter().any(|c| c.source == crate::input_sources::Source::Pen && !in_view(app, ctx, c.start));
+    if !pen_off_view || raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })) {
+        return;
+    }
+    let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    // The press as egui saw it last frame: still down, still a click, and when and where it began.
+    // Touches mean the platform hands egui the pen as a touch, and egui's own long touch has it.
+    let (still, since, origin) = ctx.input(|i| {
+        let p = &i.pointer;
+        (p.primary_down() && p.could_any_button_be_click() && !i.any_touches(), p.press_start_time(), p.press_origin())
+    });
+    let (limit, slop) = ctx.options(|o| (o.input_options.max_click_duration, o.input_options.max_click_dist));
+    let (Some(since), Some(at)) = (since, origin) else { return };
+    let moved = raw.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if p.distance(at) > slop));
+    if !still || moved {
+        return;
+    }
+    if now - since <= limit {
+        ctx.request_repaint_after(std::time::Duration::try_from_secs_f64(limit - (now - since) + 0.01).unwrap_or_default());
+        return;
+    }
+    let button = |button, pressed| Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE };
+    raw.events.extend([button(PointerButton::Primary, false), button(PointerButton::Secondary, true), button(PointerButton::Secondary, false)]);
+    app.pointers.hold_menu = true;
+}
+
 /// Whether `p` is on the open view: inside it, not under a panel or a window over it, and not on
 /// the view's axes.
 fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
@@ -141,7 +199,8 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 }
 
 /// Before the frame: while a finger that went down in the open view is down, take the primary
-/// presses and releases the browser makes for it out of the frame, and note finger double-taps.
+/// presses and releases the browser makes for it out of the frame. On lift, a short, still tap
+/// becomes a click; finger double-taps are also noted.
 /// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
 /// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
 /// Pen touches leave the frame with Pencil mode off too; fingers keep their usual behavior.
@@ -180,7 +239,17 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             _ => None,
         })
         .collect();
+    let modifiers = raw
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::ModifiersChanged(modifiers) | Event::PointerButton { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or_else(|| ctx.input(|i| i.modifiers));
     let mut pen_touches = Vec::new();
+    let mut clicks = Vec::new();
     for (index, device, id, phase, pos) in touches {
         let fingers = &mut app.viewport.fingers;
         let pen = taps.stylus.contains(&id) || (phase != TouchPhase::Start && fingers.pens.contains(&id));
@@ -197,6 +266,9 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 _ => {}
             }
             pen_touches.push(index);
+            continue;
+        }
+        if !pencil {
             continue;
         }
         if !pencil {
@@ -240,7 +312,8 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 let Some(i) = fingers.contacts.iter().position(|c| c.device == device && c.id == id) else { continue };
                 let c = fingers.contacts.remove(i);
                 let end = if pos.is_finite() { pos } else { c.at };
-                let tap = phase == TouchPhase::End
+                let tap = !taps.lost
+                    && phase == TouchPhase::End
                     && fingers.holding
                     && !fingers.several
                     && !c.moved
@@ -248,6 +321,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                     && now - c.since <= TAP_TIME
                     && end.distance(c.start) <= TAP_SLOP;
                 if tap {
+                    clicks.push(end);
                     match fingers.last_tap.take() {
                         Some((at, when)) if now - when <= DOUBLE_TAP_TIME && end.distance(at) <= DOUBLE_TAP_SLOP => fingers.double_tap = Some(end),
                         _ => fingers.last_tap = Some((end, now)),
@@ -277,6 +351,17 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             }
         }
     }
+    // The original press was suppressed: replay a complete click only after the tap is known.
+    // Keep the touch events intact for navigation, and leave simultaneous pen buttons alone.
+    if !taps.pen_down && taps.pen_press.is_none() && taps.pen_release.is_none() {
+        for pos in clicks {
+            raw.events.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
+            }
+            raw.events.push(Event::PointerGone);
+        }
+    }
     // The last finger has lifted (its release was just taken out), or a finger reported down
     // never sent its touch events: presses are the pointer's again.
     let lifted =
@@ -289,8 +374,8 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
 }
 
 /// Palm rejection while the pen tip is down. A single touch that lands while the pen is down
-/// is a palm: it is followed here, kept from clicking in the view (as any finger there is) and
-/// left out of navigation and finger taps until it lifts. A second touch that lands while that
+/// is a palm: it is followed here, kept from clicking in the view and left out of navigation
+/// and finger taps until it lifts. A second touch that lands while that
 /// palm is still down makes both fingers: a two-finger gesture still pans and zooms the view
 /// while the pen draws. Returns whether the touch is a palm and is done with.
 #[allow(clippy::too_many_arguments)]
@@ -399,20 +484,20 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
 }
 
 /// A pen tap at `p`, while the Line tool's chain has drawn a segment, ends the chain when nothing
-/// snaps under the pen: no sketch point, crossing, midpoint or model snap point. The grid and
+/// snaps under the pen: no sketch point, crossing, midpoint or model vertex. The grid and
 /// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
 /// point still draws to it, so an outline can close.
 pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    app.preferences.pencil_mode
-        && is_pen_release(app.pen_release, p)
+    is_pen_release(app.pen.pen_release, p)
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
         && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
         && !crate::viewport::pick_for_tool(app, proj, p).iter().any(|hit| matches!(hit, Hit::Vertex { .. }))
 }
 
 /// A finger double-tap at `p`: on a planar face of a body, select the face and start a sketch on
-/// it (the view turns to face it as New Sketch does). Only with nothing else under way: no tool,
-/// window or open sketch. Returns whether a sketch started.
+/// it (the view turns to face it as New Sketch does); on a curved face, select it and zoom to it
+/// (Zoom to Selection). Only with nothing else under way: no tool, window or open sketch. Returns
+/// whether a sketch started.
 pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     if app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() {
         return false;
@@ -425,12 +510,136 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
     if app.run("select.set", json!({ "items": [face.clone()] })).is_err() {
         return false;
     }
+    if let Sel::Face { body, index, .. } = &face
+        && crate::dialogs::planar_face(&app.session, body, *index).is_none()
+    {
+        app.animate_view("fit");
+        return false;
+    }
     match crate::dialogs::start_sketch(app, &face) {
         Ok(()) => true,
         Err(why) => {
             app.set_status(why, true);
             false
         }
+    }
+}
+
+/// A bare pen press on a picked face or visible plane, before it becomes a drawing stroke.
+#[derive(Clone, Debug)]
+pub(crate) struct SketchStroke {
+    id: i64,
+    pub(crate) projection: Proj,
+    from: Pos2,
+    plane: Sel,
+    pub(crate) facing: Option<solidcraft_viewport::Camera>,
+}
+
+/// A deliberate stroke travels 24 screen points, the same minimum as drag-to-draw shapes.
+/// Keep tap jitter inside the platform's 12-point pen click allowance available for selection.
+pub(crate) const SKETCH_STROKE_MIN: f32 = crate::viewport::DRAW_DRAG_MIN;
+
+/// Track the plane at pen-down, never a plane crossed later. Return its press once it draws.
+pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, enabled: bool) -> Option<Pos2> {
+    use crate::input_sources::{Phase, Source};
+    let interrupted =
+        app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some()) && app.tool.as_ref().is_none_or(|tool| tool.cmd != "sketch.line");
+    if !enabled || app.pointers.frame().lost || interrupted {
+        cancel_sketch_stroke(app);
+        return None;
+    }
+    let events: Vec<_> =
+        app.pointers.frame().events.iter().map(|e| (e.source, e.id, e.phase, e.button, e.buttons, e.on_canvas, e.sample.pos)).collect();
+    let mut started = None;
+    for (source, id, phase, button, buttons, on_canvas, pos) in events {
+        if phase == Phase::Down && source == Source::Pen && button == Some(0) && buttons == 1 && on_canvas {
+            app.viewport.pen_sketch_stroke = None;
+            if app.tool.is_none() && app.dialog.is_none() && app.session.active_sketch.is_none() && in_view(app, ctx, pos) {
+                let plane = crate::viewport::pick(app, proj, pos).into_iter().next().and_then(|hit| match hit {
+                    Hit::Face { body, index, point } if crate::dialogs::planar_face(&app.session, &body, index).is_some() => {
+                        Some(Sel::Face { body, index, point })
+                    }
+                    Hit::Plane { name, .. } => Some(Sel::Plane { name }),
+                    _ => None,
+                });
+                app.viewport.pen_sketch_stroke = plane.map(|plane| SketchStroke { id, projection: *proj, from: pos, plane, facing: None });
+                if app.viewport.pen_sketch_stroke.is_some() {
+                    app.cancel_view_animation();
+                }
+            }
+        }
+        let Some(stroke) = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.id == id) else { continue };
+        if stroke.facing.is_none() && (app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some()) {
+            app.viewport.pen_sketch_stroke = None;
+            continue;
+        }
+        if source != Source::Pen
+            || !on_canvas
+            || buttons & !1 != 0
+            || (phase == Phase::Move && buttons != 1)
+            || matches!(phase, Phase::Cancel | Phase::Leave)
+            || (phase == Phase::Up && (!app.viewport.rect.is_some_and(|rect| rect.contains(pos)) || crate::shell::covered(app, pos)))
+        {
+            cancel_sketch_stroke(app);
+            started = None;
+            continue;
+        }
+        if stroke.facing.is_none()
+            && matches!(phase, Phase::Move | Phase::Up)
+            && pos.distance(stroke.from) >= SKETCH_STROKE_MIN
+            && in_view(app, ctx, pos)
+        {
+            let from = stroke.from;
+            let plane = stroke.plane.clone();
+            let before = app.cam;
+            if let Err(why) = crate::dialogs::start_sketch(app, &plane) {
+                app.set_status(why, true);
+                app.viewport.pen_sketch_stroke = None;
+                return None;
+            }
+            let facing = app.settled_cam();
+            app.cancel_view_animation();
+            app.cam = before;
+            if let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut() {
+                stroke.facing = Some(facing);
+            }
+            app.start("sketch.line");
+            app.viewport.boxsel = None;
+            started = Some(from);
+            continue;
+        }
+        if phase == Phase::Up && stroke.facing.is_none() {
+            app.viewport.pen_sketch_stroke = None;
+        }
+    }
+    if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some())
+        && !ctx.input(|i| i.pointer.primary_down())
+        && app.pen.pen_release.is_none()
+    {
+        cancel_sketch_stroke(app);
+        return None;
+    }
+    started
+}
+
+fn cancel_sketch_stroke(app: &mut SolveApp) {
+    if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some()) {
+        app.viewport.draw_drag = None;
+        app.viewport.pen_line_stroke = None;
+        if let Some(tool) = app.tool.as_mut().filter(|tool| tool.cmd == "sketch.line") {
+            tool.pts.clear();
+            crate::sketch_dims::reset(tool);
+        }
+    }
+    finish_sketch_stroke(app);
+}
+
+/// The view faces the sketch after lift, so moving the view cannot move the stroke's endpoints.
+pub(crate) fn finish_sketch_stroke(app: &mut SolveApp) {
+    if let Some(stroke) = app.viewport.pen_sketch_stroke.take()
+        && let Some(facing) = stroke.facing
+    {
+        app.animate_to(facing);
     }
 }
 

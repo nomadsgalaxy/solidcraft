@@ -264,7 +264,7 @@ impl Harness {
     /// One frame that receives all these events at once (a quick tap, or input queued during a
     /// slow frame), before any queued ones.
     pub fn frame_with(&mut self, events: Vec<egui::Event>) {
-        self.frame_with_pen(events, None);
+        self.frame_with_pen(events, crate::pen::PenFrame::default());
     }
 
     /// One frame with these keys held (Shift, Ctrl, Alt) while `events` come in.
@@ -273,9 +273,11 @@ impl Harness {
         self.frame_with(events);
     }
 
-    /// One frame with a release identified as a pen tip by the platform.
-    pub fn frame_with_pen(&mut self, events: Vec<egui::Event>, pen_release: Option<egui::Pos2>) {
-        self.frame_with_taps(events, crate::pencil::PlatformTaps { pen_release, ..Default::default() });
+    /// One frame with a pen model frame made by hand (a pen tip lifted, a finger down).
+    pub fn frame_with_pen(&mut self, events: Vec<egui::Event>, pen: crate::pen::PenFrame) {
+        let mut raw = self.input(events);
+        self.app.raw_input_hook_with_pen(&self.ctx, &mut raw, pen);
+        self.run_raw(raw);
     }
 
     /// One frame with the platform's raw pointer events beside egui's (`input_sources`), as the
@@ -404,7 +406,7 @@ impl Harness {
         // worked out (its estimate can end frames after the meshing), a view being drawn on a
         // worker, a window checking what its material does, or a picked drawing being read before
         // its placement window opens: wait for it (as a person would).
-        let began = std::time::Instant::now();
+        let began = web_time::Instant::now();
         while (!self.app.file_load.idle()
             || self.app.saving.is_some()
             || self.app.insert_read.is_some()

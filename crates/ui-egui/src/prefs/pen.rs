@@ -67,7 +67,22 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
-        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
+        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
+        right_click(app, ui);
+    });
+}
+
+/// What a pen's right-click in the view opens: the pen wheel or the menu a mouse gets.
+fn right_click(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        ui_kit::row(ui, tr!(app, "prefs.pen.right_click_opens"), |ui| {
+            let mut selected = usize::from(!app.preferences.pen_wheel);
+            let options = [tr!(app, "prefs.pen.right_click_wheel"), tr!(app, "prefs.pen.right_click_menu")];
+            let response = ui_kit::segmented(ui, &mut selected, &options, Default::default());
+            if response {
+                app.preferences.pen_wheel = selected == 0;
+            }
+        });
     });
 }
 
@@ -102,6 +117,60 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
+        let twist = setting::touch_twist_turns(app, ui);
+        crate::scenario::publish_target("prefs:touch_twist_turns", twist.rect);
+        if app.preferences.touch_twist_turns {
+            ui_kit::row(ui, tr!(app, "prefs.touch_twist_snap"), |ui| {
+                ui_kit::settings_search::note_choices(
+                    ui,
+                    &[
+                        tr!(app, "prefs.touch_twist_snap_off"),
+                        tr!(app, "prefs.touch_twist_snap_15"),
+                        tr!(app, "prefs.touch_twist_snap_45"),
+                        tr!(app, "prefs.touch_twist_snap_90"),
+                    ],
+                );
+                let selected = app.tr_by_id(app.preferences.touch_twist_snap.label()).to_string();
+                let response = ui_kit::dropdown_menu(ui, "touch_twist_snap", &selected, |ui| {
+                    for (key, choice) in [
+                        ("off", TouchTwistSnap::Off),
+                        ("15", TouchTwistSnap::Fifteen),
+                        ("45", TouchTwistSnap::FortyFive),
+                        ("90", TouchTwistSnap::Ninety),
+                    ] {
+                        let label = app.tr_by_id(choice.label());
+                        let response = ui_kit::list_picker(ui, key, label, app.preferences.touch_twist_snap == choice);
+                        crate::scenario::publish_target(&format!("prefs:touch_twist_snap:{key}"), response.rect);
+                        if response.clicked() {
+                            app.preferences.touch_twist_snap = choice;
+                        }
+                    }
+                })
+                .backing_on_hover_text(tr!(app, "prefs.touch_twist_snap_tip"));
+                crate::scenario::publish_target("prefs:touch_twist_snap", response.rect);
+                response
+            });
+        }
+        ui_kit::row(ui, tr!(app, "prefs.three_finger_swipe.label"), |ui| {
+            let undo_redo = tr!(app, "prefs.three_finger_swipe.undo_redo");
+            let pan = tr!(app, "prefs.gesture_pan");
+            crate::ui_kit::settings_search::note_choices(ui, &[undo_redo, pan]);
+            let selected = match app.preferences.three_finger_swipe {
+                ThreeFingerSwipe::UndoRedo => undo_redo,
+                ThreeFingerSwipe::Pan => pan,
+            };
+            let response = ui_kit::dropdown_menu(ui, "three_finger_swipe", selected, |ui| {
+                for (choice, key, label) in [(ThreeFingerSwipe::UndoRedo, "undo_redo", undo_redo), (ThreeFingerSwipe::Pan, "pan", pan)] {
+                    let response = ui_kit::list_picker(ui, key, label, app.preferences.three_finger_swipe == choice);
+                    crate::scenario::publish_target(&format!("prefs:three_finger_swipe:{key}"), response.rect);
+                    if response.clicked() {
+                        app.preferences.three_finger_swipe = choice;
+                    }
+                }
+            });
+            crate::scenario::publish_target("prefs:three_finger_swipe", response.rect);
+            response
+        });
     });
 }
 

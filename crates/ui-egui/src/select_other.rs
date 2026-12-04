@@ -18,6 +18,8 @@
 //!   Esc or a click elsewhere closes the list.
 //! - Clicking again on the same spot with nothing changed selects the next thing in that list
 //!   (click cycling). The second click of a double-click keeps its own actions.
+//! - A pen or finger tap on something already selected opens a short menu at the tap instead
+//!   ([`tap_menu`]); its "Select Other…" row still reaches what lies underneath.
 //! - A pen or a finger held still for [`HOLD_SECS`] opens the list when it lifts, not while it
 //!   is down: moved on after the hold, it draws a selection box from where it was held instead.
 //!   A pen does this in a tool too, where its plain drags draw; lifted still there, it clicks
@@ -48,6 +50,9 @@ pub const HOLD_SECS: f64 = 0.5;
 const TOUCH_HOLD_SLOP: f32 = 12.0;
 /// How far (screen points) a repeat click may be from the last one and still cycle.
 const CYCLE_SLOP: f32 = 4.0;
+/// A pen or finger tapping again where a mouse click would cycle opens the tap menu (whose
+/// "Select Other…" row reaches the rest). False: the repeat tap cycles, as a mouse click does.
+const TAP_MENU_BEFORE_CYCLING: bool = true;
 /// Indentation per nesting level in the tree view.
 const INDENT_STEP: f32 = 14.0;
 /// Popup width when category filter chips or tree nesting are shown.
@@ -252,6 +257,9 @@ pub struct State {
     /// doesn't also click, drag or box-select with it.
     held: bool,
     cycle: Option<Cycle>,
+    /// A tap on the selection whose menu waits out the double-tap window: where, when, and the
+    /// selection then ([`tap_menu_due`]).
+    tap: Option<(Pos2, f64, Vec<Sel>)>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -904,6 +912,40 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 // Press and hold, and click cycling (called by the viewport)
 // ---------------------------------------------------------------------------------------------
 
+/// A selected fit spline in the open sketch owns a pen or finger hold on its curve.
+fn insert_held_spline_point(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    use crate::input_sources::Source;
+
+    let [contact] = app.pointers.contacts() else { return false };
+    if !matches!(contact.source, Source::Pen | Source::Touch) || !contact.on_canvas || app.dialog.is_some() {
+        return false;
+    }
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(sketch) = state.sketch(sid) else { return false };
+    let curve = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| {
+        let Hit::SketchCurve { sketch: owner, id, .. } = hit else { return None };
+        if owner != sid
+            || !app.session.selection.iter().any(
+                |sel| matches!(sel, Sel::SketchCurve { id: selected, sketch: owner } if selected == &id && owner.is_none_or(|owner| owner == sid)),
+            )
+        {
+            return None;
+        }
+        sketch
+            .sketch
+            .curve_index(&id)
+            .and_then(|index| sketch.sketch.curves.get(index))
+            .filter(|curve| curve.link.is_none() && matches!(curve.kind, CurveKind::Spline { control: false, .. }))
+            .map(|_| id)
+    });
+    let Some(curve) = curve else { return false };
+    let Some(point) = crate::viewport::sketch_plane_cursor(app, proj, at) else { return false };
+    // The normal command keeps insertion undoable and reports any refusal in the status bar.
+    let _ = app.run("sketch.spline.insert_point", json!({"curve": curve, "at": [point.x, point.y]}));
+    true
+}
+
 /// Follow a left press held still in the viewport; open the list when it has been held long
 /// enough (a pen's or a finger's when it lifts). Returns whether the press belongs to Select
 /// Other (the viewport must not also click, drag or draw with it), and whether a held pen or
@@ -920,6 +962,7 @@ pub fn track_hold(
     navigating: bool,
 ) -> (bool, bool) {
     let consumed = app.viewport.select_other.held;
+    let area = app.viewport.select_other.area;
     let now = ctx.input(|i| i.time);
     // Only a pen holds in a tool: there a finger without a pen is the tool's pointer, and with one
     // it moves the view.
@@ -946,7 +989,9 @@ pub fn track_hold(
             app.viewport.select_other.hold = None;
         } else if now - t0 >= HOLD_SECS {
             app.viewport.select_other.hold = None;
-            if by == By::Mouse {
+            if insert_held_spline_point(app, proj, p0) {
+                opened = true;
+            } else if by == By::Mouse {
                 opened = open_with(app, proj, p0, held);
             } else {
                 app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
@@ -1071,17 +1116,68 @@ pub fn note_click(app: &mut SolveApp, at: Pos2, sel: Option<Sel>) {
     remember(app, at, sel);
 }
 
+/// The last click and the rows a click at `at` would cycle through: none unless it repeats the
+/// last one with two things or more under it.
+fn cycle_rows(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(Cycle, Vec<Row>)> {
+    let c = app.viewport.select_other.cycle.clone()?;
+    if c.at.distance(at) > CYCLE_SLOP || c.key != cycle_key(app) || c.selection != app.session.selection {
+        return None;
+    }
+    let rows = rows_capped(app, proj, at, false).0;
+    (rows.len() >= 2).then_some((c, rows))
+}
+
+/// A plain tap at `at` and time `now` by a pen or a finger (`pen`: Pencil mode already knows it for
+/// a pen) on `under`, which is already selected: the tap menu opens there once the double-tap
+/// window has passed ([`tap_menu_due`]); returns true. A mouse click is left to cycling and
+/// selecting as before.
+pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, pen: bool, now: f64) -> bool {
+    use crate::input_sources::Source;
+    if !pen && !app.pointers.latest().is_some_and(|(source, _)| matches!(source, Source::Pen | Source::Touch)) {
+        return false;
+    }
+    // A pen's lift on Safari can clear the hover in the same frame as the release.
+    let under = match under {
+        Some(sel) => Some(sel.clone()),
+        None => {
+            let hits = crate::viewport::pick_cached(app, proj, at);
+            crate::viewport::candidate(app, &hits).map(|(_, sel)| sel)
+        }
+    };
+    if !under.is_some_and(|sel| crate::context_menu::in_selection(app, &sel)) {
+        return false;
+    }
+    if !TAP_MENU_BEFORE_CYCLING && cycle_rows(app, proj, at).is_some() {
+        return false;
+    }
+    app.viewport.select_other.tap = Some((at, now, app.session.selection.clone()));
+    true
+}
+
+/// Every frame, before the view's clicks: open the waiting tap menu once egui's double-click
+/// window has passed. A press since the tap (a double-tap's second tap, or anything else) or a
+/// changed selection drops it, so a double-tap still does its own thing.
+pub fn tap_menu_due(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some((at, when, selection)) = app.viewport.select_other.tap.as_ref() else { return };
+    if ctx.input(|i| i.pointer.any_pressed()) || *selection != app.session.selection {
+        app.viewport.select_other.tap = None;
+        return;
+    }
+    let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+    let waited = ctx.input(|i| i.time) - when;
+    if waited <= delay {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((delay - waited).max(0.0) + 0.01));
+        return;
+    }
+    let at = *at;
+    app.viewport.select_other.tap = None;
+    crate::context_menu::open_tap(app, at);
+}
+
 /// A plain click at `at`: when it repeats the last one (same spot, nothing changed since), select
 /// the next thing under the cursor and return true.
 pub fn cycle_click(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
-    let Some(c) = app.viewport.select_other.cycle.clone() else { return false };
-    if c.at.distance(at) > CYCLE_SLOP || c.key != cycle_key(app) || c.selection != app.session.selection {
-        return false;
-    }
-    let rows = rows_capped(app, proj, at, false).0;
-    if rows.len() < 2 {
-        return false;
-    }
+    let Some((c, rows)) = cycle_rows(app, proj, at) else { return false };
     let next = rows.iter().position(|r| crate::selection::same_item(&r.sel, &c.chosen)).map_or(0, |k| (k + 1) % rows.len());
     let Some(row) = rows.get(next).cloned() else { return false };
     apply(app, &row, false, false);

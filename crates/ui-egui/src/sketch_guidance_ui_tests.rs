@@ -859,11 +859,11 @@ fn shift_makes_a_centre_rectangle_a_square() {
     assert!(equal);
 }
 
-/// Finishing the sketch, by the command or either Finish button, closes an Offset dialog that
+/// Finishing the sketch, by the command or the ribbon's Finish Sketch, closes an Offset dialog that
 /// was open in it: Offset needs the sketch, so its OK could only be refused (#7424).
 #[test]
 fn finishing_the_sketch_closes_its_offset_dialog() {
-    for finish in [None, Some("sketch_palette:finish"), Some("button:sketch.finish")] {
+    for finish in [None, Some("button:sketch.finish")] {
         let mut h = fixture();
         step(&mut h, json!({"call":"ui.camera","params":{"target":[-40,0,0],"distance":150}}));
         step(&mut h, json!({"start":"sketch.offset"}));

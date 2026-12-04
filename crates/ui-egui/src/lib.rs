@@ -307,9 +307,11 @@ pub mod params_dialog;
 pub mod parts_library;
 pub(crate) mod pattern_components;
 mod pattern_skip;
+pub mod pen;
 pub mod pen_buttons;
 pub mod pen_detection;
 pub mod pen_offer;
+pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -1222,22 +1224,30 @@ pub struct SolveApp {
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
     /// frame to frame (`input_sources`, docs/input-sources.md).
     pub pointers: input_sources::Pointers,
-    /// What the pen's buttons with a job are doing (`pen_buttons`).
-    pub(crate) pen_buttons: pen_buttons::State,
     /// Optional platform permission request for the pen descriptor.
     pub pen_detector: pen_detection::Detector,
-    /// Pen-tip release positions from the platform, for this frame and for a held click.
-    pen_release: Option<egui::Pos2>,
-    /// Touchscreen navigation as the last frame left it (`pencil::pen_turns_on_touch`).
-    touch_nav_seen: Option<bool>,
-    /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
-    /// the view during a tool or a dialog too (`navigation::handle`).
-    pub(crate) pen_seen: bool,
+    /// Reads the pen's events among [`Self::pointers`]' into the pen model (`pen`).
+    pen_mapper: pen::PenMapper,
+    /// What the platform said about the pen in this frame (`pen`).
+    pub(crate) pen: pen::PenFrame,
+    /// What the pen's buttons with a job are doing (`pen_buttons`).
+    pub(crate) pen_buttons: pen_buttons::State,
+    /// The pen-tip release of a held click.
     held_pen_release: Option<egui::Pos2>,
+    /// What the app was last used with ([`SolveApp::last_input`]).
+    last_input: pen::InputKind,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
     tip_pressing: Option<i64>,
     /// egui's click distance before a pen press widened it, to put back when the press ends.
     click_dist_before_pen: Option<f32>,
+    /// Touchscreen navigation as the last pen frame left it (`pencil::pen_turns_on_touch`).
+    touch_nav_seen: Option<bool>,
+    /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
+    /// the view during a tool or a dialog too (`navigation::handle`).
+    pub(crate) pen_seen: bool,
+    /// `?touch-log`: the fingers that started in the frame the app's input hook last saw, followed
+    /// on their way into the ui pass ([`SolveApp::trace_touch_stage`]).
+    touch_trace: Vec<u64>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -1573,13 +1583,16 @@ impl SolveApp {
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
             pen_detector: pen_detection::Detector::default(),
+            pen_mapper: pen::PenMapper::default(),
+            pen: pen::PenFrame::default(),
+            pen_buttons: pen_buttons::State::default(),
+            held_pen_release: None,
+            last_input: pen::InputKind::default(),
             tip_pressing: None,
             click_dist_before_pen: None,
-            pen_buttons: pen_buttons::State::default(),
-            pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
-            held_pen_release: None,
+            touch_trace: Vec::new(),
             synthetic_press: false,
             control_rx: None,
             control_switch: Default::default(),
@@ -5510,17 +5523,19 @@ impl SolveApp {
     /// The frame's input before the app reads it: synthetic events, then what is typed while a
     /// capture hides the report waits for it (the control channel's typing too).
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
-        self.raw_input_hook_with_pen(raw, None);
+        self.input_hook(raw, pen::PenFrame::default());
     }
 
-    /// Process a frame with the platform's raw pointer events (`input_sources`): the taps Pencil
-    /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
-    /// for navigation and tools. The web app calls this before each frame.
+    /// Process a frame with the platform's raw pointer events (`input_sources`): the pen model
+    /// (`pen`) and the taps Pencil mode and pen clicks need are read from them, and they stay
+    /// readable in [`Self::pointers`] for navigation and tools. The web app calls this before each
+    /// frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let taps = self.pointers.begin_frame(input, &raw.events);
+        let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
+        pen_buttons::apply(self, raw);
         // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
         // to the frame it lifts in; then the old distance comes back. egui uses the same distance
         // for a double click's nearness, so a pen's double tap gets the room too. The distance is
@@ -5543,30 +5558,99 @@ impl SolveApp {
             }
             _ => {}
         }
-        pen_buttons::apply(self, raw);
-        self.raw_input_hook_with_taps(ctx, raw, taps);
+        self.input_with_pen(ctx, raw, taps, pen);
     }
 
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
-    pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let _ = self.pointers.begin_frame(input, &raw.events);
-        self.raw_input_hook(raw);
+        let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
+        let pen_lost = taps.lost || pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
+        pencil::pen_hold_menu(self, ctx, raw);
+        self.input_hook(raw, pen);
+        self.viewport.pen_line_press = taps.pen_press;
+        self.viewport.pen_line_lost = pen_lost;
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
-    /// down): Pencil mode first keeps a finger in the view from clicking there.
+    /// down) and nothing more of the pen: Pencil mode first keeps a finger in the view from
+    /// clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
-        pencil::filter(self, ctx, raw, &taps);
-        self.raw_input_hook_with_pen(raw, taps.pen_release);
+        let pen =
+            pen::PenFrame { pen_touches: taps.stylus.clone(), pen_release: taps.pen_release, finger_down: taps.finger_down, ..Default::default() };
+        self.input_with_pen(ctx, raw, taps, pen);
     }
 
-    /// Process a frame with a platform-identified pen-tip release in egui coordinates.
-    pub fn raw_input_hook_with_pen(&mut self, raw: &mut egui::RawInput, pen_release: Option<egui::Pos2>) {
-        self.pen_release = pen_release;
+    /// Process a frame with a pen model frame made by hand (tests, scripted input): the taps are
+    /// the frame's own.
+    pub fn raw_input_hook_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, pen: pen::PenFrame) {
+        let taps = pencil::PlatformTaps {
+            pen_press: pen.tip_press(),
+            pen_release: pen.pen_release,
+            finger_down: pen.finger_down,
+            pen_down: pen.samples.last().is_some_and(|s| s.contact),
+            stylus: pen.pen_touches.clone(),
+            lost: false,
+        };
+        self.input_with_pen(ctx, raw, taps, pen);
+    }
+
+    /// The frame's pen and taps, then the usual hook: Pencil mode keeps a finger in the view from clicking there and the pen's touches out of
+    /// the frame, and a bare tip's press gets more room to wobble.
+    fn input_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps, mut pen: pen::PenFrame) {
+        pen.sanitize();
+        let pen_lost = taps.lost || pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
+        self.touch_trace = pen::touch_starts(&raw.events);
+        self.log_touch_stage("reached the app's input hook", &raw.events, ctx);
+        pencil::filter(self, ctx, raw, &taps);
+        pencil::pen_hold_menu(self, ctx, raw);
+        self.log_touch_stage("after the pen's touches left", &raw.events, ctx);
+        self.input_hook(raw, pen);
+        self.viewport.pen_line_press = taps.pen_press;
+        self.viewport.pen_line_lost = pen_lost;
+        self.log_touch_stage("after the app's input hook", &raw.events, ctx);
+    }
+
+    /// `?touch-log`: whether the fingers that started in this frame are still among `events`, at
+    /// `stage` of their way into the ui pass.
+    fn log_touch_stage(&self, stage: &str, events: &[egui::Event], ctx: &egui::Context) {
+        if self.touch_trace.is_empty() || !pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let here = pen::touch_starts(events);
+        let missing: Vec<u64> = self.touch_trace.iter().copied().filter(|id| !here.contains(id)).collect();
+        log::warn!("touch-log: frame {}: finger start {:?} {stage}: missing {missing:?}", ctx.cumulative_frame_nr(), self.touch_trace);
+    }
+
+    /// `?touch-log`: [`SolveApp::log_touch_stage`] for a stage inside the pass, read from the
+    /// pass's input. The web app calls it as its logic begins; the app as its ui begins.
+    pub fn trace_touch_stage(&self, ctx: &egui::Context, stage: &str) {
+        if self.touch_trace.is_empty() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        self.log_touch_stage(stage, &events, ctx);
+    }
+
+    /// Touchscreen navigation has taken the touches down: they move the view. For the web app's
+    /// replay tests.
+    pub fn touch_navigation_owns_touches(&self) -> bool {
+        self.viewport.touch.owned()
+    }
+
+    /// What the app was last used with: a mouse, a pen or a finger.
+    pub fn last_input(&self) -> pen::InputKind {
+        self.last_input
+    }
+
+    fn input_hook(&mut self, raw: &mut egui::RawInput, pen: pen::PenFrame) {
+        self.last_input = pen::input_kind(&pen, &raw.events).unwrap_or(self.last_input);
+        self.pen = pen;
+        self.viewport.pen_line_press = None;
+        self.viewport.pen_line_lost = false;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
         finite_input(raw);
@@ -5588,14 +5672,14 @@ impl SolveApp {
             let mut events = std::mem::take(&mut self.held_click);
             events.append(&mut raw.events);
             raw.events = events;
-            self.pen_release = self.pen_release.or(self.held_pen_release.take());
+            self.pen.pen_release = self.pen.pen_release.or(self.held_pen_release.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
         if let Some(i) = button
             && raw.events[..i].iter().any(issue_report::typing)
         {
             self.held_click = raw.events.split_off(i);
-            self.held_pen_release = self.pen_release.take();
+            self.held_pen_release = self.pen.pen_release.take();
         }
     }
 
@@ -5710,6 +5794,8 @@ impl SolveApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.trace_touch_stage(ui.ctx(), "at the start of the app's ui pass");
+        self.touch_trace.clear();
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);
@@ -5796,6 +5882,19 @@ impl SolveApp {
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
+        if pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed)
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, .. })))
+        {
+            log::warn!(
+                "touch-log: the app's frame for a finger: Home open {}, clean view {}, design shown {}, view {:?}, screen {:?} at {} pixels a point",
+                self.home.open,
+                view_windows::is_clean(self),
+                toolbar::design_shown(self),
+                self.viewport.rect,
+                ui.ctx().content_rect(),
+                ui.ctx().pixels_per_point(),
+            );
+        }
         self.poll_feature_edit(ui.ctx());
         self.poll_deferred(ui.ctx());
         self.poll_delete_check(ui.ctx());

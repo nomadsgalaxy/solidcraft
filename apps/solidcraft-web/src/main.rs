@@ -5,6 +5,10 @@
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
 //! host page (no application bar or start page; nothing kept in the browser; #8517).
+//! `?touch-log` (on by itself on a `beta.` host) writes warnings about fingers: each `touchstart`
+//! and finger `pointerdown` (its target, whether it was prevented), what eframe made of each
+//! frame's touches, and whether touchscreen navigation took a finger and why not
+//! (`solidcraft_ui_egui::pen::TOUCH_LOG`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -30,7 +34,11 @@ mod linked;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
+mod pen;
+#[cfg(any(target_arch = "wasm32", test))]
 mod pen_detection;
+#[cfg(test)]
+mod pen_replay;
 #[cfg(any(target_arch = "wasm32", test))]
 mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -349,13 +357,20 @@ mod web {
         static DESIGN_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    /// A key event's `key`, or nothing when the browser gives none: Safari on an iPad sends some
+    /// key events without one, and web-sys's `KeyboardEvent::key` then throws in the middle of
+    /// the listener.
+    fn key_of(e: &web_sys::KeyboardEvent) -> String {
+        js_sys::Reflect::get(e, &"key".into()).ok().and_then(|key| key.as_string()).unwrap_or_default()
+    }
+
     /// Ctrl+W (⌘W) closes the design shown, as on the desktop; on the start page it is left to
     /// the browser, which closes the tab (#5366). Browsers that keep Ctrl+W to themselves still
     /// close the tab, after asking when a design is unsaved ([`ask_before_unload`]).
     fn keep_ctrl_w_for_the_design(window: &web_sys::Window) {
         let on_key = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
             let command = e.ctrl_key() || e.meta_key();
-            if crate::closes_design(&e.key(), command, e.shift_key(), e.alt_key(), DESIGN_SHOWN.with(std::cell::Cell::get)) {
+            if crate::closes_design(&key_of(&e), command, e.shift_key(), e.alt_key(), DESIGN_SHOWN.with(std::cell::Cell::get)) {
                 e.prevent_default();
             }
         });
@@ -458,7 +473,7 @@ mod web {
     /// the canvas, before eframe sees them; the browser then acts on them as usual.
     fn leave_tab_switching_to_browser(window: &web_sys::Window) {
         let on_key = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
-            if crate::browser_switches_tabs(&e.key(), e.ctrl_key()) {
+            if crate::browser_switches_tabs(&key_of(&e), e.ctrl_key()) {
                 e.stop_propagation();
             }
         });
@@ -1508,6 +1523,7 @@ mod web {
             // First: what the browser did with the last right-click (#20011, #21229). A browser may
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
+            self.app.trace_touch_stage(ctx, "at the start of the web app's logic");
             self.app.menu.browser_menu = self.mouse_buttons.borrow_mut().take_menu();
             // First: a language another tab chose fetches its font this frame.
             self.load_other_tabs_prefs();
@@ -1525,9 +1541,21 @@ mod web {
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             // First, so everything after sees the buttons the browser holds.
+            let from_eframe = crate::pen::touch_log()
+                .then(|| {
+                    use solidcraft_ui_egui::input_sources::{Phase, Source};
+                    let finger_down =
+                        self.pointer_stream.borrow().events.iter().any(|e| e.source == Source::Touch && e.phase == Phase::Down && e.on_canvas);
+                    crate::pen::touch_frame_summary(&raw.events, finger_down)
+                })
+                .flatten();
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
+            if let Some(from_eframe) = from_eframe {
+                let to_app = crate::pen::touch_frame_summary(&raw.events, true).unwrap_or_default();
+                log::warn!("touch-log: frame from eframe: {from_eframe}; to the app: {to_app}");
+            }
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
             if let Some(delay) = self.wheel_gestures.update(raw, now, self.app.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
@@ -1542,7 +1570,7 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            // The raw pointer stream: Pencil mode and pen clicks read the source from it.
+            // The raw pointer stream: the pen model, Pencil mode and pen clicks read the source from it.
             let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
             self.app.raw_input_hook_with_input(ctx, raw, input);
         }
@@ -1799,6 +1827,27 @@ mod web {
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
                         crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
+                        // On by itself in the beta portal's sessions, which record console warnings.
+                        let beta = window.location().hostname().is_ok_and(|host| host.starts_with("beta."));
+                        if crate::query_flag(&query(), "touch-log") || beta {
+                            solidcraft_ui_egui::pen::TOUCH_LOG.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let touch_action = window
+                                .get_computed_style(&mouse_canvas)
+                                .ok()
+                                .flatten()
+                                .and_then(|style| style.get_property_value("touch-action").ok())
+                                .unwrap_or_default();
+                            log::warn!(
+                                "touch-log on: touchscreen navigation {}, set by the user {}, Pencil mode {}, canvas touch-action {touch_action:?}, touch points {}, window {:?} by {:?} at {} device pixels a CSS pixel",
+                                app.preferences.touchscreen_navigation,
+                                app.preferences.touchscreen_navigation_set_by_user,
+                                app.preferences.pencil_mode,
+                                window.navigator().max_touch_points(),
+                                window.inner_width().ok().and_then(|w| w.as_f64()),
+                                window.inner_height().ok().and_then(|h| h.as_f64()),
+                                window.device_pixel_ratio(),
+                            );
+                        }
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();

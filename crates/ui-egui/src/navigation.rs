@@ -348,6 +348,11 @@ pub(crate) fn twist_radians(input: &egui::InputState) -> f64 {
 /// rolls instead, about the line of sight through that centre: the picture turns the way the
 /// fingers do, whichever way the view looks, and heading and pitch stay.
 pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option<Pos2>) {
+    let rolls = app.preferences.trackpad_twist_rolls;
+    twist_turn_styled(app, rect, radians, hover, rolls);
+}
+
+fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option<Pos2>, rolls: bool) {
     if !radians.is_finite() {
         return;
     }
@@ -364,7 +369,7 @@ pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Op
         }),
     };
     let keep = pivot.map(|p| (p, app.cam.frame_coords(p)));
-    if app.preferences.trackpad_twist_rolls {
+    if rolls {
         // `roll_by` turns the picture clockwise for a positive angle; the twist counts
         // counter-clockwise.
         app.cam.roll_by(-radians);
@@ -869,6 +874,55 @@ pub(crate) fn hold_perspective_distance(app: &mut SolveApp) {
     }
 }
 
+/// `?touch-log` (a diagnostic for touchscreens we don't have): a line for each finger that comes
+/// or goes over the view, with what touchscreen navigation made of it and every check it took.
+#[allow(clippy::too_many_arguments)]
+fn touch_log(
+    app: &SolveApp,
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    input_rect: Rect,
+    hover: Option<Pos2>,
+    inside: bool,
+    enabled: bool,
+    pen: bool,
+    caps: NavCaps,
+    touch: &TouchMotion,
+    controls: [Rect; 3],
+) {
+    for event in ui.input(|i| i.events.clone()) {
+        let egui::Event::Touch { id, phase, pos, .. } = event else { continue };
+        if phase == egui::TouchPhase::Move {
+            continue;
+        }
+        let raw_hover = ui.input(|i| i.pointer.hover_pos());
+        let menu = app.viewport.context_menu.is_some();
+        let layer = raw_hover.and_then(|p| ui.ctx().layer_id_at(p));
+        let [axes, nav_bar, readout] = controls.map(|r| hover.is_some_and(|p| r.contains(p)));
+        log::warn!(
+            "touch-log: navigation saw finger {} {phase:?} at {pos:?}: enabled {enabled}, taken {}, active {}, mode {:?}, inside the view {inside} (view enabled {}, response has the pointer {}, pointer in the view {}, pointer {raw_hover:?}, after panels {hover:?}, top layer is the view's {}, on the axes {axes}, on the navigation bar {nav_bar} {:?}, on the view angles {readout} {:?}), setting {}, pencil mode {}, a pen or Pencil mode {pen}, tool {}, dialog {}, menu {}, focused {}, dragging {:?}, orbit {}",
+            id.0,
+            app.viewport.touch.owned,
+            touch.active,
+            touch.mode,
+            ui.is_enabled(),
+            resp.contains_pointer(),
+            ui.rect_contains_pointer(input_rect),
+            layer.is_none_or(|l| l == ui.layer_id()),
+            controls[1],
+            controls[2],
+            app.preferences.touchscreen_navigation,
+            app.preferences.pencil_mode,
+            app.tool.is_some(),
+            app.dialog.is_some(),
+            menu,
+            ui.input(|i| i.focused),
+            ui.ctx().dragged_id(),
+            caps.orbit,
+        );
+    }
+}
+
 fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
     // A framed Render image and its gray letterbox share input ownership, but
     // camera deltas and anchors use the exact image projection's pixel scale.
@@ -950,7 +1004,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
-        && app.viewport.context_menu.is_none();
+        && app.viewport.context_menu.is_none()
+        // A finger held still selects from then on (`select_other::track_hold`), not orbits.
+        && !crate::select_other::holding(app);
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.
@@ -969,8 +1025,16 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }))
         });
     }
-    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app) };
+    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app), pan: app.preferences.three_finger_swipe == crate::prefs::ThreeFingerSwipe::Pan };
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
+    if crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed) {
+        touch_log(app, ui, resp, input_rect, hover, inside, touch_enabled, pen, caps, &touch, [axes, nav_bar, readout.unwrap_or(Rect::NOTHING)]);
+    }
+    if let Some(command) = touch.history
+        && (command != "edit.undo" || !crate::tools::undo_spline_point(app))
+    {
+        drop(app.run(command, json!({})));
+    }
 
     // ---- navigation ----
     let trackpad_pan = app.preferences.trackpad_pans();
@@ -1333,6 +1397,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         }
     }
     if touch.active {
+        if app.preferences.touch_twist_turns && touch.rotation != 0.0 {
+            touch_twist_turn(app, rect, touch.rotation, touch.centre);
+            app.viewport.twist_last = Some(now);
+        }
         if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
             app.cancel_view_animation();
         }
@@ -1344,6 +1412,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
             zoom_in_view(app, f64::from(touch.zoom).powf(-crate::prefs::zoom_sign(app)), anchor);
+        }
+        if app.preferences.touch_twist_turns && touch.settle_twist {
+            touch_twist_finish(app, rect, touch.centre);
         }
     } else if let Some((mode, delta)) = motion {
         if app.viewport.nav_toggle == Some(mode) {
@@ -2132,6 +2203,9 @@ pub(crate) struct TouchNavigation {
     origin: Option<Pos2>,
     mode: Option<NavMode>,
     multiple: bool,
+    swipe: Option<ThreeFingerSwipe>,
+    twist: TouchTwist,
+    twist_flat: Option<bool>,
 }
 
 #[derive(Default)]
@@ -2140,7 +2214,98 @@ struct TouchMotion {
     mode: Option<NavMode>,
     delta: egui::Vec2,
     zoom: f32,
+    rotation: f64,
+    settle_twist: bool,
     centre: Option<Pos2>,
+    history: Option<&'static str>,
+}
+
+/// Three contacts reserve the gesture until every finger lifts, even after rejection.
+struct ThreeFingerSwipe {
+    origin: Pos2,
+    radius: f64,
+    delta: egui::Vec2,
+    valid: bool,
+    lifting: bool,
+}
+
+impl ThreeFingerSwipe {
+    // Screen points, independent of the device's pixel density.
+    const TRAVEL: f32 = 80.0;
+    const VERTICAL: f32 = 30.0;
+    const PINCH: f64 = 0.15;
+
+    fn command(&self) -> Option<&'static str> {
+        (self.valid && self.delta.x.abs() >= Self::TRAVEL && self.delta.x.abs() >= 2.0 * self.delta.y.abs()).then_some(if self.delta.x < 0.0 {
+            "edit.undo"
+        } else {
+            "edit.redo"
+        })
+    }
+}
+
+/// Angular slack before a two-finger gesture starts turning, in radians.
+const TOUCH_TWIST_DEAD_ZONE: f64 = 5.0 * std::f64::consts::PI / 180.0;
+
+#[derive(Default)]
+struct TouchTwist {
+    pending: f64,
+    turning: bool,
+}
+
+impl TouchTwist {
+    fn motion(&mut self, before: [Pos2; 2], after: [Pos2; 2]) -> f64 {
+        let vector = |points: [Pos2; 2]| (f64::from(points[1].x) - f64::from(points[0].x), f64::from(points[1].y) - f64::from(points[0].y));
+        let (ax, ay) = vector(before);
+        let (bx, by) = vector(after);
+        // Nearly coincident contacts do not define a useful angle.
+        if ax.hypot(ay) < 10.0 || bx.hypot(by) < 10.0 {
+            *self = Self::default();
+            return 0.0;
+        }
+        // Screen Y points down; the shared twist path counts counter-clockwise.
+        let delta = (ay * bx - ax * by).atan2(ax * bx + ay * by);
+        if self.turning {
+            return delta;
+        }
+        self.pending += delta;
+        if self.pending.abs() <= TOUCH_TWIST_DEAD_ZONE {
+            return 0.0;
+        }
+        self.turning = true;
+        // Once deliberate rotation clears the gate, follow the full angle of the fingers.
+        self.pending
+    }
+}
+
+fn touch_twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, centre: Option<Pos2>) {
+    let flat = *app.viewport.touch.twist_flat.get_or_insert_with(|| app.cam.aligned_standard_view(1e-4).is_some());
+    app.cancel_view_animation();
+    app.viewport.orbit_free = None;
+    app.viewport.spin = false;
+    // Flat views follow the fingers in their own plane, including Front, Left and Bottom.
+    if flat {
+        twist_turn_styled(app, rect, radians, centre, true);
+    } else {
+        twist_turn(app, rect, radians, centre);
+    }
+}
+
+fn touch_twist_finish(app: &mut SolveApp, rect: Rect, centre: Option<Pos2>) {
+    let Some(step) = app.preferences.touch_twist_snap.radians() else { return };
+    if app.cam.aligned_standard_view(1e-4).is_none() {
+        return;
+    }
+    let correction = app.cam.roll - (app.cam.roll / step).round() * step;
+    if correction.abs() < 1e-9 {
+        return;
+    }
+    let from = app.cam;
+    // Use the live twist's pivot and camera path for the final in-plane adjustment too.
+    twist_turn_styled(app, rect, correction, centre, true);
+    let to = app.cam;
+    app.cam = from;
+    app.animate_to(to);
 }
 
 fn screen_point(point: Pos2) -> [f64; 2] {
@@ -2166,12 +2331,44 @@ struct TouchSources<'a> {
     promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
     /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
     holding: bool,
+    /// Keep three-finger pan and pinch instead of reserving undo/redo.
+    pan: bool,
 }
 
 impl TouchNavigation {
     /// Touchscreen navigation has the fingers now: their presses are its, not a tool's.
     pub(crate) fn owned(&self) -> bool {
         self.owned
+    }
+
+    fn update_swipe(&mut self) {
+        if self.swipe.as_ref().is_some_and(|swipe| swipe.lifting) {
+            return;
+        }
+        if self.contacts.len() != 3 {
+            return;
+        }
+        let points: Vec<_> = self.contacts.iter().map(|(_, _, p)| screen_point(*p)).collect();
+        let Ok(summary) = centroid_and_mean_radius(&points) else {
+            if let Some(swipe) = &mut self.swipe {
+                swipe.valid = false;
+            }
+            return;
+        };
+        let Some(centre) = finite_screen_point(summary.centroid) else { return };
+        let swipe = self.swipe.get_or_insert(ThreeFingerSwipe {
+            origin: centre,
+            radius: summary.mean_distance,
+            delta: egui::Vec2::ZERO,
+            valid: self.owned
+                && summary.mean_distance > 1.0
+                && self.contacts.first().is_some_and(|(device, _, _)| self.contacts.iter().all(|(d, _, _)| d == device)),
+            lifting: false,
+        });
+        swipe.delta = centre - swipe.origin;
+        swipe.valid &= swipe.delta.is_finite()
+            && swipe.delta.y.abs() <= ThreeFingerSwipe::VERTICAL
+            && (summary.mean_distance - swipe.radius).abs() <= swipe.radius * ThreeFingerSwipe::PINCH;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2226,6 +2423,9 @@ impl TouchNavigation {
                         self.mode = None;
                         self.multiple = false;
                     }
+                    if let Some(swipe) = &mut self.swipe {
+                        swipe.valid = false;
+                    }
                     if !visible(*pos) {
                         self.owned = false;
                     }
@@ -2246,6 +2446,16 @@ impl TouchNavigation {
                     }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    if self.swipe.is_some()
+                        && let Some((_, _, at)) = self.contacts.iter_mut().find(|(d, t, _)| d == device_id && t == id)
+                    {
+                        *at = *pos;
+                        self.update_swipe();
+                        if let Some(swipe) = &mut self.swipe {
+                            swipe.lifting = true;
+                            swipe.valid &= *phase == egui::TouchPhase::End && visible(*pos);
+                        }
+                    }
                     if *phase == egui::TouchPhase::End
                         && self.contacts.len() == 1
                         && self.contacts.first().is_some_and(|(d, t, _)| d == device_id && t == id)
@@ -2267,11 +2477,21 @@ impl TouchNavigation {
                     }
                 }
             }
+            if !sources.pan && *phase == egui::TouchPhase::Start && self.swipe.is_none() {
+                self.update_swipe();
+            }
+            if let Some(swipe) = &mut self.swipe {
+                swipe.valid &= ui.is_enabled() && self.owned && self.contacts.iter().all(|(_, _, p)| visible(*p));
+            }
         }
+        if !sources.pan {
+            self.update_swipe();
+        }
+        let settle_twist = self.twist_flat == Some(true) && before.len() == 2 && self.contacts.len() < 2 && self.owned;
         if self.contacts.is_empty() {
             *self = Self::default();
             // Suppress a drag's release, but a stationary finger still clicks/selects.
-            return TouchMotion { active: was_owned, mode: old_mode, ..Default::default() };
+            return TouchMotion { active: was_owned, mode: old_mode, settle_twist, ..Default::default() };
         }
         let result = (|| {
             let same_device = self.contacts.first().is_some_and(|(device, _, _)| self.contacts.iter().all(|(d, _, _)| d == device));
@@ -2280,6 +2500,12 @@ impl TouchNavigation {
             }
             if !self.owned {
                 return TouchMotion::default();
+            }
+            if let Some(swipe) = &mut self.swipe {
+                swipe.valid &= ui.is_enabled();
+                self.multiple = true;
+                self.mode = None;
+                return TouchMotion { active: true, zoom: 1.0, history: if ended_last { swipe.command() } else { None }, ..Default::default() };
             }
             let current_points: Vec<_> = self.contacts.iter().map(|(_, _, point)| screen_point(*point)).collect();
             let current_summary = match centroid_and_mean_radius(&current_points) {
@@ -2313,11 +2539,13 @@ impl TouchNavigation {
                     }
                 }
             }
-            let mut out = TouchMotion { active: true, mode: self.mode, zoom: 1.0, centre: Some(current), ..Default::default() };
+            let mut out = TouchMotion { active: true, mode: self.mode, zoom: 1.0, settle_twist, centre: Some(current), ..Default::default() };
             // Fingers that start on a panel cannot take the view. An owned gesture pauses over a
             // panel or outside the view; returning never applies the distance travelled outside it.
             let stable = before.len() == self.contacts.len() && before.iter().zip(&self.contacts).all(|((d, t, _), (nd, nt, _))| (d, t) == (nd, nt));
             if !ui.is_enabled() || !stable || !self.contacts.iter().all(|(_, _, p)| visible(*p)) || !before.iter().all(|(_, _, p)| visible(*p)) {
+                self.twist = TouchTwist::default();
+                self.twist_flat = None;
                 return out;
             }
             if self.multiple && self.contacts.len() == 1 {
@@ -2364,6 +2592,15 @@ impl TouchNavigation {
                     }
                     out.zoom = zoom;
                 }
+            }
+            if let ([(.., a), (.., b)], [(.., c), (.., d)]) = (before.as_slice(), self.contacts.as_slice()) {
+                out.rotation = self.twist.motion([*a, *b], [*c, *d]);
+                if !self.twist.turning {
+                    self.twist_flat = None;
+                }
+            } else {
+                self.twist = TouchTwist::default();
+                self.twist_flat = None;
             }
             out
         })();
@@ -5384,12 +5621,245 @@ mod tests {
         motion
     }
 
+    #[test]
+    fn touchscreen_three_finger_swipe_runs_once_on_last_lift() {
+        use egui::TouchPhase::{End, Move, Start};
+        for (dx, command) in [(-90.0, "edit.undo"), (90.0, "edit.redo")] {
+            let ctx = egui::Context::default();
+            let mut touch = super::TouchNavigation::default();
+            let mut time = 0.0;
+            let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
+            let contacts = |phase, dx: f32| (1..=3).map(|id| finger(id, phase, 200.0 + id as f32 * 100.0 + dx, 300.0)).collect();
+            touch_motion_frame(&mut touch, &ctx, contacts(Start, 0.0), &mut time, rect);
+            let motion = touch_motion_frame(&mut touch, &ctx, contacts(Move, dx), &mut time, rect);
+            assert!(motion.active);
+            assert_eq!(motion.delta, egui::Vec2::ZERO);
+            assert_eq!(motion.zoom, 1.0);
+            assert_eq!(motion.history, None);
+            let lift = touch_motion_frame(&mut touch, &ctx, vec![finger(1, End, 300.0 + dx, 300.0)], &mut time, rect);
+            assert_eq!(lift.history, None);
+            let tail = touch_motion_frame(&mut touch, &ctx, vec![finger(2, Move, 410.0 + dx, 300.0)], &mut time, rect);
+            assert_eq!(tail.delta, egui::Vec2::ZERO);
+            let lift =
+                touch_motion_frame(&mut touch, &ctx, vec![finger(2, End, 410.0 + dx, 300.0), finger(3, End, 500.0 + dx, 300.0)], &mut time, rect);
+            assert_eq!(lift.history, Some(command));
+            assert_eq!(touch_motion_frame(&mut touch, &ctx, vec![], &mut time, rect).history, None);
+            assert!(!touch.owned());
+        }
+    }
+
+    #[test]
+    fn touchscreen_three_finger_swipe_uses_the_edit_history() {
+        use egui::TouchPhase::{End, Move, Start};
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.touchscreen_navigation = true;
+        app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let saved = app.session.doc.to_json();
+        let ctx = crate::fonts::test_context();
+        let mut time = 0.0;
+        touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+        let camera = app.cam;
+        for (dx, undo, redo) in [(-90.0, 0, 1), (90.0, 1, 0)] {
+            let events = |phase, dx: f32| (1..=3).map(|id| finger(id, phase, 200.0 + id as f32 * 100.0 + dx, 300.0)).collect();
+            touchscreen_frame(&mut app, &ctx, events(Start, 0.0), &mut time, true);
+            touchscreen_frame(&mut app, &ctx, events(Move, dx), &mut time, true);
+            touchscreen_frame(&mut app, &ctx, events(End, dx), &mut time, true);
+            assert_eq!((app.session.undo.len(), app.session.redo.len()), (undo, redo));
+            assert_eq!(app.cam, camera);
+        }
+        assert_eq!(app.session.doc.to_json(), saved);
+    }
+
+    #[test]
+    fn touchscreen_three_finger_rejects_short_vertical_pinch_cancel_and_four_contacts() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        for (dx, dy, spread, cancel, fourth) in [
+            (40.0, 0.0, 0.0, false, false),
+            (90.0, 50.0, 0.0, false, false),
+            (90.0, 0.0, 60.0, false, false),
+            (90.0, 0.0, 0.0, true, false),
+            (90.0, 0.0, 0.0, false, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut touch = super::TouchNavigation::default();
+            let mut time = 0.0;
+            let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
+            let contacts = |phase, dx: f32, dy: f32, spread: f32| {
+                (1..=3).map(|id| finger(id, phase, 150.0 + id as f32 * 100.0 + dx + (id as f32 - 2.0) * spread, 300.0 + dy)).collect()
+            };
+            touch_motion_frame(&mut touch, &ctx, contacts(Start, 0.0, 0.0, 0.0), &mut time, rect);
+            if fourth {
+                touch_motion_frame(&mut touch, &ctx, vec![finger(4, Start, 600.0, 300.0)], &mut time, rect);
+            }
+            let motion = touch_motion_frame(&mut touch, &ctx, contacts(Move, dx, dy, spread), &mut time, rect);
+            assert_eq!(motion.delta, egui::Vec2::ZERO);
+            assert_eq!(motion.zoom, 1.0);
+            let mut events = contacts(if cancel { Cancel } else { End }, dx, dy, spread);
+            if fourth {
+                events.push(finger(4, End, 600.0, 300.0));
+            }
+            let lift = touch_motion_frame(&mut touch, &ctx, events, &mut time, rect);
+            assert_eq!(lift.history, None);
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_is_opt_in_and_does_not_need_trackpad_twist() {
+        use egui::TouchPhase::{Move, Start};
+        for enabled in [false, true] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = enabled;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+            let before = app.cam;
+            let mut events = pointer(300.0, 300.0, Some(true));
+            events.extend([finger(1, Start, 300.0, 300.0), finger(2, Start, 500.0, 300.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            assert!(app.viewport.touch.owned(), "the contacts belong to the view");
+            let mut events = pointer(400.0, 400.0, None);
+            events.extend([finger(1, Move, 400.0, 400.0), finger(2, Move, 400.0, 200.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            if enabled {
+                assert!((app.cam.yaw - before.yaw - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+            } else {
+                assert_eq!(app.cam, before);
+            }
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_has_slack_and_keeps_pinch_and_pan() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = crate::fonts::test_context();
+        let mut touch = super::TouchNavigation::default();
+        let mut time = 0.0;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        touch_motion_frame(&mut touch, &ctx, vec![finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)], &mut time, rect);
+        let pinch = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 190.0, 309.0), finger(2, Move, 430.0, 311.0)], &mut time, rect);
+        assert_eq!(pinch.rotation, 0.0);
+        assert!(pinch.zoom > 1.0);
+        assert_eq!(pinch.delta, egui::vec2(10.0, 10.0));
+        let turn = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 320.0, 470.0), finger(2, Move, 320.0, 170.0)], &mut time, rect);
+        assert!(turn.rotation > 1.4 && turn.rotation < 1.6);
+        assert!(turn.zoom > 1.2);
+        assert_eq!(turn.delta, egui::vec2(10.0, 10.0));
+        let lift = touch_motion_frame(&mut touch, &ctx, vec![finger(2, egui::TouchPhase::End, 320.0, 170.0)], &mut time, rect);
+        assert_eq!(lift.rotation, 0.0);
+        assert!(!touch.twist.turning);
+    }
+
+    #[test]
+    fn touchscreen_twist_wraps_angles_and_ignores_coincident_contacts() {
+        let mut twist = super::TouchTwist { pending: 0.0, turning: true };
+        let p = egui::pos2;
+        let delta = twist.motion([p(300.0, 300.0), p(200.0, 301.0)], [p(300.0, 300.0), p(200.0, 299.0)]);
+        assert!((delta + 0.02).abs() < 0.001);
+        assert_eq!(twist.motion([p(300.0, 300.0); 2], [p(300.0, 300.0), p(200.0, 300.0)]), 0.0);
+        assert!(!twist.turning);
+    }
+
+    #[test]
+    fn touchscreen_twist_snap_steps_and_off_apply_only_to_flat_views() {
+        use crate::prefs::TouchTwistSnap;
+        use solidcraft_viewport::StandardView;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for (choice, degrees) in [(TouchTwistSnap::Fifteen, 15.0_f64), (TouchTwistSnap::FortyFive, 45.0), (TouchTwistSnap::Ninety, 90.0)] {
+            app.preferences.touch_twist_snap = choice;
+            app.cam.set_view(StandardView::Front);
+            app.viewport.touch.twist_flat = None;
+            let step = degrees.to_radians();
+            super::touch_twist_turn(&mut app, rect, step * 0.6, None);
+            assert!((app.cam.roll + step * 0.6).abs() < 1e-9, "live for {choice:?}");
+            super::touch_twist_finish(&mut app, rect, None);
+            assert!((app.settled_cam().roll + step).abs() < 1e-9, "settled for {choice:?}");
+            app.cancel_view_animation();
+            app.cam = Default::default();
+            app.viewport.touch.twist_flat = None;
+            let before = app.cam;
+            super::touch_twist_turn(&mut app, rect, 0.23, None);
+            assert!((app.cam.yaw - before.yaw - 0.23).abs() < 1e-9, "3D stays free for {choice:?}");
+            super::touch_twist_finish(&mut app, rect, None);
+            assert!(app.cam_anim.is_none());
+        }
+        app.preferences.touch_twist_snap = TouchTwistSnap::Off;
+        app.cam.set_view(StandardView::Front);
+        app.viewport.touch.twist_flat = None;
+        super::touch_twist_turn(&mut app, rect, 0.23, None);
+        super::touch_twist_finish(&mut app, rect, None);
+        assert!((app.cam.roll + 0.23).abs() < 1e-9);
+        assert!(app.cam_anim.is_none());
+    }
+
+    #[test]
+    fn touchscreen_twist_follows_fingers_and_settles_when_a_finger_lifts() {
+        use crate::prefs::TouchTwistSnap;
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        for (snap, degrees, settled, lift) in [
+            (TouchTwistSnap::Ninety, 35.0_f64, 0.0_f64, End),
+            (TouchTwistSnap::Ninety, 50.0, 90.0, End),
+            (TouchTwistSnap::Fifteen, 20.0, 15.0, End),
+            (TouchTwistSnap::FortyFive, 35.0, 45.0, End),
+            (TouchTwistSnap::Off, 35.0, 35.0, End),
+            (TouchTwistSnap::Ninety, 35.0, 35.0, Cancel),
+        ] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.cam.set_view(solidcraft_viewport::StandardView::Front);
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = true;
+            app.preferences.touch_twist_snap = snap;
+            app.preferences.look_at_anim = true;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(350.0, 300.0, None), &mut time, true);
+            let mut events = pointer(350.0, 300.0, Some(true));
+            events.extend([finger(1, Start, 250.0, 300.0), finger(2, Start, 450.0, 300.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let a = (350.0 - 100.0 * cos as f32, 300.0 + 100.0 * sin as f32);
+            let b = (350.0 + 100.0 * cos as f32, 300.0 - 100.0 * sin as f32);
+            touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);
+            assert!((app.cam.roll + degrees.to_radians()).abs() < 1e-6, "live: {snap:?}/{degrees}");
+            assert!(app.cam_anim.is_none());
+            touchscreen_frame(&mut app, &ctx, vec![finger(2, lift, b.0, b.1)], &mut time, true);
+            assert!((app.settled_cam().roll + settled.to_radians()).abs() < 1e-6, "lift: {snap:?}/{degrees}");
+            assert_eq!(app.cam_anim.is_some(), snap != TouchTwistSnap::Off && lift == End);
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_settles_each_axis_view_and_keeps_oblique_turns_continuous() {
+        use solidcraft_viewport::StandardView;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for view in [StandardView::Top, StandardView::Bottom, StandardView::Front, StandardView::Back, StandardView::Left, StandardView::Right] {
+            app.cam.set_view(view);
+            app.viewport.touch.twist_flat = None;
+            let before = app.cam;
+            super::touch_twist_turn(&mut app, rect, 0.9, None);
+            assert_ne!(app.cam, before);
+            super::touch_twist_finish(&mut app, rect, None);
+            let mut expected = before;
+            expected.roll_by(-std::f64::consts::FRAC_PI_2);
+            assert_eq!(app.settled_cam(), expected);
+            app.cancel_view_animation();
+        }
+        app.cam = Default::default();
+        app.viewport.touch.twist_flat = None;
+        let before = app.cam;
+        super::touch_twist_turn(&mut app, rect, 0.2, None);
+        assert!((app.cam.yaw - before.yaw - 0.2).abs() < 1e-9);
+    }
+
     fn assert_unstable_motion(motion: &super::TouchMotion, mode: Option<super::NavMode>, centre: egui::Pos2) {
         assert!(motion.active);
         assert_eq!(motion.mode, mode);
         assert_eq!(motion.centre, Some(centre));
         assert_eq!(motion.delta, egui::Vec2::ZERO);
         assert_eq!(motion.zoom, 1.0);
+        assert_eq!(motion.rotation, 0.0);
     }
 
     /// A palm (Pencil mode: one touch that landed while the pen tip was down) moves nothing:
@@ -5609,34 +6079,36 @@ mod tests {
     }
 
     #[test]
-    fn touchscreen_three_contact_pinch_uses_mean_radius_for_nonuniform_motion() {
+    fn touchscreen_three_contact_pinch_follows_the_swipe_preference() {
         use egui::TouchPhase::{Move, Start};
-        let mut app = crate::SolveApp::new(Default::default(), Default::default());
-        app.preferences.touchscreen_navigation = true;
-        app.preferences.zoom_to_cursor = false;
-        let ctx = crate::fonts::test_context();
-        let mut time = 0.0;
-        touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, false);
-        let before = app.cam;
-        let mut events = pointer(300.0, 300.0, Some(true));
-        events.extend([finger(1, Start, 300.0, 300.0), finger(2, Start, 306.0, 300.0), finger(3, Start, 300.0, 306.0)]);
-        touchscreen_frame(&mut app, &ctx, events, &mut time, false);
-        assert_eq!(app.cam, before, "the contact-start frame is unstable and only establishes state");
+        for choice in [crate::prefs::ThreeFingerSwipe::UndoRedo, crate::prefs::ThreeFingerSwipe::Pan] {
+            let mut app = crate::SolveApp::new(Default::default(), Default::default());
+            app.preferences.three_finger_swipe = choice;
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.zoom_to_cursor = false;
+            let ctx = crate::fonts::test_context();
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, false);
+            let before = app.cam;
+            let mut events = pointer(300.0, 300.0, Some(true));
+            events.extend([finger(1, Start, 300.0, 300.0), finger(2, Start, 306.0, 300.0), finger(3, Start, 300.0, 306.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, false);
+            assert_eq!(app.cam, before, "the contact-start frame is unstable and only establishes state");
 
-        let mut events = pointer(300.0, 300.0, None);
-        events.extend([finger(1, Move, 300.0, 300.0), finger(2, Move, 306.0, 300.0), finger(3, Move, 300.0, 312.0)]);
-        touchscreen_frame(&mut app, &ctx, events, &mut time, false);
+            let mut events = pointer(300.0, 300.0, None);
+            events.extend([finger(1, Move, 300.0, 300.0), finger(2, Move, 306.0, 300.0), finger(3, Move, 300.0, 312.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, false);
 
-        let mean_radius_ratio = (5.0_f64.sqrt() + 2.0 * 2.0_f64.sqrt() + 17.0_f64.sqrt()) / (2.0_f64.sqrt() + 2.0 * 5.0_f64.sqrt());
-        let narrowed_zoom = mean_radius_ratio as f32;
-        let expected_distance = before.distance / f64::from(narrowed_zoom);
-        assert!(
-            (app.cam.distance - expected_distance).abs() <= 2.0 * f64::EPSILON * expected_distance.abs().max(1.0),
-            "mean-radius ratio {mean_radius_ratio}, narrowed once to {narrowed_zoom}: {} vs {expected_distance}",
-            app.cam.distance,
-        );
-        assert_ne!(app.cam.target, before.target, "centroid displacement also pans");
-        assert_ne!(mean_radius_ratio, 2.5_f64.sqrt(), "RMS gives a different zoom ratio");
+            if choice == crate::prefs::ThreeFingerSwipe::UndoRedo {
+                assert_eq!(app.cam, before, "three contacts reserve undo/redo, so even a rejected pinch cannot navigate");
+            } else {
+                let ratio = (5.0_f64.sqrt() + 2.0 * 2.0_f64.sqrt() + 17.0_f64.sqrt()) / (2.0_f64.sqrt() + 2.0 * 5.0_f64.sqrt());
+                let expected_distance = before.distance / f64::from(ratio as f32);
+                assert!((app.cam.distance - expected_distance).abs() <= 2.0 * f64::EPSILON * expected_distance.abs().max(1.0));
+                assert_ne!(app.cam.target, before.target, "Pan preserves three-finger centroid motion");
+                assert!(app.session.undo.is_empty() && app.session.redo.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -5672,24 +6144,12 @@ mod tests {
         let ctx = crate::fonts::test_context();
         let mut time = 0.0;
         let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(700.0, 500.0));
-        let start = touch_motion_frame(
-            &mut touch,
-            &ctx,
-            vec![finger(1, Start, 300.0, 300.0), finger(2, Start, 306.0, 300.0), finger(3, Start, 300.0, 306.0)],
-            &mut time,
-            rect,
-        );
-        assert_unstable_motion(&start, Some(super::NavMode::Pan), egui::pos2(302.0, 302.0));
-        let motion = touch_motion_frame(
-            &mut touch,
-            &ctx,
-            vec![finger(1, Move, 300.0, 300.0), finger(2, Move, 306.0, 300.0), finger(3, Move, 300.0, 312.0)],
-            &mut time,
-            rect,
-        );
-        assert_eq!(motion.delta, egui::vec2(0.0, 2.0));
-        assert_eq!(motion.centre, Some(egui::pos2(302.0, 304.0)));
-        let expected = (5.0_f64.sqrt() + 2.0 * 2.0_f64.sqrt() + 17.0_f64.sqrt()) / (2.0_f64.sqrt() + 2.0 * 5.0_f64.sqrt());
+        let start = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0), finger(2, Start, 306.0, 300.0)], &mut time, rect);
+        assert_unstable_motion(&start, Some(super::NavMode::Pan), egui::pos2(303.0, 300.0));
+        let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 300.0, 300.0), finger(2, Move, 306.0, 306.0)], &mut time, rect);
+        assert_eq!(motion.delta, egui::vec2(0.0, 3.0));
+        assert_eq!(motion.centre, Some(egui::pos2(303.0, 303.0)));
+        let expected = 2.0_f64.sqrt();
         assert_eq!(motion.zoom, expected as f32);
     }
 
@@ -5902,11 +6362,11 @@ mod tests {
         assert!(h.app.preferences.touchscreen_navigation_set_by_user);
         let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
         next_launch.load_prefs(&h.app.prefs());
-        next_launch.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Down));
+        next_launch.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
         assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
 
         let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
-        desktop.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Enter));
+        desktop.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 
