@@ -10286,7 +10286,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // even over the shape's own dimension box, which rides along beside the pointer.
     app.viewport.draw_drag_handled = false;
     if let Some(from) = app.viewport.draw_drag {
-        let released = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some()).and(app.pen_release);
+        let released = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some()).and(app.pen.pen_release);
         let at = released.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
             app.viewport.draw_drag = None;

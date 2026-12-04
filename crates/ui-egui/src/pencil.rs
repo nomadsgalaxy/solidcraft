@@ -612,7 +612,7 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
     }
     if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some())
         && !ctx.input(|i| i.pointer.primary_down())
-        && app.pen_release.is_none()
+        && app.pen.pen_release.is_none()
     {
         cancel_sketch_stroke(app);
         return None;
