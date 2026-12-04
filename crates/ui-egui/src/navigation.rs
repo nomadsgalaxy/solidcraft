@@ -2328,17 +2328,17 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
-/// The contacts a view can navigate with, and whether a hold owns one pointer's motion.
+/// The contacts a view can navigate with, the three-finger choice, and whether a hold owns one pointer's motion.
 #[derive(Clone, Copy, Default)]
 struct TouchSources<'a> {
     /// Touches to leave out: palms.
     ignore: &'a [(egui::TouchDeviceId, egui::TouchId)],
     /// Touches left out until now that join the gesture this frame, where each is now.
     promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
-    /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
-    holding: bool,
     /// Keep three-finger pan and pinch instead of reserving undo/redo.
     pan: bool,
+    /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
+    holding: bool,
 }
 
 impl TouchNavigation {
@@ -2511,7 +2511,14 @@ impl TouchNavigation {
                 swipe.valid &= ui.is_enabled();
                 self.multiple = true;
                 self.mode = None;
-                return TouchMotion { active: true, zoom: 1.0, history: if ended_last { swipe.command() } else { None }, ..Default::default() };
+                // A reserved history gesture owns the pointer, even before it moves.
+                return TouchMotion {
+                    active: true,
+                    mode: Some(NavMode::Pan),
+                    zoom: 1.0,
+                    history: if ended_last { swipe.command() } else { None },
+                    ..Default::default()
+                };
             }
             let current_points: Vec<_> = self.contacts.iter().map(|(_, _, point)| screen_point(*point)).collect();
             let current_summary = match centroid_and_mean_radius(&current_points) {
@@ -5652,6 +5659,43 @@ mod tests {
             assert_eq!(touch_motion_frame(&mut touch, &ctx, vec![], &mut time, rect).history, None);
             assert!(!touch.owned());
         }
+    }
+
+    /// Waiting with all three fingers down must not hand the gesture to a selection hold.
+    #[test]
+    fn touchscreen_three_finger_swipe_after_a_still_hold_uses_history() {
+        use egui::TouchPhase::{End, Move, Start};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.settle();
+        h.app.cancel_view_animation();
+        assert_eq!(h.app.session.undo.len(), 1);
+        let rect = h.app.viewport.rect.unwrap();
+        let first = rect.left_top() + egui::vec2(rect.width() * 0.35, rect.height() * 0.6);
+        let contacts = |phase, dx: f32| (1..=3).map(move |id| finger(id, phase, first.x + (id - 1) as f32 * 80.0 + dx, first.y));
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut down = vec![egui::Event::PointerMoved(first), button(first, true)];
+        down.extend(contacts(Start, 0.0));
+        h.frame_with(down);
+        assert!(h.app.viewport.touch.swipe.as_ref().is_some_and(|swipe| swipe.valid), "the three contacts reserved a swipe");
+        let camera = h.app.cam;
+        h.frames(45);
+        assert!(!crate::select_other::holding(&h.app), "three reserved fingers must not arm a selection hold");
+        let end = first - egui::vec2(90.0, 0.0);
+        let mut moved = vec![egui::Event::PointerMoved(end)];
+        moved.extend(contacts(Move, -90.0));
+        h.frame_with(moved);
+        let mut up = vec![button(end, false), egui::Event::PointerGone];
+        up.extend(contacts(End, -90.0));
+        h.frame_with(up);
+        h.frames(2);
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (0, 1), "the swipe still undoes after a stationary pause");
+        assert_eq!(h.app.cam, camera, "the reserved gesture does not move the view");
+        assert!(!crate::select_other::is_open(&h.app));
+        assert!(h.app.viewport.boxsel.is_none());
     }
 
     #[test]

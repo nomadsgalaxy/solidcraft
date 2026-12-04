@@ -112,7 +112,7 @@ fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Finger settings: moved here from Navigation with their stored keys and defaults unchanged.
+/// Touchscreen navigation and the three-finger swipe choice.
 fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
