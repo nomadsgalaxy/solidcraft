@@ -14888,6 +14888,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pen_tap_on_model_snaps_without_sketch_ids_keeps_the_chain() {
+        use solidcraft_engine::snap::SnapKind;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = true;
+        h.app.preferences.snap_points = true;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Box","operation":"new"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":5,"height":10,"base":[40,0,0],"body_name":"Round","operation":"new"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[0,0,10],"distance":200}));
+        h.step(&json!({"start":"sketch.line"})).unwrap();
+        let a = screen(&mut h, [-40.0, -20.0, 10.0]);
+        let b = screen(&mut h, [-20.0, -20.0, 10.0]);
+        pen_tap(&mut h, a);
+        pen_tap(&mut h, b);
+        assert!(h.app.tool.as_ref().unwrap().chain.drawn());
+        let middle = crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), Vec3::new(10.0, 0.0, 10.0)).unwrap();
+        let face = crate::dialogs::face_sel_on(&h.app.session, Some("Box"), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let rim = crate::dialogs::edge_sel_on(&h.app.session, Some("Round"), Vec3::new(43.0, 4.0, 10.0)).unwrap();
+        for (item, kind) in [(middle, SnapKind::Middle), (face, SnapKind::FaceCentre), (rim, SnapKind::Centre)] {
+            let point = solidcraft_engine::snap::snap_points(&h.app.session, &item).into_iter().find(|p| p.kind == kind).unwrap();
+            let at = point.at;
+            h.app.viewport.woken =
+                crate::snap_wake::Woken { item: Some(item), points: vec![point], revision: h.app.session.revision, ..Default::default() };
+            let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+            let p = proj.to_screen(at).unwrap();
+            h.app.pen.pen_release = Some(p);
+            assert!(pick_for_tool(&h.app, &proj, p).iter().any(|hit| matches!(hit, Hit::Vertex { point, .. } if *point == at)), "{kind:?}");
+            assert!(sketch_point_at(&h.app, &proj, p).unwrap().1.is_none(), "{kind:?}: no sketch constraint ID");
+            assert!(!crate::pencil::tap_ends_chain(&h.app, &proj, p), "{kind:?}: a picked model snap still draws");
+        }
+    }
+
     /// A short finger tap selects a face with Pencil mode on or off.
     #[test]
     fn pencil_mode_finger_taps_in_the_view_select() {

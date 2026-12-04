@@ -962,7 +962,6 @@ pub fn track_hold(
     navigating: bool,
 ) -> (bool, bool) {
     let consumed = app.viewport.select_other.held;
-    let area = app.viewport.select_other.area;
     let now = ctx.input(|i| i.time);
     // Only a pen holds in a tool: there a finger without a pen is the tool's pointer, and with one
     // it moves the view.
