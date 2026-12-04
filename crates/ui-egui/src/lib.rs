@@ -5567,12 +5567,11 @@ impl SolveApp {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let (taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
-        let pen_lost = taps.lost || pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
+        let (mut taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
+        taps.lost |= pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
         pencil::pen_hold_menu(self, ctx, raw);
         self.input_hook(raw, pen);
-        self.viewport.pen_line_press = taps.pen_press;
-        self.viewport.pen_line_lost = pen_lost;
+        self.pen_line_input(&taps);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
@@ -5582,6 +5581,20 @@ impl SolveApp {
         let pen =
             pen::PenFrame { pen_touches: taps.stylus.clone(), pen_release: taps.pen_release, finger_down: taps.finger_down, ..Default::default() };
         self.input_with_pen(ctx, raw, taps, pen);
+    }
+
+    /// A lost stroke is discarded before painting: its owning tile may be hidden.
+    fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
+        self.viewport.pen_line_press = taps.pen_press.filter(|_| !taps.lost);
+        self.viewport.pen_line_lost = taps.lost && self.viewport.pen_line_stroke.is_some();
+        if self.viewport.pen_line_lost {
+            self.pen.pen_release = None;
+            if let Some((_, previous)) = self.viewport.pen_line_stroke.take()
+                && self.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && t.pts.len() == 1)
+            {
+                self.tool = Some(previous);
+            }
+        }
     }
 
     /// Process a frame with a pen model frame made by hand (tests, scripted input): the taps are
@@ -5600,17 +5613,16 @@ impl SolveApp {
 
     /// The frame's pen and taps, then the usual hook: Pencil mode keeps a finger in the view from clicking there and the pen's touches out of
     /// the frame, and a bare tip's press gets more room to wobble.
-    fn input_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps, mut pen: pen::PenFrame) {
+    fn input_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut taps: pencil::PlatformTaps, mut pen: pen::PenFrame) {
         pen.sanitize();
-        let pen_lost = taps.lost || pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
+        taps.lost |= pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
         self.touch_trace = pen::touch_starts(&raw.events);
         self.log_touch_stage("reached the app's input hook", &raw.events, ctx);
         pencil::filter(self, ctx, raw, &taps);
         pencil::pen_hold_menu(self, ctx, raw);
         self.log_touch_stage("after the pen's touches left", &raw.events, ctx);
         self.input_hook(raw, pen);
-        self.viewport.pen_line_press = taps.pen_press;
-        self.viewport.pen_line_lost = pen_lost;
+        self.pen_line_input(&taps);
         self.log_touch_stage("after the app's input hook", &raw.events, ctx);
     }
 
