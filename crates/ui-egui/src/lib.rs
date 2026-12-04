@@ -464,6 +464,7 @@ pub mod timeline_left;
 mod timeline_scope;
 pub mod titlebar;
 pub mod tool_cursor;
+mod tool_form;
 pub mod tool_modifiers;
 pub mod toolbar;
 pub mod toolbar_custom;
@@ -3824,6 +3825,14 @@ impl SolveApp {
                 }
                 return;
             }
+            if tools::is_constraint_pick_tool(&t)
+                && let Some(sid) = self.session.active_sketch
+            {
+                let state = crate::open_meshing::session_world(&self.session);
+                if let Some(ss) = state.sketch(sid) {
+                    t.spline_handles = crate::viewport::selected_spline_handle_parents(&ss.sketch, &self.session.selection);
+                }
+            }
             if id == "sketch.dimension" {
                 if tools::seed_dimension_preselection(self, &mut t) {
                     t.preselected = true;
@@ -4798,9 +4807,13 @@ impl SolveApp {
         Ok(())
     }
 
-    /// A dropped CAD, mesh, drawing or point cloud file joins a design that has
-    /// features or point clouds; otherwise it opens. A dropped PNG or JPEG is a canvas to place,
-    /// not a design to open: it starts the Canvas tool with that image chosen (#13926).
+    /// A dropped mesh joins the design shown, as Insert Mesh does, even when that design is new
+    /// and empty: dropping two meshes at once leaves one design holding both, not a tab each with
+    /// only the newest one shown (#25908). Another CAD, drawing or point cloud file joins a design
+    /// that has features or point clouds, and otherwise opens, as a mesh dropped on Home over a new
+    /// design does: there Home shows no design to join.
+    /// A dropped PNG or JPEG is a canvas to place, not a design to open: it starts the Canvas
+    /// tool with that image chosen (#13926).
     /// A dropped ZIP goes through the plugin install review, which validates its contents
     /// instead of trying to open it as a design (#18761).
     pub fn drop_path(&mut self, path: &str) {
@@ -4818,7 +4831,9 @@ impl SolveApp {
             || solidcraft_engine::io::is_mesh_path(path)
             || solidcraft_engine::io::is_point_cloud_path(path)
             || solidcraft_engine::cmd::drawing_import_command(path).is_some();
-        if import && (!self.session.doc.features.is_empty() || !self.session.doc.point_clouds.is_empty()) {
+        let joins = !self.session.doc.features.is_empty() || !self.session.doc.point_clouds.is_empty();
+        let mesh = solidcraft_engine::io::is_mesh_path(path);
+        if import && (joins || (mesh && !self.home.open)) {
             self.insert_path_async(path);
         } else {
             self.open_path_async(path);
