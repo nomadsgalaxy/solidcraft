@@ -624,6 +624,7 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
 fn cancel_sketch_stroke(app: &mut SolveApp) {
     if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some()) {
         app.viewport.draw_drag = None;
+        app.viewport.pen_line_stroke = None;
         if let Some(tool) = app.tool.as_mut().filter(|tool| tool.cmd == "sketch.line") {
             tool.pts.clear();
             crate::sketch_dims::reset(tool);

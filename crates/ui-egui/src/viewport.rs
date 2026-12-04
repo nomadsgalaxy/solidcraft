@@ -10272,10 +10272,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !manipulator_dragging
             && !joint_handle_pointer
             && (mods.is_none() || pen_drawing),
-    ) {
+    ) && let Some(previous) = app.tool.clone()
+    {
         crate::tools::on_hover(app, &proj, from, mods.shift);
         crate::tools::on_click(app, &proj, from, mods.shift);
-        app.viewport.draw_drag = Some(from);
+        app.viewport.pen_line_stroke = Some((app.viewport.tile, previous));
+        app.viewport.pen_line_press = None;
     }
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
     // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
@@ -13999,6 +14001,26 @@ mod tests {
             }
             assert!(h.app.viewport.boxsel.is_none());
             assert!(h.app.viewport.pen_sketch_stroke.is_none());
+            assert!(h.app.viewport.pen_line_stroke.is_none());
+            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1, "the face stroke keeps its last endpoint for the next stroke");
+            h.settle();
+            for (start, end) in [([7.0, 4.0, 10.0], [7.0, 7.0, 10.0]), ([2.0, 7.0, 10.0], [2.0, 9.0, 10.0])] {
+                let from = screen(&mut h, start);
+                let to = screen(&mut h, end);
+                idle_pen_frame(&mut h, Phase::Down, from);
+                idle_pen_frame(&mut h, Phase::Move, to);
+                idle_pen_frame(&mut h, Phase::Up, to);
+                h.settle();
+            }
+            let state = h.app.session.world_state().unwrap();
+            let sk = &state.sketch(sid).unwrap().sketch;
+            let curves: Vec<_> = sk.curves.iter().filter(|curve| curve.link.is_none()).collect();
+            assert_eq!(curves.len(), 3, "a joined stroke and a separate stroke each add one line");
+            let solidcraft_engine::sketch::CurveKind::Line { b: first_end, .. } = curves[0].kind else { panic!("a line") };
+            let solidcraft_engine::sketch::CurveKind::Line { a: next_start, b: next_end } = curves[1].kind else { panic!("a line") };
+            let solidcraft_engine::sketch::CurveKind::Line { a: separate_start, .. } = curves[2].kind else { panic!("a line") };
+            assert_eq!(first_end, next_start, "the next stroke joins the face stroke's endpoint");
+            assert_ne!(next_end, separate_start, "starting away from the endpoint makes a separate chain");
         }
     }
 
