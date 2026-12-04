@@ -699,6 +699,7 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
 
 pub fn close(app: &mut SolveApp) {
     app.viewport.select_other.popup = None;
+    app.viewport.select_other.tap = None;
 }
 
 pub fn is_open(app: &SolveApp) -> bool {
