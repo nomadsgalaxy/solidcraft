@@ -217,6 +217,8 @@ pub struct ViewportState {
     pub(crate) tool_click: bool,
     /// The platform identified this frame's tip press.
     pub(crate) pen_line_press: Option<Pos2>,
+    /// The current stroke's measured shake and whether it deliberately changed mode.
+    pub(crate) pen_line_wiggle: crate::sketch_line_arc::PenWiggle,
     /// The platform lost the contacts, so the unfinished stroke must be discarded.
     pub(crate) pen_line_lost: bool,
     /// A pen stroke keeps the prior tool until it moves, so a tap still ends a chain.
@@ -10726,7 +10728,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !app.viewport.touch.owned()
         && !crate::dim_view::consumed_outside_press()
         && !crate::sketch3d::active(app)
-        && let Some(previous) = app.tool.as_ref().filter(|t| t.cmd == "sketch.line").cloned()
+        && let Some(previous) = app.tool.as_ref().filter(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)).cloned()
     {
         let start = sketch_point_at(app, &proj, p);
         let continues = previous.pts.last().zip(start.as_ref()).is_some_and(|(last, start)| last.0 == start.0);
@@ -10737,12 +10739,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::tools::on_hover(app, &proj, p, mods.shift);
             crate::tools::on_click(app, &proj, p, mods.shift);
         }
+        app.viewport.pen_line_wiggle = Default::default();
         app.viewport.pen_line_stroke = Some((app.viewport.tile, previous));
     }
     let mut pen_line_handled = app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _)| *view == app.viewport.tile);
+    if pen_line_handled && !pen_lost && !held && primary_nav.is_none() && mode.is_none() {
+        crate::sketch_line_arc::follow_pen(app);
+    }
     if pen_line_handled
         && let Some((view, previous)) = app.viewport.pen_line_stroke.take()
-        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line")
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t))
     {
         let at = app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
@@ -10754,7 +10760,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.tool = Some(previous);
         } else if !primary_down {
             if let Some(p) = at.filter(|p| crate::pencil::is_pen_release(app.pen_release, *p)) {
-                if ui.input(|i| i.pointer.could_any_button_be_click()) {
+                // A deliberate shake draws even when the contact stays inside the pen tap allowance.
+                if ui.input(|i| i.pointer.could_any_button_be_click()) && !app.viewport.pen_line_wiggle.switched {
                     app.tool = Some(previous);
                     pen_line_handled = false;
                 } else {
