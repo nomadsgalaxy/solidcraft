@@ -500,7 +500,7 @@ pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
 /// A finger double-tap at `p`: on a planar face of a body, select the face and start a sketch on
 /// it (the view turns to face it as New Sketch does); on a curved face, select it and zoom to it
 /// (Zoom to Selection). Only with nothing else under way: no tool, window or open sketch. Returns
-/// whether a sketch started.
+/// whether the finger action was handled.
 pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     if app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() {
         return false;
@@ -517,7 +517,7 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
         && crate::dialogs::planar_face(&app.session, body, *index).is_none()
     {
         app.animate_view("fit");
-        return false;
+        return true;
     }
     match crate::dialogs::start_sketch(app, &face) {
         Ok(()) => true,
