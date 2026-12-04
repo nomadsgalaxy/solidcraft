@@ -98,11 +98,14 @@ view.
   off: scroll zooms like the wheel); mouse wheels zoom and the thumb wheel pans sideways.
   On Linux, pinch needs the native Wayland window system
   (see [Troubleshooting](troubleshooting.md)).
-  In the web app, turn on **Pencil mode** in **Preferences › Sketch** to work with a pen such as
-  Apple Pencil and your fingers. A pen tap adds an item to the selection or removes it. A pen
-  double-tap selects the item's whole body, or its whole sketch. A pen tap on empty space clears
-  the selection. Fingers in the view only move the view, and a finger double-tap on a flat face
-  starts a sketch on it. Buttons and panels take finger taps as usual.
+  In the web app, a pen tap adds an item to the selection. Tap a selected item to open its
+  action menu; Shift-tap toggles the item without opening the menu. A pen double-tap selects
+  the item's whole body, or its whole sketch. A pen tap on empty space clears the selection
+  when no tool is active. In the Line tool, an empty pen tap with no snap target ends the open
+  chain and leaves the tool ready for another chain. These pen gestures work with
+  **Pencil mode** on or off. Turn on **Pencil mode**
+  in **Preferences › Pen & Touch** to use fingers to move the view. A finger double-tap on a
+  flat face starts a sketch on it. Buttons and panels take finger taps as usual.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
   With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
   while scrolling with two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns
