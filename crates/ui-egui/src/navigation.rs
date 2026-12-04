@@ -1025,7 +1025,12 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }))
         });
     }
-    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app), pan: app.preferences.three_finger_swipe == crate::prefs::ThreeFingerSwipe::Pan };
+    let sources = TouchSources {
+        ignore: &ignore,
+        promote: &app.viewport.fingers.promote_now,
+        holding: crate::select_other::holding(app),
+        pan: app.preferences.three_finger_swipe == crate::prefs::ThreeFingerSwipe::Pan,
+    };
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
     if crate::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed) {
         touch_log(app, ui, resp, input_rect, hover, inside, touch_enabled, pen, caps, &touch, [axes, nav_bar, readout.unwrap_or(Rect::NOTHING)]);
