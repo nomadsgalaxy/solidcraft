@@ -1719,7 +1719,7 @@ fn hold_then_drag(h: &mut Harness, from: egui::Pos2, to: egui::Pos2, pen: bool) 
     } else {
         down.push(touch(egui::TouchPhase::Start, from));
     }
-    h.frame_with(down);
+    h.frame_with_taps(down, crate::pencil::PlatformTaps { pen_press: pen.then_some(from), pen_down: pen, ..Default::default() });
     h.frames(45);
     let mut boxed = false;
     for k in 1..=8 {
