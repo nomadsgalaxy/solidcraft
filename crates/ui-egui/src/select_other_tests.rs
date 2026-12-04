@@ -1620,3 +1620,29 @@ fn a_waiting_tap_menu_does_not_return_when_its_view_is_reactivated() {
     h.frames(30);
     assert!(h.app.viewport.context_menu.is_none(), "returning to a view must not open its cancelled tap menu");
 }
+
+/// A finger starting navigation cancels a pen tap's menu before the double-tap deadline.
+#[test]
+fn a_finger_press_in_pencil_mode_cancels_the_waiting_tap_menu() {
+    let (mut h, _) = two_lines();
+    let [x, y] = h.at(&json!({"sketch":[5,10]})).unwrap();
+    h.step(&json!({"click":[x,y]})).unwrap();
+    h.frames(2);
+    let selected = h.app.session.selection.clone();
+    assert!(!selected.is_empty());
+    let at = egui::pos2(x as f32, y as f32);
+    let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let now = h.ctx.input(|input| input.time);
+    assert!(super::tap_menu(&mut h.app, &projection, at, selected.first(), true, now));
+    h.app.preferences.pencil_mode = true;
+    h.app.preferences.touchscreen_navigation = true;
+    h.frame_with(vec![egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Start,
+        pos: at,
+        force: None,
+    }]);
+    h.frames(30);
+    assert!(h.app.viewport.context_menu.is_none(), "finger navigation must not open the queued tap menu");
+}
