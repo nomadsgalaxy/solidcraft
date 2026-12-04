@@ -67,7 +67,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
-        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
+        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
         right_click(app, ui);
     });
 }
@@ -115,6 +115,8 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
+        let twist = setting::touch_twist_turns(app, ui);
+        crate::scenario::publish_target("prefs:touch_twist_turns", twist.rect);
         ui_kit::row(ui, tr!(app, "prefs.three_finger_swipe.label"), |ui| {
             let undo_redo = tr!(app, "prefs.three_finger_swipe.undo_redo");
             let pan = tr!(app, "prefs.gesture_pan");
