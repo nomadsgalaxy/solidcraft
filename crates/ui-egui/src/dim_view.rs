@@ -31,6 +31,7 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+pub(crate) mod tap_size;
 pub(crate) mod window;
 
 /// A dimension as drawn this frame (screen space), for hit testing.
@@ -98,6 +99,8 @@ struct Edit {
     /// Which opening of the box or window this is, new each time one opens (a refused value
     /// keeps it): where it was dragged belongs to this opening only (#22388).
     opened: u64,
+    /// A selection value was explicitly requested, even with persistent dimensions hidden.
+    show_when_hidden: bool,
 }
 
 /// A new [`Edit::opened`].
@@ -156,6 +159,8 @@ struct DimensionDraft {
     path: Option<Vec<u64>>,
     pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     entities: Vec<String>,
+    /// A quick-size label measures the whole item, independent of text placement.
+    dimension_type: Option<&'static str>,
     /// Where the text goes (None: the dimension's default place).
     at: Option<Vec2>,
     checked_expr: String,
@@ -194,6 +199,9 @@ impl DimensionDraft {
             "scale_sketch": self.scale_sketch,
             "scale_about_origin": self.scale_about_origin,
         });
+        if let Some(kind) = self.dimension_type {
+            params["type"] = json!(kind);
+        }
         if let Some(at) = self.at {
             params["text_at"] = json!([at.x, at.y]);
         }
@@ -340,6 +348,11 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> R
         }
         return Ok(());
     }
+    open_draft(param, expr, draft);
+    Ok(())
+}
+
+fn open_draft(param: String, expr: String, draft: DimensionDraft) {
     EDIT.with(|edit| {
         *edit.borrow_mut() = Some(Edit {
             param,
@@ -361,10 +374,10 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> R
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            show_when_hidden: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
-    Ok(())
 }
 
 /// Type-first creation: the picks determine a dimension, so its value takes the keyboard at
@@ -406,6 +419,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            show_when_hidden: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -506,8 +520,22 @@ fn dimension_draft(app: &SolveApp, entities: Vec<String>, at: Option<Vec2>) -> R
 /// The draft of one dimension: its parameter (for a driven one, its constraint id, since it
 /// has no parameter), the parameter's expression, and the scratch session it was added in.
 fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, driven: bool) -> Result<(String, String, DimensionDraft), String> {
+    draft_of_kind(app, sketch, entities, at, driven, None)
+}
+
+fn draft_of_kind(
+    app: &SolveApp,
+    sketch: u64,
+    entities: &[String],
+    at: Option<Vec2>,
+    driven: bool,
+    dimension_type: Option<&'static str>,
+) -> Result<(String, String, DimensionDraft), String> {
     let mut scratch = app.session.scratch();
     let mut params = json!({"entities": entities_value(entities), "driven": driven});
+    if let Some(kind) = dimension_type {
+        params["type"] = json!(kind);
+    }
     if let Some(at) = at {
         params["text_at"] = json!([at.x, at.y]);
     }
@@ -533,6 +561,7 @@ fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, 
         path: app.session.active_occurrence_path.clone(),
         pending: app.session.pending_moves.clone(),
         entities: entities.to_vec(),
+        dimension_type,
         at,
         checked_expr: expr.clone(),
         preview: crate::open_meshing::session_world(&scratch),
@@ -698,6 +727,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            show_when_hidden: false,
         })
     });
     true
@@ -771,6 +801,10 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
     let Some(d) = id.and_then(|id| DRAWN.with(|d| d.borrow().iter().find(|x| x.id == id).cloned())) else {
         return false;
     };
+    open_drawn_editor(app, d, false)
+}
+
+fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bool {
     // A dimension a closed group holds changes only with Edit Group Contents.
     let holder = app
         .session
@@ -815,6 +849,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            show_when_hidden,
         })
     });
     true
@@ -845,6 +880,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             sheet: Some(target),
             create_variable: None,
             opened: next_opened(),
+            show_when_hidden: false,
         })
     });
 }
@@ -1267,6 +1303,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     if sk.view.hide_dimensions {
         DRAWN.with(|d| d.borrow_mut().clear());
         if draft.is_none() {
+            if EDIT.with(|edit| edit.borrow().as_ref().is_some_and(|edit| edit.show_when_hidden)) {
+                window::paint(app, painter, proj);
+                edit_box(app, ui.ctx());
+            }
             return;
         }
     }
@@ -1481,6 +1521,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             sheet: None,
             create_variable: None,
             opened: next_opened(),
+            show_when_hidden: false,
         })
     });
 }
