@@ -5599,6 +5599,7 @@ impl SolveApp {
     /// A lost stroke is discarded before painting: its owning tile may be hidden.
     fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
         if taps.lost {
+            pencil::cancel_sketch_stroke(self);
             self.viewport.pen_line_press = None;
             self.held_pen_line_press = None;
         }

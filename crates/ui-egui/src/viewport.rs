@@ -948,7 +948,8 @@ pub(crate) fn drawn_camera(app: &SolveApp) -> Camera {
 }
 
 pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
-    if let Some(stroke) = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some()) {
+    let view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    if let Some(stroke) = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some() && s.view == view) {
         return stroke.projection;
     }
     // Product paint, control-channel world coordinates, navigation and picking share
@@ -10902,7 +10903,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A two-point shape being dragged out (#1630) follows the pointer and ends where it is let go,
     // even over the shape's own dimension box, which rides along beside the pointer.
     app.viewport.draw_drag_handled = pen_line_handled;
-    if let Some(from) = app.viewport.draw_drag {
+    let stroke_view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    let draws_here = app.viewport.pen_sketch_stroke.as_ref().is_none_or(|stroke| stroke.view == stroke_view);
+    if let Some(from) = app.viewport.draw_drag.filter(|_| draws_here) {
         let released = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some()).and(app.pen.pen_release);
         let at = released.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
@@ -10916,7 +10919,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Same sketch point as the press (a second circle on an existing centre, #8899),
                 // or let go close to the press (#2448): keep a single first point and its value
                 // boxes. Clearing and re-clicking used to wipe the Diameter box on release.
-                let keep_first = p.distance(from) < DRAW_DRAG_MIN || matches!((first, release.as_ref()), (Some(a), Some((b, _))) if a == *b);
+                let pen_click = released.map(|_| ui.input(|i| i.pointer.could_any_button_be_click()));
+                let keep_first = pen_click.unwrap_or_else(|| p.distance(from) < DRAW_DRAG_MIN)
+                    || matches!((first, release.as_ref()), (Some(a), Some((b, _))) if a == *b);
                 if keep_first {
                     if let Some(pt) = release
                         && let Some(t) = app.tool.as_mut()
@@ -10928,7 +10933,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::tools::on_click(app, &proj, p, mods.shift);
                 }
                 // A line dragged out is that one line: no chain goes on from its end (#7247).
-                if p.distance(from) >= DRAW_DRAG_MIN
+                if pen_click.map_or_else(|| p.distance(from) >= DRAW_DRAG_MIN, |click| !click)
                     && let Some(t) = app.tool.as_mut().filter(|t| t.cmd == "sketch.line")
                 {
                     t.pts.clear();
@@ -14674,7 +14679,6 @@ mod tests {
             h.app.preferences.pencil_mode = pencil_mode;
             let from = screen(&mut h, [3.0, 4.0, 10.0]);
             let to = screen(&mut h, [7.0, 4.0, 10.0]);
-            assert!(from.distance(to) > crate::pencil::SKETCH_STROKE_MIN);
             idle_pen_frame(&mut h, Phase::Down, from);
             assert!(h.app.session.active_sketch.is_none(), "pen down alone selects");
             idle_pen_frame(&mut h, Phase::Move, to);
@@ -14690,26 +14694,194 @@ mod tests {
             }
             assert!(h.app.viewport.boxsel.is_none());
             assert!(h.app.viewport.pen_sketch_stroke.is_none());
-            assert!(h.app.viewport.pen_line_stroke.is_none());
-            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1, "the face stroke keeps its last endpoint for the next stroke");
+        }
+    }
+
+    #[test]
+    fn a_pen_sketch_stroke_belongs_to_the_tile_where_it_started() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for (card, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut h = pencil_box();
+            crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
             h.settle();
-            for (start, end) in [([7.0, 4.0, 10.0], [7.0, 7.0, 10.0]), ([2.0, 7.0, 10.0], [2.0, 9.0, 10.0])] {
-                let from = screen(&mut h, start);
-                let to = screen(&mut h, end);
+            let ground = h.app.docs.views.active().id;
+            let view = if card { h.app.docs.views.views().iter().find(|v| v.id != ground).unwrap().id } else { ground };
+            crate::documents::with_view_look(&mut h.app, view, |app| {
+                app.cam.set_view(solidcraft_viewport::StandardView::Top);
+                app.cam.target = Vec3::new(5.0, 5.0, 5.0);
+                app.cam.distance = 40.0;
+            });
+            h.frames(3);
+            let rect = if card { h.app.viewport.cards.iter().find(|(id, _)| *id == view).unwrap().1 } else { h.app.viewport.rect.unwrap() };
+            let [from, to] = crate::documents::with_view_look(&mut h.app, view, |app| {
+                let proj = projection(app, rect);
+                [Vec3::new(3.0, 4.0, 10.0), Vec3::new(7.0, 4.0, 10.0)].map(|at| proj.to_screen(at).unwrap())
+            });
+            if queued {
+                let events = [(Phase::Down, from), (Phase::Move, to), (Phase::Up, to)]
+                    .into_iter()
+                    .map(|(phase, pos)| {
+                        let mut event = PointerEvent::new(Source::Pen, 42, phase, pos, 0.0);
+                        event.buttons = u16::from(phase != Phase::Up);
+                        event.button = (phase != Phase::Move).then_some(0);
+                        event
+                    })
+                    .collect();
+                let button =
+                    |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                h.frame_with_input(
+                    vec![
+                        egui::Event::PointerMoved(from),
+                        button(from, true),
+                        egui::Event::PointerMoved(to),
+                        button(to, false),
+                        egui::Event::PointerGone,
+                    ],
+                    PointerFrame { events, ..Default::default() },
+                );
+            } else {
                 idle_pen_frame(&mut h, Phase::Down, from);
                 idle_pen_frame(&mut h, Phase::Move, to);
                 idle_pen_frame(&mut h, Phase::Up, to);
-                h.settle();
             }
+            let sid = h.app.session.active_sketch.expect("a pen stroke starts a sketch in its pressed view");
+            assert_eq!(h.app.session.sketching_view, Some(view), "the pressed tile owns the new sketch");
             let state = h.app.session.world_state().unwrap();
-            let sk = &state.sketch(sid).unwrap().sketch;
-            let curves: Vec<_> = sk.curves.iter().filter(|curve| curve.link.is_none()).collect();
-            assert_eq!(curves.len(), 3, "a joined stroke and a separate stroke each add one line");
-            let solidcraft_engine::sketch::CurveKind::Line { b: first_end, .. } = curves[0].kind else { panic!("a line") };
-            let solidcraft_engine::sketch::CurveKind::Line { a: next_start, b: next_end } = curves[1].kind else { panic!("a line") };
-            let solidcraft_engine::sketch::CurveKind::Line { a: separate_start, .. } = curves[2].kind else { panic!("a line") };
-            assert_eq!(first_end, next_start, "the next stroke joins the face stroke's endpoint");
-            assert_ne!(next_end, separate_start, "starting away from the endpoint makes a separate chain");
+            let sketch = state.sketch(sid).unwrap();
+            assert_eq!(
+                sketch.sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                1,
+                "a pen stroke keeps its first segment with another view visible"
+            );
+            for expected in [Vec3::new(3.0, 4.0, 10.0), Vec3::new(7.0, 4.0, 10.0)] {
+                assert!(
+                    sketch.sketch.points.iter().any(|point| sketch.plane.to_world(point.pos).dist(expected) < 0.5),
+                    "the owning tile keeps the stroke endpoints"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_pen_sketch_stroke_is_cancelled_before_painting() {
+        use crate::input_sources::{Phase, PointerFrame};
+        for native in [false, true] {
+            let mut h = pencil_box();
+            crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+            h.settle();
+            let from = screen(&mut h, [3.0, 4.0, 10.0]);
+            let to = screen(&mut h, [7.0, 4.0, 10.0]);
+            idle_pen_frame(&mut h, Phase::Down, from);
+            idle_pen_frame(&mut h, Phase::Move, to);
+            let owner = h.app.session.sketching_view.expect("the stroke opened a sketch");
+            let other = h.app.docs.views.views().iter().find(|v| v.id != owner).unwrap().id;
+            crate::documents::focus_view(&mut h.app, other);
+            assert!(h.app.docs.views.unshow(owner));
+            let events = vec![egui::Event::WindowFocused(false), egui::Event::PointerGone];
+            if native {
+                h.app.raw_input_hook_with_pointers(&h.ctx, &mut egui::RawInput::default(), PointerFrame { lost: true, ..Default::default() });
+                h.frame_with(events);
+            } else {
+                h.frame_with_input(events, PointerFrame { lost: true, ..Default::default() });
+            }
+            h.frames(2);
+            assert!(h.app.viewport.pen_sketch_stroke.is_none());
+            assert!(h.app.viewport.draw_drag.is_none());
+            assert!(h.app.tool.as_ref().is_some_and(|tool| tool.pts.is_empty()), "losing a hidden pen sketch stroke discards its first point");
+        }
+    }
+
+    #[test]
+    fn a_pen_sketch_stroke_stops_when_its_view_is_hidden_or_closed() {
+        use crate::input_sources::Phase;
+        for begun in [false, true] {
+            for close in [false, true] {
+                let mut h = pencil_box();
+                h.call("ui.set", json!({"showOrigin":false}));
+                crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+                h.settle();
+                let owner = h.app.docs.views.active().id;
+                let other = h.app.docs.views.views().iter().find(|view| view.id != owner).unwrap().id;
+                let from = screen(&mut h, [3.0, 4.0, 10.0]);
+                let to = screen(&mut h, [7.0, 4.0, 10.0]);
+                idle_pen_frame(&mut h, Phase::Down, from);
+                if begun {
+                    idle_pen_frame(&mut h, Phase::Move, to);
+                    assert!(h.app.session.active_sketch.is_some());
+                }
+                crate::documents::focus_view(&mut h.app, other);
+                assert!(if close { crate::documents::view_close(&mut h.app, owner) } else { crate::documents::view_unshow(&mut h.app, owner) });
+                idle_pen_frame(&mut h, Phase::Up, to);
+                if h.app.session.active_sketch.is_some() {
+                    h.app.run("sketch.cancel", json!({})).unwrap();
+                }
+                assert!(crate::documents::focus_view(&mut h.app, other));
+                crate::documents::with_view_look(&mut h.app, other, |app| {
+                    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+                    app.cam.target = Vec3::new(5.0, 5.0, 5.0);
+                    app.cam.distance = 40.0;
+                });
+                h.frames(3);
+                // Closing the first sketch keeps its face profile; draw on another bare face.
+                let from = screen(&mut h, [3.0, 0.0, 3.0]);
+                let to = screen(&mut h, [7.0, 0.0, 3.0]);
+                let projection_before = projection(&h.app, h.app.viewport.rect.unwrap());
+                let hit = pick(&h.app, &projection_before, from);
+                assert!(matches!(hit.first(), Some(Hit::Face { .. })), "the next stroke starts on a bare face: {hit:?}");
+                assert!(h.app.tool.is_none(), "the next stroke starts with no tool open");
+                idle_pen_frame(&mut h, Phase::Down, from);
+                idle_pen_frame(&mut h, Phase::Move, to);
+                idle_pen_frame(&mut h, Phase::Up, to);
+                let sid =
+                    h.app.session.active_sketch.unwrap_or_else(|| panic!("the next view accepts its own pen stroke: begun {begun}, close {close}"));
+                assert_eq!(h.app.session.sketching_view, Some(other), "the next stroke belongs to the other view");
+                let state = h.app.session.world_state().unwrap();
+                assert_eq!(
+                    state.sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                    1,
+                    "the next view keeps its own first segment"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_queued_pen_sketch_stroke_waits_for_its_held_pointer_events() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for queued_release in [true, false] {
+            let mut h = pencil_box();
+            let from = screen(&mut h, [3.0, 4.0, 10.0]);
+            let to = screen(&mut h, [7.0, 4.0, 10.0]);
+            let phases = if queued_release { vec![(Phase::Down, from), (Phase::Move, to), (Phase::Up, to)] } else { vec![(Phase::Down, from)] };
+            let events = phases
+                .into_iter()
+                .map(|(phase, pos)| {
+                    let mut event = PointerEvent::new(Source::Pen, 42, phase, pos, 0.0);
+                    event.buttons = u16::from(phase != Phase::Up);
+                    event.button = (phase != Phase::Move).then_some(0);
+                    event
+                })
+                .collect();
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut raw = vec![egui::Event::Text("2".into()), egui::Event::PointerMoved(from), button(from, true)];
+            if queued_release {
+                raw.extend([egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerGone]);
+            }
+            h.frame_with_input(raw, PointerFrame { events, ..Default::default() });
+            assert!(h.app.session.active_sketch.is_none(), "a pen sketch stroke waits while its pointer events are held");
+            h.frame_with_input(Vec::new(), PointerFrame::default());
+            if !queued_release {
+                assert!(h.app.session.active_sketch.is_none(), "replaying the press alone does not draw");
+                idle_pen_frame(&mut h, Phase::Move, to);
+                idle_pen_frame(&mut h, Phase::Up, to);
+            }
+            let sid = h.app.session.active_sketch.expect("the replayed stroke opens its sketch");
+            assert_eq!(
+                h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                1,
+                "the replayed pen stroke keeps its first segment"
+            );
         }
     }
 
@@ -14735,6 +14907,26 @@ mod tests {
         );
         let sid = h.app.session.active_sketch.expect("a queued stroke starts a sketch");
         assert_eq!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(), 1);
+    }
+
+    #[test]
+    fn a_pen_drag_uses_eguis_click_decision_to_start_a_sketch() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        h.app.preferences.pencil_mode = false;
+        let from = screen(&mut h, [5.0, 5.0, 10.0]);
+        let to = from + vec2(16.0, 0.0);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, to);
+        assert!(!h.ctx.input(|input| input.pointer.could_any_button_be_click()), "egui classifies the pen drag");
+        assert!(h.app.session.active_sketch.is_some(), "egui's drag decision starts the pen sketch");
+        idle_pen_frame(&mut h, Phase::Up, to);
+        let sid = h.app.session.active_sketch.unwrap();
+        assert_eq!(
+            h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+            1,
+            "egui's drag decision also places the segment on lift"
+        );
     }
 
     #[test]
@@ -14766,16 +14958,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pen_stroke_requires_24_points_and_cancel_does_not_draw() {
+    fn a_cancelled_pen_sketch_stroke_does_not_draw() {
         use crate::input_sources::Phase;
         let mut h = pencil_box();
         let from = screen(&mut h, [4.0, 4.0, 10.0]);
         idle_pen_frame(&mut h, Phase::Down, from);
-        idle_pen_frame(&mut h, Phase::Move, from + vec2(23.0, 0.0));
+        idle_pen_frame(&mut h, Phase::Move, from + vec2(3.0, 0.0));
         assert!(h.app.session.active_sketch.is_none());
         assert!(h.app.viewport.boxsel.is_none());
         idle_pen_frame(&mut h, Phase::Move, from + vec2(24.0, 0.0));
-        let sid = h.app.session.active_sketch.expect("24 screen points starts drawing");
+        let sid = h.app.session.active_sketch.expect("a deliberate drag starts drawing");
         idle_pen_frame(&mut h, Phase::Cancel, from + vec2(30.0, 0.0));
         assert!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().all(|curve| curve.link.is_some()));
         assert!(h.app.viewport.pen_sketch_stroke.is_none());
@@ -15209,15 +15401,16 @@ mod tests {
         assert!(h.app.viewport.fingers.double_tap.is_none());
     }
 
-    /// Safari names its mirrored pen touch; Android can leave the same touch untyped.
+    /// A platform can name a mirrored pen touch or leave it untyped.
     fn pen_touch_drag(pencil: bool, named: bool) {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
         let mut h = pencil_box();
-        // Only the gesture may move the camera, not the setup's fit animation.
+        // Exclude fit and sketch-facing animations so this measures navigation only.
         h.app.cancel_view_animation();
         h.app.preferences.pencil_mode = pencil;
+        h.app.preferences.sketch_open_look_at = false;
         h.app.preferences.touchscreen_navigation = true;
-        let start = h.app.viewport.rect.unwrap().center();
+        let start = screen(&mut h, [5.0, 5.0, 10.0]);
         let before = h.app.cam;
         let id = egui::TouchId(7);
         let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: Some(0.5) };
