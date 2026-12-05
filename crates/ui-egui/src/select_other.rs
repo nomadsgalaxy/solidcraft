@@ -258,7 +258,6 @@ pub struct State {
     /// A spline insertion consumed this pen or finger press until it lifts.
     held_spline_point: bool,
     cycle: Option<Cycle>,
-
 }
 
 /// The held box uses the toolbar's modes and category switches, with no separate picker.

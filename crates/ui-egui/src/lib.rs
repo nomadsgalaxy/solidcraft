@@ -5682,7 +5682,12 @@ impl SolveApp {
 
     fn input_hook_with_press(&mut self, raw: &mut egui::RawInput, pen: pen::PenFrame, press: Option<egui::Pos2>, lost: bool) {
         if lost && self.held_pen_line_press.take().is_some() {
-            self.held_click.retain(|event| !matches!(event, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::Touch { .. }));
+            self.held_click.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::Touch { .. }
+                )
+            });
             self.held_pen_release = None;
         }
         select_other::area_chip_input(self, raw);
