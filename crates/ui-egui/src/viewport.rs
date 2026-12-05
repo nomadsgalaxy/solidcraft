@@ -14526,7 +14526,7 @@ mod tests {
         }
     }
 
-    /// A finger double-tap owns the primary clicks a selecting finger backend replays.
+    /// A finger double-tap owns the primary clicks Pencil mode replays.
     #[test]
     fn pencil_mode_finger_double_tap_zoom_does_not_also_edit_the_feature() {
         let mut h = pencil_box();
@@ -14538,7 +14538,6 @@ mod tests {
         let side = screen(&mut h, [100.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, -5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0]);
         let button = |pressed| egui::Event::PointerButton { pos: side, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         finger_tap(&mut h, side, 1);
-        h.frame_with(vec![egui::Event::PointerMoved(side), button(true), button(false), egui::Event::PointerGone]);
         assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]));
         h.frame_with_taps(
             vec![egui::Event::PointerMoved(side), button(true)],
@@ -14561,7 +14560,6 @@ mod tests {
         };
         h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, Default::default());
         assert!(h.app.viewport.fingers.double_tap.is_some());
-        raw.events.extend([egui::Event::PointerMoved(side), button(true), button(false), egui::Event::PointerGone]);
         let app = &mut h.app;
         let mut out = h.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
