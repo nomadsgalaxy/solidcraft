@@ -452,6 +452,25 @@ pub struct ViewportState {
     /// window (`focused == false`), modifiers may arrive on the focus-gaining frame (#20352),
     /// so the mode is resolved again once the window has focus.
     pub(crate) button_nav: Option<ButtonNav>,
+    /// A chord's second button has been held during the middle drag under way, so letting it go
+    /// switches the drag to the preset's release mode (CATIA: zoom, #14589) until it is pressed
+    /// again. Cleared when the middle button is let go.
+    pub(crate) chord_latched: bool,
+    /// The middle button is down and no chord button has joined it yet, so its release may still be
+    /// a middle click (which centres the view, CATIA) rather than a turn or a zoom.
+    pub(crate) chord_press: bool,
+    /// The point a CATIA middle click centred the view on: orbits turn about it until another
+    /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589). Zooms,
+    /// pans and turns keep it. Each view has its own (`documents::ViewMotion`); read it through
+    /// `navigation::centred_pivot`.
+    pub(crate) centred_pivot: Option<Vec3>,
+    /// The same point, shared by views whose orientations are linked (not swapped per view).
+    pub(crate) linked_centred_pivot: Option<Vec3>,
+    /// The left or right button went down while the middle one was held, under a preset whose
+    /// second button turns and zooms (CATIA): that press is part of the gesture, so its release
+    /// is no click (no pick, no context menu), whichever button comes up first.
+    pub(crate) left_chord_press: bool,
+    pub(crate) right_chord_press: bool,
     /// What a click would pick now (after the active command's filter).
     pub hover: Option<Hit>,
     /// The dialog's pick prefers the profile behind the face under the pointer.
@@ -7579,6 +7598,23 @@ fn tool_hover(app: &SolveApp, hits: &[Hit]) -> Option<Hit> {
     hits.iter().find(|h| crate::sketch_tools::takes(cmd, h)).cloned()
 }
 
+/// Whether the left and the right button's latest presses went down under the held middle button
+/// with a preset whose second button turns and zooms (CATIA, #14589). Such a press is the
+/// gesture's, so its release is no click, whichever button comes up first. Decided as each button
+/// goes down: other presets keep their own handling of these clicks.
+fn side_chord_presses(app: &mut SolveApp, ui: &egui::Ui) -> (bool, bool) {
+    use crate::prefs::NavButton;
+    let gear = crate::prefs::nav_chord_release(app).is_some();
+    let (middle, left, right) = ui.input(|i| (i.pointer.middle_down(), i.pointer.primary_pressed(), i.pointer.secondary_pressed()));
+    if left {
+        app.viewport.left_chord_press = gear && middle && crate::prefs::nav_chord(app, NavButton::Left).is_some();
+    }
+    if right {
+        app.viewport.right_chord_press = gear && middle && crate::prefs::nav_chord(app, NavButton::Right).is_some();
+    }
+    (app.viewport.left_chord_press, app.viewport.right_chord_press)
+}
+
 /// Whether a click or right-click in the view picks a joint from its glyph before the face,
 /// edge or vertex under it. A tool or dialog takes its own pick, a sketch being edited takes
 /// sketch geometry, Render's product view takes its own objects, and Joint Move draws handles
@@ -10549,7 +10585,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.hover_profile_behind = false;
     }
     crate::select_other::hover_override(app);
-    crate::select_other::tap_menu_due(app, ui.ctx());
     list_hover(app);
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
@@ -10981,7 +11016,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && mode.is_none()
         && !manipulator_dragging
         && !app.viewport.draw_drag_handled
-        && app.pointers.tool_tap().is_some_and(|(start, p)| {
+        && app.pointers.tool_tap(ui.input(|i| i.pointer.could_any_button_be_click())).is_some_and(|(start, p)| {
             [start, p].into_iter().all(|at| {
                 let widgets = ui.ctx().widget_hits_at(at);
                 rect.contains(at)
@@ -11062,7 +11097,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension && t.picks.len() == 1 && !t.point_picks.is_empty())
             && matches!(cand.as_ref().map(|c| &c.0), Some(Hit::SketchPoint { .. } | Hit::SketchCurve { .. }))
             && crate::dim_view::hit_text(p).is_none();
+        // A side button pressed under the held middle one is CATIA's turn or zoom (#14589): its
+        // release picks nothing, accepts no dimension and opens no menu.
+        let (left_chord, right_chord) = side_chord_presses(app, ui);
         let reference_pick = (resp.clicked() || resp.double_clicked())
+            && !left_chord
             && !midpoint_geometry
             && !held
             && app.dialog.is_none()
@@ -11078,12 +11117,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             dialog.restore_value_focus = true;
         }
         let dim_accept = resp.clicked_by(egui::PointerButton::Primary)
+            && !left_chord
             && !held
             && !reference_pick
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
         if resp.clicked()
+            && !left_chord
             && !finish_tap
             && !ink_color_pick
             && !held
@@ -11165,17 +11206,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         // Clicking again on the same spot selects the next thing under it (not
                         // the second click of a double-click, which has its own actions).
-                        // A pen or finger tap on the selection opens a short menu of what to do with it.
-                        None if !add
-                            && !resp.double_clicked()
-                            && crate::select_other::tap_menu(
-                                app,
-                                &proj,
-                                p,
-                                cand.as_ref().and_then(|(_, sel)| sel.as_ref()),
-                                pen_select,
-                                ui.input(|i| i.time),
-                            ) => {}
                         None if !pen_select && !add && !resp.double_clicked() && crate::select_other::cycle_click(app, &proj, p) => {}
                         None => {
                             // Clicking empty space clears the selection, and the woken centre
@@ -11345,8 +11375,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // click already allows the pointer a few points of travel, as a mouse moves while it is
         // clicked.
         // A right click while the middle button is held is the preset's middle + right chord (NX's
-        // pan, #22063), not a click of its own.
-        let chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some();
+        // pan, #22063), not a click of its own. Under CATIA that holds for a right press made under
+        // the middle button even when the middle comes up first (`right_chord`).
+        let chord = right_chord || (ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some());
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
         // A pen's right-click opens the pen wheel as it presses, so a flick can pick on release.
@@ -14165,9 +14196,10 @@ fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
     crate::view_compass::hit(tips, p)
 }
 
-/// Dragging anywhere on the view navigator orbits about the selected origin or the camera target. A stationary press
+/// Dragging anywhere on the view navigator orbits about the selected origin or the camera target
+/// (or the model's visible center on the custom Navigation Cube, #26176). A stationary press
 /// on a tip chooses its view. Floating windows own their input over the gizmo.
-fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) -> bool {
+fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cube: bool) -> bool {
     if !compass_enabled(app) {
         app.viewport.axis_drag = None;
         app.viewport.axis_warp = None;
@@ -14186,12 +14218,21 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) -> bool {
     (app.viewport.axis_drag, app.viewport.axis_warp) = (drag.at, drag.warp);
     if orbit.grabbed || orbit.released {
         app.viewport.orbit_free = None;
+        if custom_cube {
+            app.viewport.orbit_pivot = None;
+            app.viewport.orbit_pivot_at = None;
+            app.viewport.orbit_mark = None;
+        }
     }
     if let Some(crate::view_compass::OrbitStep { dx, dy, snap }) = orbit.step {
         app.cancel_view_animation();
-        // The widget has no model point under the cursor, but an explicit origin pivot still applies.
-        let around_origin = app.preferences.orbit_around == crate::prefs::OrbitAround::Origin;
-        orbit_drag(app, rect, dx, dy, None, snap, around_origin);
+        if custom_cube {
+            crate::navigation::orbit_custom_gizmo(app, rect, dx, dy, snap);
+        } else {
+            // The widget has no model point under the cursor, but an explicit origin pivot still applies.
+            let around_origin = app.preferences.orbit_around == crate::prefs::OrbitAround::Origin;
+            orbit_drag(app, rect, dx, dy, None, snap, around_origin);
+        }
     }
     orbit.orbiting
 }
@@ -14231,7 +14272,7 @@ pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focus
     gizmo_menu(app, ui, rect);
     let shown = crate::view_gizmo::shown(app);
     match shown.style {
-        crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::show(app, ui, rect, shown),
+        crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::show(app, ui, rect, shown, focused_view),
         crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => signed_axis_view(app, ui, rect, focused_view),
     }
 }
@@ -14243,7 +14284,7 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
         return;
     }
     crate::scenario::publish_rect("axis_view:outer", axis_rect(app, rect));
-    let orbiting = axis_view_orbit(app, ui, rect);
+    let orbiting = axis_view_orbit(app, ui, rect, false);
     let compass = crate::view_compass::Compass {
         clip: rect,
         centre: axis_center(app, rect),
@@ -14262,7 +14303,7 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
             let d = Vec3::from(direction);
             let from = app.cam_anim.map_or(app.cam, |a| a.to);
             let dir = if from.back().dot(d) > 0.9999 { -d } else { d };
-            navigator_controls::navigate(app, None, Some(from.to_frame(dir)));
+            navigator_controls::navigate(app, None, Some(from.to_frame(dir)), None, None);
         }
         Some(crate::view_compass::ViewAction::Home) => app.animate_view("home"),
         Some(crate::view_compass::ViewAction::TurnAround) => {
@@ -14521,10 +14562,6 @@ mod tests {
             let only_b = vec![h.app.session.selection[1].clone()];
 
             tap(&mut h, a, true, Modifiers::NONE);
-            assert_eq!(h.app.session.selection.len(), 2, "a selected tap keeps both picks");
-            assert_eq!(h.app.menu.target, crate::context_menu::Target::Tap, "and opens the tap menu");
-            crate::context_menu::close(&mut h.app);
-            tap(&mut h, a, true, Modifiers::SHIFT);
             assert_eq!(h.app.session.selection, only_b, "a repeated tap removes only the tapped line");
             tap(&mut h, a, true, Modifiers::NONE);
             assert_eq!(h.app.session.selection.len(), 2);
@@ -14539,7 +14576,7 @@ mod tests {
         }
     }
 
-    /// A finger double-tap owns the primary clicks Pencil mode replays.
+    /// A finger double-tap owns the primary clicks a selecting finger backend replays.
     #[test]
     fn pencil_mode_finger_double_tap_zoom_does_not_also_edit_the_feature() {
         let mut h = pencil_box();
@@ -14551,6 +14588,8 @@ mod tests {
         let side = screen(&mut h, [100.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, -5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0]);
         let button = |pressed| egui::Event::PointerButton { pos: side, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         finger_tap(&mut h, side, 1);
+        // Each finger lift now replays its own click; extra fixture clicks would make a triple-click.
+        assert!(h.ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary)));
         assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]));
         h.frame_with_taps(
             vec![egui::Event::PointerMoved(side), button(true)],
@@ -14573,6 +14612,15 @@ mod tests {
         };
         h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, Default::default());
         assert!(h.app.viewport.fingers.double_tap.is_some());
+        let replay: Vec<_> = raw
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => Some(*pressed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replay, [true, false], "the lift supplies one complete click for the backend");
         let app = &mut h.app;
         let mut out = h.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
@@ -14857,18 +14905,18 @@ mod tests {
         h.frame_with(vec![button(false), egui::Event::PointerGone, touch(egui::TouchPhase::End)]);
     }
 
-    /// In either mode, a pen tap where nothing snaps ends the Line tool's open chain and keeps
+    /// A pen tap where nothing snaps ends the Line tool's open chain in either mode and keeps
     /// what is drawn; a pen tap on a sketch point still draws to it, so an outline can close.
     #[test]
     fn a_pen_tap_where_nothing_snaps_ends_the_line_chain() {
-        for pencil in [false, true] {
+        for pencil_mode in [false, true] {
             let curves = |h: &crate::scenario::Harness| {
                 let id = h.app.session.active_sketch.unwrap();
                 h.app.session.world_state().unwrap().sketches.iter().find(|s| s.feature == id).map_or(0, |s| s.sketch.curves.len())
             };
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
-            h.app.preferences.pencil_mode = pencil;
+            h.app.preferences.pencil_mode = pencil_mode;
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             h.call("ui.view", json!({"view":"top"}));
             h.frames(3);
@@ -14895,6 +14943,18 @@ mod tests {
             assert_eq!(curves(&h), 2, "nothing drawn yet: the tap draws the first segment");
             pen_tap(&mut h, a);
             assert_eq!(curves(&h), 3, "a tap on a sketch point draws to it");
+            // Ten points crosses egui's drag threshold, but stays within the pen tap's twelve.
+            let end = c + vec2(10.0, 0.0);
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let down = crate::pencil::PlatformTaps { pen_down: true, ..Default::default() };
+            h.frame_with_taps(vec![egui::Event::PointerMoved(c), button(c, true)], down.clone());
+            h.frame_with_taps(vec![egui::Event::PointerMoved(end)], down);
+            assert!(h.app.viewport.tool_click, "the small pen movement uses the drag-release path");
+            h.frame_with_taps(vec![button(end, false)], crate::pencil::PlatformTaps { pen_release: Some(end), ..Default::default() });
+            h.frames(2);
+            assert_eq!(curves(&h), 3, "a pen tap with a small movement still ends the chain without drawing");
+            assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 0)));
         }
     }
 
@@ -14990,34 +15050,6 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none(), "no sketch on a curved face");
         assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
         assert!(h.app.cam.target.x > target.x + 20.0, "the view framed the cylinder: {:?} from {:?}", h.app.cam.target, target);
-    }
-
-    /// A selected pen tap waits for a double-tap before opening the action menu.
-    #[test]
-    fn pen_tap_menu_waits_for_the_double_tap_window_without_a_mode() {
-        for pencil in [false, true] {
-            let mut h = pencil_box();
-            h.app.preferences.pencil_mode = pencil;
-            let side = screen(&mut h, [10.0, 5.0, 5.0]);
-            pen_tap(&mut h, side);
-            h.frames(30);
-            let face = h.app.session.selection.clone();
-            assert_eq!(face.len(), 1, "{face:?}");
-            // One more tap on the selected face: the menu opens once a second tap can no longer come.
-            pen_tap(&mut h, side);
-            h.frames(2);
-            assert!(h.app.viewport.context_menu.is_none(), "not inside the double-tap window");
-            h.frames(30);
-            assert_eq!(h.app.viewport.context_menu.is_some().then(|| h.app.menu.target.clone()), Some(crate::context_menu::Target::Tap));
-            assert_eq!(h.app.session.selection, face, "the menu keeps the selection");
-            crate::context_menu::close(&mut h.app);
-            // A double-tap on the selected face: no menu, and the body joins the selection.
-            pen_tap(&mut h, side);
-            pen_tap(&mut h, side);
-            h.frames(30);
-            assert!(h.app.viewport.context_menu.is_none(), "a double-tap opens no menu");
-            assert!(h.app.session.selection.contains(&solidcraft_engine::Sel::Body { name: "Body1".into() }), "{:?}", h.app.session.selection);
-        }
     }
 
     /// A pen double-tap selects the whole body under it without a mode, and keeps what was
@@ -15150,16 +15182,40 @@ mod tests {
         }
     }
 
+    /// A new contact cannot inherit the previous contact's eligibility to click in the view.
+    #[test]
+    fn pencil_mode_review_a_new_contact_keeps_its_own_press_eligibility() {
+        use egui::{Event, TouchPhase};
+        let mut h = pencil_box();
+        let ctx = h.ctx.clone();
+        let inside = h.app.viewport.rect.unwrap().right_center() - egui::vec2(2.0, 0.0);
+        let outside = inside + egui::vec2(4.0, 0.0);
+        assert!(!h.app.viewport.rect.unwrap().contains(outside));
+        let touch = |id, phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+        let mut down = egui::RawInput { time: Some(1.0), events: vec![touch(1, TouchPhase::Start, inside)], ..Default::default() };
+        crate::pencil::filter(&mut h.app, &ctx, &mut down, &Default::default());
+        let mut handoff = egui::RawInput {
+            time: Some(1.1),
+            events: vec![touch(1, TouchPhase::End, inside), touch(2, TouchPhase::Start, outside)],
+            ..Default::default()
+        };
+        crate::pencil::filter(&mut h.app, &ctx, &mut handoff, &Default::default());
+        assert!(handoff.events.iter().any(|event| matches!(event, Event::PointerButton { pressed: true, .. })), "the first tap still clicks");
+        let mut up = egui::RawInput { time: Some(1.2), events: vec![touch(2, TouchPhase::End, inside)], ..Default::default() };
+        crate::pencil::filter(&mut h.app, &ctx, &mut up, &Default::default());
+        assert!(!up.events.iter().any(|event| matches!(event, Event::PointerButton { .. })), "the outside press must not become a viewport click");
+        assert!(h.app.viewport.fingers.double_tap.is_none());
+    }
+
     /// Safari names its mirrored pen touch; Android can leave the same touch untyped.
     fn pen_touch_drag(pencil: bool, named: bool) {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
         let mut h = pencil_box();
-        // Exclude fit and sketch-facing animations so this measures navigation only.
+        // Only the gesture may move the camera, not the setup's fit animation.
         h.app.cancel_view_animation();
         h.app.preferences.pencil_mode = pencil;
-        h.app.preferences.sketch_open_look_at = false;
         h.app.preferences.touchscreen_navigation = true;
-        let start = screen(&mut h, [5.0, 5.0, 10.0]);
+        let start = h.app.viewport.rect.unwrap().center();
         let before = h.app.cam;
         let id = egui::TouchId(7);
         let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: Some(0.5) };

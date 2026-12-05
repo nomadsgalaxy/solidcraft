@@ -829,25 +829,12 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
 /// Accent action across its container inside `button_pair`'s inset, label centred. Tokens:
 /// `form_primary, on_accent, form_button_height, font_label, control_radius, space_6/10`.
 pub fn wide_primary_button(ui: &mut Ui, label: &str) -> Response {
-    wide_button(ui, label, ButtonTone::Primary)
-}
-
-/// A secondary action across its container, the same size and inset as [`wide_primary_button`]
-/// and [`wide_secondary_and_primary`], so a footer that swaps between them keeps its height.
-pub fn wide_secondary_button(ui: &mut Ui, label: &str) -> Response {
-    wide_button(ui, label, ButtonTone::Normal)
-}
-
-fn wide_button(ui: &mut Ui, label: &str, tone: ButtonTone) -> Response {
     let t = Tokens::get();
-    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
-    if matches!(tone, ButtonTone::Primary) {
-        text = text.bold_face();
-    }
+    let text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
     let response = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
         .show(ui, |ui| {
-            let button = styled_button(ui, text.into(), tone).corner_radius(t.control_radius);
+            let button = styled_button(ui, text.bold_face().into(), ButtonTone::Primary).corner_radius(t.control_radius);
             ui.add_sized(vec2(dimension(ui.available_width()), t.form_button_height), button)
         })
         .inner;
@@ -964,7 +951,19 @@ fn compact_button_presentation(ui: &mut Ui, glyph: &str, tooltip: &str, enabled:
                     crate::icons::paint_ink(ui.painter(), icon, "chevron", ink);
                 }
             } else {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(t.font_label), ink);
+                let font = egui::FontId::proportional(t.font_label);
+                let galley = ui.painter().layout_no_wrap(glyph.into(), font.clone(), ink);
+                let bounds = galley.mesh_bounds;
+                if bounds.is_positive() && bounds.is_finite() {
+                    // CENTER_CENTER aligns the font's metrics box, but no bundled face draws the
+                    // star: a system fallback draws it, and its ink rides high inside that box
+                    // (#26755). Centre the ink itself on the button; the horizontal placement
+                    // stays as it was.
+                    let pos = egui::pos2(rect.center().x - galley.rect.width() / 2.0, rect.center().y - bounds.center().y);
+                    ui.painter().galley(pos, galley, ink);
+                } else {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, ink);
+                }
             }
             response.widget_info(|| {
                 if toggle {

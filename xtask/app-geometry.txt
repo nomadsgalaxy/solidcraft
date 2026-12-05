@@ -1272,12 +1272,12 @@ crates/ui-egui/src/move_preview.rs:MovePreview::compute normalized,triangles
 crates/ui-egui/src/move_preview.rs:draw triangles
 crates/ui-egui/src/move_preview.rs:drawn_points triangles
 crates/ui-egui/src/move_preview.rs:ghost triangles
+crates/ui-egui/src/navigation.rs:apply_orbit_with_pivot hypot
 crates/ui-egui/src/navigation.rs:device atan2,dot
 crates/ui-egui/src/navigation.rs:kept_view_middle distance
 crates/ui-egui/src/navigation.rs:navigator_home_centre distance
-crates/ui-egui/src/navigation.rs:orbit_drag_styled dot
-crates/ui-egui/src/navigation.rs:orbit_styled hypot
 crates/ui-egui/src/navigation.rs:snap_directions normalized
+crates/ui-egui/src/navigation.rs:snap_orbit_with_pivot dot
 crates/ui-egui/src/navigation.rs:snapped_axis_camera dot
 crates/ui-egui/src/navigation.rs:snapped_quarter_roll dot
 crates/ui-egui/src/navigation.rs:view_middle distance,dot
@@ -1285,7 +1285,6 @@ crates/ui-egui/src/navigation.rs:zoom_point dot
 crates/ui-egui/src/occurrence_drag.rs:to dot
 crates/ui-egui/src/pencil.rs:filter distance
 crates/ui-egui/src/pencil.rs:is_pen_release distance
-crates/ui-egui/src/pencil.rs:pen_hold_menu distance
 crates/ui-egui/src/pick_index.rs:PickIndexes::get triangles
 crates/ui-egui/src/pick_index.rs:PickIndexes::prefetch triangles
 crates/ui-egui/src/pick_index.rs:raycast raycast
@@ -1327,7 +1326,7 @@ crates/ui-egui/src/render_workspace_light.rs:length hypot
 crates/ui-egui/src/render_workspace_light.rs:preview cross
 crates/ui-egui/src/scenario.rs:Harness::view_anim dot
 crates/ui-egui/src/scenario.rs:check distance
-crates/ui-egui/src/select_other.rs:cycle_rows distance
+crates/ui-egui/src/select_other.rs:cycle_click distance
 crates/ui-egui/src/select_other.rs:hit_depth dot
 crates/ui-egui/src/select_other.rs:track_hold distance
 crates/ui-egui/src/selection.rs:BoxSel::extend distance

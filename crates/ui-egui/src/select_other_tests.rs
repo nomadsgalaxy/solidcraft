@@ -302,54 +302,6 @@ fn a_double_click_does_not_cycle() {
     assert!(curves(&h).contains(&"l1".to_string()), "{:?}", h.app.session.selection);
 }
 
-/// A tap at `at` by `source` as the web app reports it: egui's press and release beside the
-/// platform's pointer events.
-fn tap(h: &mut Harness, at: &Value, source: crate::input_sources::Source) {
-    use crate::input_sources::{Phase, PointerEvent, PointerFrame};
-    let pos = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
-    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    let stream = |phase: Phase| {
-        let mut input = PointerFrame::default();
-        input.push(PointerEvent { buttons: u16::from(phase == Phase::Down), button: Some(0), ..PointerEvent::new(source, 1, phase, pos, 0.0) });
-        input
-    };
-    h.frame_with_input(vec![egui::Event::PointerMoved(pos), button(true)], stream(Phase::Down));
-    h.frame_with_input(vec![button(false)], stream(Phase::Up));
-    h.frames(2);
-}
-
-#[test]
-fn a_pen_or_finger_tap_on_the_selection_opens_the_tap_menu_instead_of_cycling() {
-    use crate::input_sources::Source;
-    for source in [Source::Pen, Source::Touch] {
-        let (mut h, at) = two_lines();
-        tap(&mut h, &at, source);
-        assert_eq!(curves(&h), ["l1"], "{source:?}: the first tap selects");
-        h.frames(30);
-        tap(&mut h, &at, source);
-        assert_eq!(curves(&h), ["l1"], "{source:?}: the repeat tap keeps the selection");
-        assert!(h.app.viewport.context_menu.is_none(), "{source:?}: not until the double-tap window has passed");
-        h.frames(30);
-        assert_eq!(h.app.menu.target, crate::context_menu::Target::Tap, "{source:?}");
-        let menu = h.call("ui.menu", json!({}))["result"].clone();
-        let items: Vec<&str> = menu["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()).collect();
-        assert_eq!(items, ["ui.selectOther", "ui.delete"], "{source:?}");
-        // Select Other… still reaches the line underneath.
-        let r = h.call("ui.menuPick", json!({"item": "ui.selectOther"}));
-        assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(h.call("ui.selectOther", json!({"pick": 1}))["ok"], true);
-        assert_eq!(curves(&h), ["l2"], "{source:?}");
-    }
-    // A mouse still cycles.
-    let (mut h, at) = two_lines();
-    tap(&mut h, &at, Source::Mouse);
-    h.frames(30);
-    tap(&mut h, &at, Source::Mouse);
-    h.frames(30);
-    assert_eq!(curves(&h), ["l2"]);
-    assert!(h.app.viewport.context_menu.is_none());
-}
-
 #[test]
 fn the_viewport_menu_offers_select_other() {
     let (mut h, at) = two_lines();
@@ -1698,57 +1650,6 @@ fn spline_holds_leave_other_curves_and_empty_space_alone() {
         assert!(!super::insert_held_spline_point(&mut h.app, &proj, at), "{command}, selected={selected}, active={active}");
         assert_eq!(h.app.session.doc.to_json(), before);
     }
-}
-
-/// A menu waiting for the double-tap deadline must not return with an inactive view.
-#[test]
-fn a_waiting_tap_menu_does_not_return_when_its_view_is_reactivated() {
-    let (mut h, _) = two_lines();
-    let other = crate::documents::view_beside(&mut h.app, None, solidcraft_views::Edge::Right).unwrap();
-    assert!(crate::documents::view_activate(&mut h.app, 1));
-    h.frames(4);
-    let [x, y] = h.at(&json!({"sketch":[5,10]})).unwrap();
-    h.step(&json!({"click":[x,y]})).unwrap();
-    h.frames(2);
-    let selected = h.app.session.selection.clone();
-    assert!(!selected.is_empty());
-    let at = egui::pos2(x as f32, y as f32);
-    let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let now = h.ctx.input(|input| input.time);
-    assert!(super::tap_menu(&mut h.app, &projection, at, selected.first(), true, now));
-
-    assert!(crate::documents::view_activate(&mut h.app, other));
-    h.frames(30);
-    assert!(h.app.viewport.context_menu.is_none());
-    assert!(crate::documents::view_activate(&mut h.app, 1));
-    h.frames(30);
-    assert!(h.app.viewport.context_menu.is_none(), "returning to a view must not open its cancelled tap menu");
-}
-
-/// A finger starting navigation cancels a pen tap's menu before the double-tap deadline.
-#[test]
-fn a_finger_press_in_pencil_mode_cancels_the_waiting_tap_menu() {
-    let (mut h, _) = two_lines();
-    let [x, y] = h.at(&json!({"sketch":[5,10]})).unwrap();
-    h.step(&json!({"click":[x,y]})).unwrap();
-    h.frames(2);
-    let selected = h.app.session.selection.clone();
-    assert!(!selected.is_empty());
-    let at = egui::pos2(x as f32, y as f32);
-    let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let now = h.ctx.input(|input| input.time);
-    assert!(super::tap_menu(&mut h.app, &projection, at, selected.first(), true, now));
-    h.app.preferences.pencil_mode = true;
-    h.app.preferences.touchscreen_navigation = true;
-    h.frame_with(vec![egui::Event::Touch {
-        device_id: egui::TouchDeviceId(1),
-        id: egui::TouchId(1),
-        phase: egui::TouchPhase::Start,
-        pos: at,
-        force: None,
-    }]);
-    h.frames(30);
-    assert!(h.app.viewport.context_menu.is_none(), "finger navigation must not open the queued tap menu");
 }
 
 /// Screen point of a harness `ui.at` reply.

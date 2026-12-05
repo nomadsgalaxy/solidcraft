@@ -4,9 +4,8 @@
 //! the preference. Movement must reach 24 screen points; shorter taps keep selection.
 //!
 //! Regardless of Pencil mode:
-//! - a pen tap adds an item to the selection, a pen tap on a selected item opens the tap menu
-//!   (`select_other::tap_menu`), and a pen tap on empty space clears the selection
-//!   (`viewport::show`, `pen_select`);
+//! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
+//!   clears the selection (`viewport::show`, `pen_select`);
 //! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
 //!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
@@ -14,9 +13,9 @@
 //!
 //! With Pencil mode on:
 //! - a short, still finger tap in the open view clicks on lift ([`filter`]). Presses stay out
-//!   of the frame until then, so drags and holds remain navigation (touchscreen orbit, pan and
-//!   pinch read the touch events, not the press). A finger on a panel, a window, a button over
-//!   the view or the view's axes still clicks as usual;
+//!   of the frame until then; touchscreen orbit, pan and pinch read the touch events, not the
+//!   press. A finger on a panel, a window, a button over the view or the view's axes still clicks
+//!   as usual;
 //! - a finger double-tap on a planar face selects the face and starts a sketch on it, and one on
 //!   a curved face selects it and zooms to it ([`finger_double_tap`]);
 //! - a palm, one touch that lands while the pen tip is down, neither clicks nor moves the view
@@ -113,6 +112,7 @@ struct Contact {
     device: egui::TouchDeviceId,
     id: egui::TouchId,
     start: Pos2,
+    starts_in_view: bool,
     at: Pos2,
     since: f64,
     moved: bool,
@@ -154,10 +154,14 @@ pub(crate) struct Fingers {
 pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput) {
     let release = |e: &Event| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. });
     if app.pointers.hold_menu {
+        // A new press owns its release, even when both arrive in this frame.
+        if raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+            app.pointers.hold_menu = false;
+            return;
+        }
         let before = raw.events.len();
         raw.events.retain(|e| !release(e));
-        // Done once the lift is dropped, or a new press comes first (a lift lost with the focus).
-        app.pointers.hold_menu = raw.events.len() == before && !raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
+        app.pointers.hold_menu = raw.events.len() == before;
         return;
     }
     let pen_off_view = app.pointers.contacts().iter().any(|c| c.source == crate::input_sources::Source::Pen && !in_view(app, ctx, c.start));
@@ -173,7 +177,13 @@ pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut R
     });
     let (limit, slop) = ctx.options(|o| (o.input_options.max_click_duration, o.input_options.max_click_dist));
     let (Some(since), Some(at)) = (since, origin) else { return };
-    let moved = raw.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if p.distance(at) > slop));
+    let moved = raw.events.iter().any(|e| match e {
+        Event::PointerMoved(p) => {
+            solidcraft_kernel::points::point_distance([f64::from(p.x), f64::from(p.y), 0.0], [f64::from(at.x), f64::from(at.y), 0.0])
+                .map_or(true, |distance| distance.value > f64::from(slop))
+        }
+        _ => false,
+    });
     if !still || moved {
         return;
     }
@@ -291,7 +301,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                     fingers.several = true;
                 }
                 if pos.is_finite() && fingers.contacts.len() < MAX_CONTACTS && !fingers.contacts.iter().any(|c| c.device == device && c.id == id) {
-                    fingers.contacts.push(Contact { device, id, start: pos, at: pos, since: now, moved: false });
+                    fingers.contacts.push(Contact { device, id, start: pos, starts_in_view, at: pos, since: now, moved: false });
                 }
             }
             TouchPhase::Move => {
@@ -312,6 +322,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 let end = if pos.is_finite() { pos } else { c.at };
                 let tap = !taps.lost
                     && phase == TouchPhase::End
+                    && c.starts_in_view
                     && ends_in_view
                     && fingers.holding
                     && !fingers.several
@@ -440,7 +451,7 @@ fn palm(
             fingers.promoted.push(t);
         }
         if fingers.contacts.len() < MAX_CONTACTS && !fingers.contacts.iter().any(|c| c.device == d && c.id == t) {
-            fingers.contacts.push(Contact { device: d, id: t, start: at, at, since: now, moved: true });
+            fingers.contacts.push(Contact { device: d, id: t, start: at, starts_in_view: landed_in_view, at, since: now, moved: true });
         }
     }
     if fingers.promoted.len() < MAX_CONTACTS {

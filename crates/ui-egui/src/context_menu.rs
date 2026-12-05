@@ -170,8 +170,6 @@ pub enum Target {
     },
     /// The quick menu at the cursor: the commands that take the selection (#5501).
     Quick,
-    /// A pen or finger tap on the selection: a few of the viewport menu's rows.
-    Tap,
     /// The Parts Library header's Sort by button: the card orders (#23334).
     PartsLibrarySort,
     /// A projection (link) listed under its sketch.
@@ -652,21 +650,6 @@ pub fn isolate_component_item(app: &SolveApp, id: u64, bodies: &[String]) -> Opt
     Some(isolate_bodies_item(app, bodies))
 }
 
-/// Open the tap menu at `at` over the selection (`select_other::tap_menu`): no ring, and Select
-/// Other… lists what is under the tap.
-pub(crate) fn open_tap(app: &mut SolveApp, at: Pos2) {
-    app.menu.opened = Some((at, crate::tool_modifiers::Held::default()));
-    app.menu.picked = None;
-    app.menu.over_geometry = true;
-    app.menu.section_plane = None;
-    app.menu.face = None;
-    app.menu.plane = None;
-    app.menu.axis = None;
-    crate::select_other::close(app);
-    // Not open_for: a tap is not a right-click the browser could have taken.
-    open_target(app, at, Target::Tap);
-}
-
 /// The eight radial commands, clockwise from the top.
 pub fn radial_items(app: &SolveApp) -> Vec<Item> {
     let key = crate::keymap::display_for(app, "edit.repeat").unwrap_or_default();
@@ -779,16 +762,6 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::WorkspaceOptions => crate::workspace::options_items(app),
         Target::AppBar { id } => crate::app_bar_custom::items(app, id.as_deref()),
         Target::Quick => crate::quick_menu::items(app),
-        Target::Tap => {
-            let mut v = viewport_items(app);
-            v.retain(|item| {
-                matches!(
-                    item.id.as_str(),
-                    "ui.selectOther" | "ui.delete" | "ui.hide" | "ui.show" | "browser.visibility" | "ui.isolate" | "ui.isolateOccurrence"
-                )
-            });
-            v
-        }
         Target::HistoryControls => crate::timeline::transport_items(app),
         Target::Timeline2dOptions => crate::timeline_2d::option_items(app),
         Target::PartsLibrarySort => crate::parts_library::sort_items(app),
@@ -1447,6 +1420,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         {
             v.push(cmd(app, "parts.resize", "Change Part Size").with(json!({"component":component})));
         }
+        if let Some(component) = crate::dialogs_gear::selected(app) {
+            v.push(cmd(app, "gear.edit", "Edit Gear").with(json!({"component":component})));
+        }
         v.push(Item::sep());
         v.push(act("ui.clear", "Clear Selection", "close").key("Esc"));
     }
@@ -1541,6 +1517,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         if let Some(component) = crate::dialogs_part_size::component_for_bodies(app, bodies) {
             v.push(cmd(app, "parts.resize", "Change Part Size").with(json!({"component":component})));
         }
+        if let Some(component) = crate::dialogs_gear::of_bodies(app, bodies) {
+            v.push(cmd(app, "gear.edit", "Edit Gear").with(json!({"component":component})));
+        }
         v.push(Item::sep());
         if !browser {
             v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": b })));
@@ -1614,6 +1593,8 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
+        // Near the top, so its list has room beside it in a small window.
+        used_by_item(app, id),
         draw,
         rule.one(act("ui.redefineSketch", "Redefine Sketch Plane", "plane").with(json!({ "sketch": id }))),
         replace_sketch_item(app, id).on(!editing),
@@ -1641,6 +1622,18 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         items.splice(0..0, stroke_edit_items(app).into_iter().chain([Item::sep()]));
     }
     items
+}
+
+/// Used by (#20405): the features built from the sketch, one entry each, which selects it and
+/// shows it in the Browser and the History as Find in Timeline does. Off when there are none.
+fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
+    let mut item = act("ui.sketchUsedBy", "Used by", "rollback");
+    for feature in crate::timeline::sketch_users(app, sketch).into_iter().filter_map(|id| app.session.doc.feature(id)) {
+        let name = crate::i18n::tr_name(&feature.name);
+        item.children.push(act("ui.findTimeline", &name, crate::timeline::icon_of(&feature.kind)).with(json!({ "feature": feature.id })));
+    }
+    let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
+    item.off_because(none)
 }
 
 /// Replace Sketch (#11125): each other sketch of the design, whose contents can take the place
@@ -1965,6 +1958,9 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let mut v = Vec::new();
     if doc.parts.contains_key(&id) {
         v.push(cmd(app, "parts.resize", "Edit").with(json!({"component":id})));
+    }
+    if doc.gears.contains_key(&id) {
+        v.push(cmd(app, "gear.edit", "Edit Gear").with(json!({"component":id})));
     }
     // What a double-click on the row does comes first.
     let activate = act("ui.activate", "Activate", "component").with(json!({ "component": id })).on(!active);
@@ -2506,12 +2502,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // #8131: a point that curves share, or that a coincident constraint holds, alone, detaches
     // here too, not only from the badge that shows beside it while one of its curves is
     // selected. Each click detaches one curve, the last drawn, and moves its end 10 px along it
-    // so the gap shows.
+    // so the gap shows. An offset's output is passed over, as `sketch.detach_point` refuses it.
     if let ([], [point]) = (curves.as_slice(), points.as_slice())
         && let Some(pi) = ss.sketch.resolve_point(point)
         && let Some(curve) = ss.sketch.curves.iter().enumerate().rev().find_map(|(ci, c)| {
             (!ss.sketch.is_linked_curve(ci)
                 && ss.sketch.group_refusal(&c.id).is_none()
+                && !ss.sketch.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &c.id))
+                && !ss.sketch.freeform_offsets.iter().any(|o| o.output == c.id)
                 && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
             .then(|| c.id.clone())
         })
@@ -2713,6 +2711,13 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_part_size::open(app, component);
             } else {
                 app.start("parts.resize");
+            }
+        }
+        "gear.edit" => {
+            if let Some(component) = id_of(&p, "component") {
+                crate::dialogs_gear::open(app, component);
+            } else {
+                app.start("gear.edit");
             }
         }
         "ui.appBarEdit" => crate::app_bar_custom::run(app, &p),
@@ -3084,8 +3089,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::browser::redefine_sketch(app, id);
             }
         }
-        // Its entries are in its submenu.
-        "ui.replaceSketch" => {}
+        // Their entries are in their submenus.
+        "ui.replaceSketch" | "ui.sketchUsedBy" => {}
         "ui.replaceSketchFromFile" => {
             if let Some(id) = id_of(&p, "sketch") {
                 replace_sketch_from_file(app, id, at);
@@ -3813,7 +3818,7 @@ fn pick_body(sel: &Sel) -> Option<&str> {
 /// above), a face, edge or vertex of a selected body counts, whether the body is selected on its
 /// own or through an occurrence: the menu is then about the bodies, and the right-click leaves
 /// the selection alone (#5849).
-pub(crate) fn in_selection(app: &SolveApp, sel: &Sel) -> bool {
+fn in_selection(app: &SolveApp, sel: &Sel) -> bool {
     context_target_selected(&app.session.selection, sel)
         || crate::brush_3d::selected_by_sketch(app, sel)
         || pick_body(sel).is_some_and(|body| crate::selection::holds_body(&app.session, body))
@@ -3973,8 +3978,12 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
     app.set_status(tr!(app, "ui.context_menu_browser_took").to_owned(), false);
 }
 
+fn radial_active(app: &SolveApp) -> bool {
+    app.menu.radial && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app)
+}
+
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
-    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu;
+    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.wheel = None;
     app.menu.target = target;
     app.menu.opener = None;
@@ -4094,8 +4103,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::WorkspaceOptions
         | Target::NamedViews
         | Target::ViewGizmo
-        | Target::Quick
-        | Target::Tap => true,
+        | Target::Quick => true,
         Target::Body { name } => crate::open_meshing::session_world(&app.session).body(name).is_some(),
         Target::Sketch { id } | Target::ReplaceSketchFile { sketch: id, .. } => {
             doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
@@ -4164,7 +4172,7 @@ pub fn describe(app: &SolveApp) -> Value {
     let Some(at) = app.viewport.context_menu else {
         return json!({ "open": false, "pending": app.menu.pending.is_some() });
     };
-    let mut radial = if app.menu.radial { radial_items(app) } else { Vec::new() };
+    let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
     let mut rows = items(app, &app.menu.target);
     show_current_keys(app, &mut rows);
@@ -4213,7 +4221,7 @@ pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
 pub fn pick(app: &mut SolveApp, key: &str) -> Result<Value, String> {
     let Some(at) = app.viewport.context_menu else { return Err("no menu is open".into()) };
     let target = app.menu.target.clone();
-    let mut all = if app.menu.radial { radial_items(app) } else { Vec::new() };
+    let mut all = if radial_active(app) { radial_items(app) } else { Vec::new() };
     all.extend(entries(app, &target));
     let item =
         all.into_iter().find(|i| !i.is_sep() && !i.is_heading() && (i.id == key || i.label == key)).ok_or_else(|| format!("no menu item `{key}`"))?;
@@ -4254,7 +4262,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         match target {
             Target::Viewport if pen && app.preferences.pen_wheel => crate::pen_wheel::open(app, at, held, false),
             Target::Viewport => open(app, at, held),
-            Target::Tap => open_tap(app, at),
             target => open_for(app, at, target),
         }
     }
@@ -4287,6 +4294,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// Draw the open menu in `ctx`'s window and act on its picks and on clicks outside it.
 fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(at) = app.viewport.context_menu else { return };
+    if !app.preferences.radial_context_menu || crate::mouse_gesture::active(app) {
+        app.menu.radial = false;
+    }
     let target = app.menu.target.clone();
     let mut list = items(app, &target);
     show_current_keys(app, &mut list);
@@ -5188,6 +5198,40 @@ mod tests {
         assert!((moved.x - 25.0).abs() < 1e-6 && moved.y > 5.0, "along the line, toward its other end: {moved:?}");
     }
 
+    /// #8131: `sketch.detach_point` refuses an offset's output, so the corner two offset lines
+    /// share offers no Detach Sketch Point, while the corner of the lines they follow still does.
+    #[test]
+    fn offset_corner_context_menu_offers_no_detach() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
+        let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let offset = h.app.run("sketch.offset", json!({"curves":lines,"distance":3,"chain":true})).unwrap();
+        let outputs: Vec<String> = offset["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let sid = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let ids = |line: &str| sk.curves[sk.curve_index(line).unwrap()].kind.point_ids();
+        let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
+        let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
+        let corner = sk.point(corner).unwrap();
+        assert!((corner.x - 25.0).hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+
+        h.step(&json!({"click":{"world":[corner.x,corner.y,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        assert!(items(&h.app, &Target::Viewport).iter().all(|item| item.id != "sketch.detach_point"), "an offset corner");
+        close(&mut h.app);
+
+        h.step(&json!({"click":{"world":[25,5,0]},"button":"right"})).unwrap();
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|item| item.id == "sketch.detach_point").expect("the lines' own corner still offers it");
+        assert_eq!(item.params.as_ref().and_then(|p| p["curve"].as_str()), Some(lines[1].as_str()));
+    }
+
     #[test]
     fn transform_face_menu_accepts_a_single_curved_or_planar_face() {
         let mut h = crate::scenario::Harness::new();
@@ -5449,6 +5493,61 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(app.viewport.context_menu.is_none());
+    }
+
+    /// #25764: pressing a SpaceMouse Compact side button mapped to Fit/Home with radial menus
+    /// disabled must only run the mapped view action and never open a radial or context menu, even
+    /// if an emulated Secondary click arrives alongside it.
+    #[test]
+    fn spacemouse_side_button_with_radial_disabled_runs_action_without_opening_menu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.settle();
+        assert!(!h.app.preferences.radial_context_menu, "radial context menu stays off by default");
+
+        let device = "hid 256f:c635";
+        h.app.space_mouse.device = Some(device.into());
+        h.app.preferences.space_mouse_buttons.insert(
+            device.into(),
+            [(1, crate::space_mouse::ButtonJob::View("fit".into())), (2, crate::space_mouse::ButtonJob::View("home".into()))].into(),
+        );
+        let point = h.at(&json!({"world":[0,0,0]})).unwrap();
+        let pos = pos2(point[0] as f32, point[1] as f32);
+
+        for (mask, label) in [(0b01, "Button 1 Fit"), (0b10, "Button 2 Home")] {
+            h.app.cam.distance = 500.0;
+            let before = h.app.cam;
+            let now = h.ctx.input(|i| i.time) + 1.0;
+            let mut raw = egui::RawInput {
+                focused: true,
+                time: Some(now),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE },
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE },
+                ],
+                ..Default::default()
+            };
+            let seen = crate::space_mouse::Buttons {
+                device: Some(device.into()),
+                down: crate::space_mouse::ButtonSet::from_mask(mask),
+                taps: crate::space_mouse::ButtonSet::from_mask(mask),
+                ..Default::default()
+            };
+            crate::space_mouse::buttons_hook(&mut h.app, &h.ctx, seen, &mut raw);
+            h.frame_with(raw.events);
+            assert_ne!(h.app.cam, before, "{label} changed the camera");
+            assert!(h.app.viewport.context_menu.is_none(), "{label} must not open a context menu");
+            assert!(!h.app.menu.radial, "{label} must keep radial menu off");
+        }
+
+        // Even if `radial` was somehow latched while the preference is off, `open_target` / `describe` keep it off.
+        h.app.menu.radial = true;
+        open_for(&mut h.app, pos, Target::Viewport);
+        assert!(!h.app.menu.radial);
+        assert!(describe(&h.app)["radial"].as_array().unwrap().is_empty());
     }
 
     #[test]
