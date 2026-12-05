@@ -1357,10 +1357,10 @@ fn short_sketch_options_paints_and_scrolls_inside_the_viewport() {
             }
             let look = crate::scenario::handle_at("sketch_palette:look_at").unwrap();
             assert!(viewport.contains(look), "footer must be reachable: {style:?}, height={height}, {look:?}");
-            let cancel = crate::scenario::handle_at("sketch_palette:cancel").unwrap();
-            assert!(viewport.contains(cancel));
-            h.call("ui.click", json!({"x":cancel.x,"y":cancel.y}));
-            assert!(h.app.session.active_sketch.is_none(), "Cancel Sketch must work after scrolling");
+            let finish = crate::scenario::handle_at("sketch_palette:finish").unwrap();
+            assert!(viewport.contains(finish));
+            h.call("ui.click", json!({"x":finish.x,"y":finish.y}));
+            assert!(h.app.session.active_sketch.is_none(), "Finish Sketch must work after scrolling");
         }
     }
 }

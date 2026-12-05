@@ -3000,7 +3000,7 @@ mod tests {
         expect(&mut h, &top, "New Sketch on XY");
         assert_eq!(h.app.ui.tab, "SKETCH");
         h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
-        h.step(&json!({"click": {"handle": "button:sketch.finish"}})).unwrap();
+        h.step(&json!({"click": {"handle": "sketch_palette:finish"}})).unwrap();
         expect(&mut h, &json!({"sketching": false, "errors": 0}), "Finish");
         expect(&mut h, &top, "Finish leaves the view where it is");
         assert_eq!(h.app.ui.tab, "MODEL");
@@ -3045,7 +3045,7 @@ mod tests {
             assert!(h.app.session.active_sketch.is_some(), "{key}");
             assert_eq!(h.app.ui.tab, "SKETCH", "{key}");
         }
-        h.step(&json!({"click": {"handle": "button:sketch.finish"}})).unwrap();
+        h.step(&json!({"click": {"handle": "sketch_palette:finish"}})).unwrap();
         h.frames(2);
         h.step(&json!({"key": "Z", "cmd": true})).unwrap();
         h.frames(2);
@@ -3443,7 +3443,7 @@ mod tests {
             h.frames(2);
             assert!(painted(&h, &hint), "owner paints its actual tool guidance: {command}");
             assert!(h.app.viewport.palette_rect.is_some(), "the owner exposes its actual Sketch palette");
-            assert!(painted(&h, tr!(h.app, "cmd.sketch_cancel")));
+            assert!(painted(&h, "Finish Sketch"));
             for away in [other, render, sheet] {
                 crate::documents::focus_view(&mut h.app, away);
                 if away == sheet {
@@ -3455,7 +3455,7 @@ mod tests {
                 assert!(!tool_receives_input(&h.app));
                 assert!(!painted(&h, &hint), "a suspended tool gives no click instructions in another Model/Render/Sheet view");
                 assert!(h.app.viewport.palette_rect.is_none(), "the Model Sketch palette cannot follow focus into another view");
-                assert!(!painted(&h, tr!(h.app, "cmd.sketch_cancel")));
+                assert!(!painted(&h, "Finish Sketch"));
                 if away == sheet {
                     assert!(crate::drawing_workspace::inspector_visible(&h.app));
                     assert!(painted(&h, tr!(h.app, "cmd.drawing_sheet_set")), "the focused Sheet's property inspector paints instead");
@@ -3471,7 +3471,7 @@ mod tests {
                 assert!(tool_receives_input(&h.app));
                 assert!(painted(&h, &hint), "returning to the owner resumes guidance");
                 assert!(h.app.viewport.palette_rect.is_some());
-                assert!(painted(&h, tr!(h.app, "cmd.sketch_cancel")));
+                assert!(painted(&h, "Finish Sketch"));
             }
         }
         crate::documents::focus_view(&mut h.app, render);
