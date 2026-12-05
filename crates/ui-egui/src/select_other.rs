@@ -1159,7 +1159,10 @@ pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, 
 /// changed selection drops it, so a double-tap still does its own thing.
 pub fn tap_menu_due(app: &mut SolveApp, ctx: &egui::Context) {
     let Some((at, when, selection)) = app.viewport.select_other.tap.as_ref() else { return };
-    if ctx.input(|i| i.pointer.any_pressed()) || *selection != app.session.selection {
+    if ctx.input(|i| {
+        i.pointer.any_pressed() || i.events.iter().any(|event| matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start, .. }))
+    }) || *selection != app.session.selection
+    {
         app.viewport.select_other.tap = None;
         return;
     }

@@ -46,9 +46,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
     // along so a profile can deploy the common setup (#25189); 115 -> 117 because
     // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences.
+    // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     assert_eq!(
         keys.len(),
-        117,
+        119,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
