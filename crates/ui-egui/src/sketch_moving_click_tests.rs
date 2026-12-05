@@ -717,7 +717,7 @@ fn a_lost_pen_press_after_typing_never_replays_a_click() {
                 h.frame_with_input(Vec::new(), lost);
             }
             assert!(!h.ctx.input(|i| i.pointer.primary_down()), "a lost deferred pen press never reaches egui");
-            assert!(h.app.pen_release.is_none());
+            assert!(h.app.pen.pen_release.is_none());
             h.frames(2);
             assert!(h.app.tool.as_ref().unwrap().pts.is_empty(), "a lost deferred pen tap leaves no draft point");
             assert!(h.app.viewport.pen_line_stroke.is_none());
