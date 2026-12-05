@@ -5531,6 +5531,7 @@ impl SolveApp {
     /// readable in [`Self::pointers`] for navigation and tools. The web app calls this before each
     /// frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
@@ -5564,6 +5565,7 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
@@ -5614,6 +5616,7 @@ impl SolveApp {
     /// The frame's pen and taps, then the usual hook: Pencil mode keeps a finger in the view from clicking there and the pen's touches out of
     /// the frame, and a bare tip's press gets more room to wobble.
     fn input_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut taps: pencil::PlatformTaps, mut pen: pen::PenFrame) {
+        select_other::area_chip_input(self, raw);
         pen.sanitize();
         taps.lost |= pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
         self.touch_trace = pen::touch_starts(&raw.events);
@@ -5659,6 +5662,7 @@ impl SolveApp {
     }
 
     fn input_hook(&mut self, raw: &mut egui::RawInput, pen: pen::PenFrame) {
+        select_other::area_chip_input(self, raw);
         self.last_input = pen::input_kind(&pen, &raw.events).unwrap_or(self.last_input);
         self.pen = pen;
         self.viewport.pen_line_press = None;
