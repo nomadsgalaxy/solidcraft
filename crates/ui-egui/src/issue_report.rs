@@ -3120,7 +3120,8 @@ mod tests {
     /// Frames until `done` says stop, collecting the addresses opened in the browser.
     fn frames_until(app: &mut SolveApp, ctx: &egui::Context, mut done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
         let mut opened = Vec::new();
-        for _ in 0..400 {
+        let began = std::time::Instant::now();
+        while began.elapsed() < std::time::Duration::from_secs(10) {
             let mut out = ctx.run_ui(Default::default(), |ui| tickets::tick(app, ui.ctx()));
             // No painter takes the font atlas: drop it on purpose (egui asserts otherwise).
             out.textures_delta.clear();
@@ -3131,6 +3132,8 @@ mod tests {
             if done(app) {
                 break;
             }
+            // Sending runs on a worker; UI frames alone do not give it time to finish.
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         opened
     }
