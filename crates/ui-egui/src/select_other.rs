@@ -255,6 +255,8 @@ pub struct State {
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
+    /// A spline insertion consumed this pen or finger press until it lifts.
+    held_spline_point: bool,
     cycle: Option<Cycle>,
 
 }
@@ -1131,10 +1133,11 @@ pub fn track_hold(
             app.viewport.select_other.hold = None;
         } else if now - t0 >= HOLD_SECS {
             app.viewport.select_other.hold = None;
-            if insert_held_spline_point(app, proj, p0) {
-                opened = true;
-            } else if by == By::Mouse {
+            if by == By::Mouse {
                 opened = open_with(app, proj, p0, held);
+            } else if insert_held_spline_point(app, proj, p0) {
+                opened = true;
+                app.viewport.select_other.held_spline_point = true;
             } else {
                 app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
             }
@@ -1165,14 +1168,14 @@ pub fn track_hold(
     }
     if !down {
         let s = &mut app.viewport.select_other;
-        (s.held, s.armed, s.area) = (false, None, false);
+        (s.held, s.armed, s.area, s.held_spline_point) = (false, None, false, false);
     }
     (consumed || opened || app.viewport.select_other.held, area)
 }
 
 /// An armed hold owns one pointer's motion; a second finger can still start navigation.
 pub(crate) fn holding(app: &SolveApp) -> bool {
-    app.viewport.select_other.armed.is_some()
+    app.viewport.select_other.armed.is_some() || app.viewport.select_other.held_spline_point
 }
 
 /// The popup belongs to the focused modeling view. Other views have their own canvas feedback.

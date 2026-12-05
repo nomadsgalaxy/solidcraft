@@ -1584,12 +1584,25 @@ fn spline_holds_add_one_fit_point_only_for_pen_and_finger_and_undo_restores_it()
             PointerFrame { events: vec![down], ..Default::default() },
         );
         h.frames(60);
+        if source != Source::Mouse {
+            assert!(super::holding(&h.app), "the inserted point owns the press until release");
+            for pressed in [true, false] {
+                h.frame_with(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            assert!(h.app.viewport.context_menu.is_none(), "a synthetic right-click cannot take the hold");
+        }
         let mut up = PointerEvent::new(source, 1, Phase::Up, pos, 1.0);
         up.button = Some(0);
         h.frame_with_input(
             vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
             PointerFrame { events: vec![up], ..Default::default() },
         );
+        assert!(!super::holding(&h.app), "release gives up ownership");
         if source == Source::Mouse {
             assert!(super::is_open(&h.app));
             assert_eq!(h.app.session.doc.to_json(), before);
