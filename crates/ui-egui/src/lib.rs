@@ -1235,6 +1235,7 @@ pub struct SolveApp {
     pub(crate) pen_buttons: pen_buttons::State,
     /// The pen-tip release of a held click.
     held_pen_release: Option<egui::Pos2>,
+    held_pen_line_press: Option<egui::Pos2>,
     /// What the app was last used with ([`SolveApp::last_input`]).
     last_input: pen::InputKind,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
@@ -1590,6 +1591,7 @@ impl SolveApp {
             pen: pen::PenFrame::default(),
             pen_buttons: pen_buttons::State::default(),
             held_pen_release: None,
+            held_pen_line_press: None,
             last_input: pen::InputKind::default(),
             tip_pressing: None,
             click_dist_before_pen: None,
@@ -5581,7 +5583,7 @@ impl SolveApp {
         let (mut taps, pen) = self.pen_mapper.frame(&mut self.pointers, input, &raw.events);
         taps.lost |= pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
         pencil::pen_hold_menu(self, ctx, raw);
-        self.input_hook(raw, pen);
+        self.input_hook_with_press(raw, pen, taps.pen_press.filter(|_| !taps.lost), taps.lost);
         self.pen_line_input(&taps);
     }
 
@@ -5596,11 +5598,14 @@ impl SolveApp {
 
     /// A lost stroke is discarded before painting: its owning tile may be hidden.
     fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
-        self.viewport.pen_line_press = taps.pen_press.filter(|_| !taps.lost);
+        if taps.lost {
+            self.viewport.pen_line_press = None;
+            self.held_pen_line_press = None;
+        }
         self.viewport.pen_line_lost = taps.lost && self.viewport.pen_line_stroke.is_some();
         if self.viewport.pen_line_lost {
             self.pen.pen_release = None;
-            if let Some((_, previous)) = self.viewport.pen_line_stroke.take()
+            if let Some((_, _, previous)) = self.viewport.pen_line_stroke.take()
                 && self.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && t.pts.len() == 1)
             {
                 self.tool = Some(previous);
@@ -5633,7 +5638,7 @@ impl SolveApp {
         pencil::filter(self, ctx, raw, &taps);
         pencil::pen_hold_menu(self, ctx, raw);
         self.log_touch_stage("after the pen's touches left", &raw.events, ctx);
-        self.input_hook(raw, pen);
+        self.input_hook_with_press(raw, pen, taps.pen_press.filter(|_| !taps.lost), taps.lost);
         self.pen_line_input(&taps);
         self.log_touch_stage("after the app's input hook", &raw.events, ctx);
     }
@@ -5671,10 +5676,18 @@ impl SolveApp {
     }
 
     fn input_hook(&mut self, raw: &mut egui::RawInput, pen: pen::PenFrame) {
+        self.input_hook_with_press(raw, pen, None, false);
+    }
+
+    fn input_hook_with_press(&mut self, raw: &mut egui::RawInput, pen: pen::PenFrame, press: Option<egui::Pos2>, lost: bool) {
+        if lost && self.held_pen_line_press.take().is_some() {
+            self.held_click.retain(|event| !matches!(event, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::Touch { .. }));
+            self.held_pen_release = None;
+        }
         select_other::area_chip_input(self, raw);
         self.last_input = pen::input_kind(&pen, &raw.events).unwrap_or(self.last_input);
         self.pen = pen;
-        self.viewport.pen_line_press = None;
+        self.viewport.pen_line_press = press;
         self.viewport.pen_line_lost = false;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
@@ -5699,6 +5712,7 @@ impl SolveApp {
             events.append(&mut raw.events);
             raw.events = events;
             self.pen.pen_release = self.pen.pen_release.or(self.held_pen_release.take());
+            self.viewport.pen_line_press = self.viewport.pen_line_press.or(self.held_pen_line_press.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
         if let Some(i) = button
@@ -5706,6 +5720,7 @@ impl SolveApp {
         {
             self.held_click = raw.events.split_off(i);
             self.held_pen_release = self.pen.pen_release.take();
+            self.held_pen_line_press = self.viewport.pen_line_press.take();
         }
     }
 

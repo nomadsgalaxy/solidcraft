@@ -223,8 +223,8 @@ pub struct ViewportState {
     pub(crate) pen_line_wiggle: crate::sketch_line_arc::PenWiggle,
     /// A lost stroke's release is ignored in this frame, including after its draft is discarded.
     pub(crate) pen_line_lost: bool,
-    /// A pen stroke keeps the prior tool until it moves, so a tap still ends a chain.
-    pub(crate) pen_line_stroke: Option<(Option<u64>, crate::tools::Tool)>,
+    /// The owner, tool before a tap, and tool to restore if the unfinished stroke is cancelled.
+    pub(crate) pen_line_stroke: Option<(Option<u64>, crate::tools::Tool, crate::tools::Tool)>,
     /// A Trim drag is drawing its path (`sketch_tools::trim_drag_*`).
     pub(crate) trim_drag: bool,
     /// Per-body boxes of one world state, held (not just its address, which a later state can
@@ -10812,7 +10812,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         crate::tools::on_hover(app, &proj, from, mods.shift);
         crate::tools::on_click(app, &proj, from, mods.shift);
-        app.viewport.pen_line_stroke = Some((app.viewport.tile, previous));
+        app.viewport.pen_line_stroke = Some((app.viewport.tile, previous.clone(), previous));
         app.viewport.pen_line_press = None;
     }
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
@@ -10833,23 +10833,25 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         let start = sketch_point_at(app, &proj, p);
         let continues = previous.pts.last().zip(start.as_ref()).is_some_and(|(last, start)| last.0 == start.0);
+        let mut cancelled = previous.clone();
         if !continues {
             if !previous.pts.is_empty() {
                 crate::tools::finish(app);
             }
+            cancelled = app.tool.as_ref().unwrap_or(&previous).clone();
             crate::tools::on_hover(app, &proj, p, mods.shift);
             crate::tools::on_click(app, &proj, p, mods.shift);
         }
         app.viewport.pen_line_wiggle = Default::default();
-        app.viewport.pen_line_stroke = Some((app.viewport.tile, previous));
+        app.viewport.pen_line_stroke = Some((app.viewport.tile, previous, cancelled));
     }
     let mut pen_line_handled =
-        app.viewport.pen_line_lost || app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _)| *view == app.viewport.tile);
+        app.viewport.pen_line_lost || app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _, _)| *view == app.viewport.tile);
     if pen_line_handled && !app.viewport.pen_line_lost && !held && primary_nav.is_none() && mode.is_none() {
         crate::sketch_line_arc::follow_pen(app);
     }
     if pen_line_handled
-        && let Some((view, previous)) = app.viewport.pen_line_stroke.take()
+        && let Some((view, previous, cancelled)) = app.viewport.pen_line_stroke.take()
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t))
     {
         let at =
@@ -10857,10 +10859,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
             // Esc cleared the draft while the tip was down: consume the rest of this contact.
             if primary_down {
-                app.viewport.pen_line_stroke = Some((view, previous));
+                app.viewport.pen_line_stroke = Some((view, previous, cancelled));
             }
         } else if held || primary_nav.is_some() || mode.is_some() {
-            app.tool = Some(previous);
+            app.tool = Some(cancelled);
         } else if !primary_down {
             if let Some(p) = at.filter(|p| crate::pencil::is_pen_release(app.pen.pen_release, *p)) {
                 // A deliberate shake draws even when the contact stays inside the pen tap allowance.
@@ -10873,13 +10875,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             } else {
                 // Lost contact or a lift outside the view cancels the preview.
-                app.tool = Some(previous);
+                app.tool = Some(cancelled);
             }
         } else {
             if let Some(p) = at {
                 crate::tools::on_hover(app, &proj, p, mods.shift);
             }
-            app.viewport.pen_line_stroke = Some((view, previous));
+            app.viewport.pen_line_stroke = Some((view, previous, cancelled));
         }
     }
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
