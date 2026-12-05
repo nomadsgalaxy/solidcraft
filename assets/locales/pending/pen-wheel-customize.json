@@ -54,5 +54,38 @@
     "prefs.pen.wheel_selection": "来自选择内容",
     "prefs.pen.wheel_slot": "位置 {number}",
     "prefs.pen.wheel_up": "上移"
+  },
+  "ca": {
+    "prefs.pen.wheel_slot": "Posició {number}"
+  },
+  "cs": {
+    "prefs.pen.wheel_slot": "Pozice {number}"
+  },
+  "da": {
+    "prefs.pen.wheel_slot": "Plads {number}"
+  },
+  "es": {
+    "prefs.pen.wheel_slot": "Posición {number}"
+  },
+  "fr": {
+    "prefs.pen.wheel_slot": "Emplacement {number}"
+  },
+  "it": {
+    "prefs.pen.wheel_slot": "Posizione {number}"
+  },
+  "ka": {
+    "prefs.pen.wheel_slot": "პოზიცია {number}"
+  },
+  "lv": {
+    "prefs.pen.wheel_slot": "Vieta {number}"
+  },
+  "pl": {
+    "prefs.pen.wheel_slot": "Pozycja {number}"
+  },
+  "ru": {
+    "prefs.pen.wheel_slot": "Позиция {number}"
+  },
+  "uk": {
+    "prefs.pen.wheel_slot": "Позиція {number}"
   }
 }
