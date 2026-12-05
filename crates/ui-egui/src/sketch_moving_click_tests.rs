@@ -617,6 +617,7 @@ fn a_lost_pen_contact_in_a_hidden_tile_does_not_capture_the_next_mouse_click() {
         let events = vec![Event::WindowFocused(false), Event::PointerGone];
         if native {
             h.app.raw_input_hook_with_pointers(
+                &h.ctx,
                 &mut egui::RawInput::default(),
                 crate::input_sources::PointerFrame { lost: true, ..Default::default() },
             );
