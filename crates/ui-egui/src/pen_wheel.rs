@@ -93,14 +93,15 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
     }
     if context == Context::SketchTool {
         let mut rows = vec![
+            Item::heading(tr!(app, "ui.ribbon_exit")),
             Item::action("ui.penWheelDone", tr!(app, "ui.dialog_done"), "finish"),
             Item::action("ui.penWheelCancel", tr!(app, "ui.cancel"), "close"),
         ];
         if let Some((family, _)) = crate::sketch_palette::active_feature(app) {
             let options =
                 crate::toolbar::command_items(app, &family.commands.iter().filter_map(|id| solidcraft_engine::find_command(id)).collect::<Vec<_>>());
-            rows.extend(options.clone());
-            rows.push(Item::submenu(&format!("pen_options:{}", family.label), app.tr_label(family.label), "dots", options));
+            rows.push(Item::heading(app.tr_label(family.label)));
+            rows.extend(options);
         }
         return rows;
     }
@@ -152,7 +153,7 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
 
 /// Keep More's category ring on the toolbar groups rather than duplicating root shortcuts.
 pub(crate) fn context_categories(context: Context, list: &[Item]) -> Vec<Item> {
-    if matches!(context, Context::Sketch | Context::SketchTool | Context::Assembly | Context::Drawing) {
+    if matches!(context, Context::Sketch | Context::Assembly | Context::Drawing) {
         list.iter().filter(|item| !item.children.is_empty()).cloned().collect()
     } else {
         categories(list)
@@ -568,16 +569,18 @@ mod tests {
         app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
         app.tool = crate::tools::Tool::for_command("sketch.circle.center");
         let list = context_items(&app, context(&app), &[]);
-        assert_eq!(list[0].id, "ui.penWheelDone");
-        assert_eq!(list[1].id, "ui.penWheelCancel");
+        let root = wedges(&list, "More");
+        assert_eq!(root[0].id, "ui.penWheelDone");
+        assert_eq!(root[1].id, "ui.penWheelCancel");
         let (family, _) = crate::sketch_palette::active_feature(&app).unwrap();
-        assert_eq!(list[2..2 + family.commands.len()].iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), family.commands);
-        assert!(list.iter().all(|item| item.enabled));
+        assert_eq!(root[2..2 + family.commands.len()].iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), family.commands);
+        assert!(root.iter().all(|item| item.enabled));
         let groups = context_categories(Context::SketchTool, &list);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].label, app.tr_label(family.label));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["ui.penWheelDone", "ui.penWheelCancel"]);
+        assert_eq!(groups[1].label, app.tr_label(family.label));
         app.tool = crate::tools::Tool::for_command("sketch.ellipse");
-        assert_eq!(context_items(&app, context(&app), &[]).len(), 2);
+        assert_eq!(wedges(&context_items(&app, context(&app), &[]), "More").len(), 2);
     }
 
     #[test]
