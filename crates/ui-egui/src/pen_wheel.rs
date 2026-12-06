@@ -558,13 +558,16 @@ mod tests {
     fn menu_description_reports_pen_context_tools_and_keeps_the_mouse_menu() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
-        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        crate::context_menu::open_for(&mut app, pos2(640.0, 360.0), crate::context_menu::Target::Viewport);
+        let classic = crate::context_menu::describe(&app);
+        assert!(!classic["items"].as_array().unwrap().iter().any(|item| item["id"] == "pen_group:SKETCH:CREATE"));
         app.menu.wheel = Some(Wheel::default());
         let wheel = crate::context_menu::describe(&app);
         assert!(wheel["items"].as_array().unwrap().iter().any(|item| item["id"] == "sketch.line"));
+        assert!(wheel["items"].as_array().unwrap().iter().any(|item| item["id"] == "pen_group:SKETCH:CREATE"));
         app.menu.wheel = None;
         let mouse = crate::context_menu::describe(&app);
-        assert!(!mouse["items"].as_array().unwrap().iter().any(|item| item["id"] == "sketch.line"));
+        assert_eq!(mouse["items"], classic["items"]);
     }
 
     #[test]
