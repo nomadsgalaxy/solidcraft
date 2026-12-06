@@ -96,7 +96,15 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut context = ui.data_mut(|data| data.get_temp::<Context>(picker).unwrap_or_else(|| crate::pen_wheel::context(app)));
     let names = Context::ALL.map(|context| context.label(app).to_string());
     let mut selected = Context::ALL.iter().position(|value| *value == context).unwrap_or_default();
-    ui_kit::choice_row(ui, tr!(app, "pen.wheel.context"), "pen_wheel_context", &mut selected, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        ui_kit::choice_row(
+            ui,
+            tr!(app, "pen.wheel.context"),
+            "pen_wheel_context",
+            &mut selected,
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    });
     context = Context::ALL.get(selected).copied().unwrap_or_default();
     ui.data_mut(|data| data.insert_temp(picker, context));
     let (_, jobs) = button_job_entries(app, false);
