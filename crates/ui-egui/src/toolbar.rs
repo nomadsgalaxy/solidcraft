@@ -2640,7 +2640,7 @@ impl RowData {
 }
 
 /// Command definitions are shared by ribbon menus, family variants and overflow.
-fn command_items(app: &SolveApp, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
+pub(crate) fn command_items(app: &SolveApp, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
     commands
         .iter()
         .map(|command| {
@@ -2686,7 +2686,7 @@ fn sketch_chamfer_item(app: &SolveApp, commands: &[&'static solidcraft_engine::C
     Some(item)
 }
 
-fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
+pub(crate) fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
     if panel == "SELECT" {
         return selection_filter_items(app);
     }

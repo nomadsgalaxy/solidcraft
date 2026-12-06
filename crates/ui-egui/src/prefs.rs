@@ -4432,6 +4432,10 @@ fn theme_file(app: &SolveApp, id: &str, system_dark: bool) -> serde_json::Value 
 /// calibration that can't be used as it is (a hand edit) is dropped, so the device is read as it
 /// reports rather than spinning the view.
 pub fn migrate(mut p: Prefs) -> Prefs {
+    if p.pen_wheel_slots.iter().any(Option::is_some) {
+        p.pen_wheel_contexts.entry(crate::pen_wheel::Context::PartSelection).or_insert_with(|| p.pen_wheel_slots.clone());
+        p.pen_wheel_slots = Default::default();
+    }
     migrate_gruvbox(&mut p);
     // Onyx's accent was a choice of three names and its muted/vibrant option is gone: keep the accent as its swatch position.
     if let Some(onyx) = p.theme_options.get_mut("onyx") {

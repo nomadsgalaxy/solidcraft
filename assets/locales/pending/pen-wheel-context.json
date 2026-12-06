@@ -1,0 +1,90 @@
+{
+  "en": {
+    "pen.wheel.assembly": "Assembly",
+    "pen.wheel.context": "Context",
+    "pen.wheel.drawing": "Drawing",
+    "pen.wheel.from_context": "From the context",
+    "pen.wheel.part": "Part",
+    "pen.wheel.part_empty": "Part with nothing selected",
+    "pen.wheel.part_selection": "Part with selection",
+    "pen.wheel.sketch": "Sketch",
+    "pen.wheel.sketch_tool": "Sketch tool"
+  },
+  "ar": {
+    "pen.wheel.assembly": "تجميع",
+    "pen.wheel.context": "السياق",
+    "pen.wheel.drawing": "رسم هندسي",
+    "pen.wheel.from_context": "من السياق",
+    "pen.wheel.part": "جزء",
+    "pen.wheel.part_empty": "جزء بدون تحديد",
+    "pen.wheel.part_selection": "جزء مع تحديد",
+    "pen.wheel.sketch": "رسم تخطيطي",
+    "pen.wheel.sketch_tool": "أداة الرسم"
+  },
+  "de": {
+    "pen.wheel.assembly": "Baugruppe",
+    "pen.wheel.context": "Kontext",
+    "pen.wheel.drawing": "Zeichnung",
+    "pen.wheel.from_context": "Aus dem Kontext",
+    "pen.wheel.part": "Bauteil",
+    "pen.wheel.part_empty": "Bauteil ohne Auswahl",
+    "pen.wheel.part_selection": "Bauteil mit Auswahl",
+    "pen.wheel.sketch": "Skizze",
+    "pen.wheel.sketch_tool": "Skizzenwerkzeug"
+  },
+  "he": {
+    "pen.wheel.assembly": "הרכבה",
+    "pen.wheel.context": "הקשר",
+    "pen.wheel.drawing": "שרטוט",
+    "pen.wheel.from_context": "לפי ההקשר",
+    "pen.wheel.part": "חלק",
+    "pen.wheel.part_empty": "חלק ללא בחירה",
+    "pen.wheel.part_selection": "חלק עם בחירה",
+    "pen.wheel.sketch": "סקיצה",
+    "pen.wheel.sketch_tool": "כלי סקיצה"
+  },
+  "ja": {
+    "pen.wheel.assembly": "アセンブリ",
+    "pen.wheel.context": "コンテキスト",
+    "pen.wheel.drawing": "図面",
+    "pen.wheel.from_context": "コンテキストに従う",
+    "pen.wheel.part": "パーツ",
+    "pen.wheel.part_empty": "パーツ（選択なし）",
+    "pen.wheel.part_selection": "パーツ（選択あり）",
+    "pen.wheel.sketch": "スケッチ",
+    "pen.wheel.sketch_tool": "スケッチツール"
+  },
+  "ko": {
+    "pen.wheel.assembly": "조립품",
+    "pen.wheel.context": "작업 상황",
+    "pen.wheel.drawing": "도면",
+    "pen.wheel.from_context": "작업 상황에 따라",
+    "pen.wheel.part": "부품",
+    "pen.wheel.part_empty": "선택 항목이 없는 부품",
+    "pen.wheel.part_selection": "선택 항목이 있는 부품",
+    "pen.wheel.sketch": "스케치",
+    "pen.wheel.sketch_tool": "스케치 도구"
+  },
+  "vi": {
+    "pen.wheel.assembly": "Lắp ráp",
+    "pen.wheel.context": "Ngữ cảnh",
+    "pen.wheel.drawing": "Bản vẽ",
+    "pen.wheel.from_context": "Theo ngữ cảnh",
+    "pen.wheel.part": "Chi tiết",
+    "pen.wheel.part_empty": "Chi tiết chưa chọn gì",
+    "pen.wheel.part_selection": "Chi tiết có lựa chọn",
+    "pen.wheel.sketch": "Phác thảo",
+    "pen.wheel.sketch_tool": "Công cụ phác thảo"
+  },
+  "zh": {
+    "pen.wheel.assembly": "装配",
+    "pen.wheel.context": "上下文",
+    "pen.wheel.drawing": "工程图",
+    "pen.wheel.from_context": "根据上下文",
+    "pen.wheel.part": "零件",
+    "pen.wheel.part_empty": "零件（未选择）",
+    "pen.wheel.part_selection": "零件（已选择）",
+    "pen.wheel.sketch": "草图",
+    "pen.wheel.sketch_tool": "草图工具"
+  }
+}
