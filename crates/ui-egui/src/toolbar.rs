@@ -53,6 +53,18 @@ pub(crate) fn panel_shown(app: &SolveApp, tab: &str, panel: &str) -> bool {
     }
 }
 
+/// A creation family's promoted button follows the remembered variant; explicit variants stay exact.
+pub(crate) fn promoted_command(
+    app: &SolveApp,
+    tab: &str,
+    panel: &str,
+    command: &'static solidcraft_engine::CommandSpec,
+) -> &'static solidcraft_engine::CommandSpec {
+    let family = crate::sketch_families::family(command.id)
+        .filter(|family| tab == "SKETCH" && panel == "CREATE" && family.commands.first().copied() == Some(command.id));
+    family.and_then(|family| app.preferences.sketch_variants.selected(family)).unwrap_or(command)
+}
+
 pub use crate::ribbon::TAB_ROW_HEIGHT;
 pub const RIBBON_HEIGHT: f32 = TAB_ROW_HEIGHT + GROUP_HEIGHT + 1.0;
 pub(crate) const WORKSPACE_WIDTH: f32 = 88.0;
@@ -1794,7 +1806,7 @@ impl RibbonPanels {
                     // Only the family's default pin follows the part's choice. Explicitly pinned
                     // variants remain exact commands, including in customised toolbars.
                     let family = crate::sketch_families::family(c.id).filter(|f| sketch_create && f.commands.first().copied() == Some(c.id));
-                    let selected = family.and_then(|f| app.preferences.sketch_variants.selected(f)).unwrap_or(c);
+                    let selected = promoted_command(app, tab, panel, c);
                     let info = crate::render_workspace::interactive_command_info(app, selected);
                     let persistent = persistent_available(app, selected.id);
                     let size = if labels {

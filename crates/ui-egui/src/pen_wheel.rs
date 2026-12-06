@@ -121,6 +121,7 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
             if !crate::toolbar::panel_shown(app, tab, panel) || panel == "SELECT" {
                 continue;
             }
+            let buttons = buttons.into_iter().map(|command| crate::toolbar::promoted_command(app, tab, panel, command)).collect::<Vec<_>>();
             primary.extend(crate::toolbar::command_items(app, &buttons));
             let children = crate::toolbar::command_menu_items(app, tab, panel, &commands);
             if !children.is_empty() {
@@ -519,6 +520,17 @@ mod tests {
         assert_eq!(root[0].id, "sketch.line");
         assert_eq!(root.last().unwrap().id, MORE);
         assert!(groups.iter().all(|group| group.id.starts_with("pen_group:")));
+    }
+
+    #[test]
+    fn sketch_root_follows_the_ribbons_remembered_creation_variant() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        app.preferences.sketch_variants.remember("sketch.circle.two_point");
+        let list = context_items(&app, Context::Sketch, &[]);
+        let root = list.iter().take_while(|item| item.children.is_empty()).map(|item| item.id.as_str()).collect::<Vec<_>>();
+        assert!(root.contains(&"sketch.circle.two_point"));
+        assert!(!root.contains(&"sketch.circle.center"));
     }
 
     #[test]
