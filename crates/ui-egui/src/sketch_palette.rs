@@ -370,7 +370,7 @@ fn image_tool_body(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// A tool outside a family has nothing to switch to, so the section stays hidden rather than
 /// showing a single button that does nothing. The palette's vertical space is already budgeted
 /// down to the footer, so an inert row would cost the Options list real height.
-fn active_feature(app: &SolveApp) -> Option<(&'static crate::sketch_families::Family, &'static str)> {
+pub(crate) fn active_feature(app: &SolveApp) -> Option<(&'static crate::sketch_families::Family, &'static str)> {
     let id = app.tool.as_ref()?.cmd;
     let family = crate::sketch_families::family(id)?;
     (family.commands.len() > 1).then_some((family, id))

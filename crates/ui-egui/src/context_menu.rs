@@ -3931,6 +3931,15 @@ struct MenuSelection {
 /// the object whose row in the browser was right-clicked, selected first unless it is already part
 /// of the selection. Empty paper keeps the selection, as empty space does in a sketch.
 pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held, under: Option<Sel>) {
+    open_with_pick(app, at, held, under);
+}
+
+/// Tool options leave the running tool's picks and selection alone.
+pub(crate) fn open_without_pick(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
+    open_with_pick(app, at, held, None);
+}
+
+fn open_with_pick(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held, under: Option<Sel>) {
     if browser_took_the_click(app) {
         return;
     }
@@ -4175,6 +4184,9 @@ pub fn describe(app: &SolveApp) -> Value {
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
     let mut rows = items(app, &app.menu.target);
+    if app.menu.wheel.is_some() {
+        rows = crate::pen_wheel::context_items(app, crate::pen_wheel::context(app), &rows);
+    }
     show_current_keys(app, &mut rows);
     /// A row with its `placeholder` flag, and a flyout's rows likewise.
     fn describe_items(items: Vec<Item>) -> Vec<Value> {

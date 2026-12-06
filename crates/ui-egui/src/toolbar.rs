@@ -53,6 +53,18 @@ pub(crate) fn panel_shown(app: &SolveApp, tab: &str, panel: &str) -> bool {
     }
 }
 
+/// A creation family's promoted button follows the remembered variant; explicit variants stay exact.
+pub(crate) fn promoted_command(
+    app: &SolveApp,
+    tab: &str,
+    panel: &str,
+    command: &'static solidcraft_engine::CommandSpec,
+) -> &'static solidcraft_engine::CommandSpec {
+    let family = crate::sketch_families::family(command.id)
+        .filter(|family| tab == "SKETCH" && panel == "CREATE" && family.commands.first().copied() == Some(command.id));
+    family.and_then(|family| app.preferences.sketch_variants.selected(family)).unwrap_or(command)
+}
+
 pub use crate::ribbon::TAB_ROW_HEIGHT;
 pub const RIBBON_HEIGHT: f32 = TAB_ROW_HEIGHT + GROUP_HEIGHT + 1.0;
 pub(crate) const WORKSPACE_WIDTH: f32 = 88.0;
@@ -1794,7 +1806,7 @@ impl RibbonPanels {
                     // Only the family's default pin follows the part's choice. Explicitly pinned
                     // variants remain exact commands, including in customised toolbars.
                     let family = crate::sketch_families::family(c.id).filter(|f| sketch_create && f.commands.first().copied() == Some(c.id));
-                    let selected = family.and_then(|f| app.preferences.sketch_variants.selected(f)).unwrap_or(c);
+                    let selected = promoted_command(app, tab, panel, c);
                     let info = crate::render_workspace::interactive_command_info(app, selected);
                     let persistent = persistent_available(app, selected.id);
                     let size = if labels {
@@ -2068,6 +2080,26 @@ pub(crate) const RIBBON_HANDLES: ribbon::Handles<'static> = ribbon::Handles {
 /// One panel of a tab: its name, every command and the buttons it shows.
 type PanelList = (&'static str, Vec<&'static solidcraft_engine::CommandSpec>, Vec<&'static solidcraft_engine::CommandSpec>);
 
+/// The visible ribbon panels, including preferences, promoted buttons and gallery order.
+pub(crate) fn panel_lists(app: &SolveApp, tab: &str) -> Vec<PanelList> {
+    crate::toolbar_custom::panel_lists_for(app, tab)
+        .into_iter()
+        .filter(|(panel, _, _)| panel_shown(app, tab, panel))
+        .map(|(panel, mut cmds, promote)| {
+            let promote =
+                if tab == "SKETCH" && panel == "CREATE" && !app.preferences.sketch_construction_lines { promote.saturating_sub(1) } else { promote };
+            if !app.preferences.sketch_construction_lines {
+                cmds.retain(|c| solidcraft_engine::cmd::construction_line_mode(c.id).is_none());
+            }
+            let mut shown = crate::toolbar_custom::buttons(app, tab, panel, &cmds, promote);
+            // Gallery cells are painted together after the large buttons, in their order.
+            let cells = crate::toolbar_custom::gallery_cells(app, tab, panel, &shown);
+            shown.sort_by_key(|c| cells.iter().position(|g| g.id == c.id).map_or(0, |i| i + 1));
+            (panel, cmds, shown)
+        })
+        .collect()
+}
+
 /// One pass of the ribbon in `shape`. Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) -> Option<bool> {
     let t = Tokens::get();
@@ -2189,25 +2221,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             && !ribbon::dragging(ui.ctx());
         // Every panel with all its buttons (the user's pins have no cap); a toolbar too narrow
         // for them narrows the buttons, then trims panels into their drop-down and the » menu.
-        let lists: Vec<_> = crate::toolbar_custom::panel_lists_for(app, &tab)
-            .into_iter()
-            .filter(|(panel, _, _)| panel_shown(app, &tab, panel))
-            .map(|(panel, mut cmds, promote)| {
-                let promote = if tab == "SKETCH" && panel == "CREATE" && !app.preferences.sketch_construction_lines {
-                    promote.saturating_sub(1)
-                } else {
-                    promote
-                };
-                if !app.preferences.sketch_construction_lines {
-                    cmds.retain(|c| solidcraft_engine::cmd::construction_line_mode(c.id).is_none());
-                }
-                let mut shown = crate::toolbar_custom::buttons(app, &tab, panel, &cmds, promote);
-                // Gallery cells are painted together after the large buttons, in their order.
-                let cells = crate::toolbar_custom::gallery_cells(app, &tab, panel, &shown);
-                shown.sort_by_key(|c| cells.iter().position(|g| g.id == c.id).map_or(0, |i| i + 1));
-                (panel, cmds, shown)
-            })
-            .collect();
+        let lists = panel_lists(app, &tab);
         let right = r.right();
         if crate::workspace::visible_tabs(app).is_empty() {
             // Every tab is hidden: the ribbon says how to bring them back.
@@ -2640,7 +2654,7 @@ impl RowData {
 }
 
 /// Command definitions are shared by ribbon menus, family variants and overflow.
-fn command_items(app: &SolveApp, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
+pub(crate) fn command_items(app: &SolveApp, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
     commands
         .iter()
         .map(|command| {
@@ -2686,7 +2700,7 @@ fn sketch_chamfer_item(app: &SolveApp, commands: &[&'static solidcraft_engine::C
     Some(item)
 }
 
-fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
+pub(crate) fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
     if panel == "SELECT" {
         return selection_filter_items(app);
     }

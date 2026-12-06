@@ -93,17 +93,37 @@ fn right_click(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// Seven clockwise overrides and a reserved More wedge, using the button jobs' command picker.
 fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use crate::pen_wheel::Context;
+    let picker = egui::Id::unique("pen_wheel_context");
+    let mut context = ui.data_mut(|data| data.get_temp::<Context>(picker).unwrap_or_else(|| crate::pen_wheel::context(app)));
+    let names = Context::ALL.map(|context| context.label(app).to_string());
+    let mut selected = Context::ALL.iter().position(|value| *value == context).unwrap_or_default();
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        ui_kit::choice_row(
+            ui,
+            tr!(app, "pen.wheel.context"),
+            "pen_wheel_context",
+            &mut selected,
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    });
+    context = Context::ALL.get(selected).copied().unwrap_or_default();
+    ui.data_mut(|data| data.insert_temp(picker, context));
     let (_, jobs) = button_job_entries(app, false);
-    let mut entries = vec![("selection".to_string(), tr!(app, "prefs.pen.wheel_selection").to_string())];
-    entries.extend(crate::pen_wheel::categories(&crate::context_menu::items(app, &crate::context_menu::Target::Viewport)).into_iter().map(|item| {
-        (
-            format!("category:{}", item.id),
-            tr!(app, "prefs.pen.wheel_category", name = solidcraft_ui_text::tr_command(&item.id, &item.label)).to_string(),
-        )
-    }));
+    let mut entries = vec![("selection".to_string(), tr!(app, "pen.wheel.from_context").to_string())];
+    let selection =
+        if crate::pen_wheel::context(app) == context { crate::context_menu::items(app, &crate::context_menu::Target::Viewport) } else { Vec::new() };
+    entries.extend(crate::pen_wheel::context_categories(context, &crate::pen_wheel::context_items(app, context, &selection)).into_iter().map(
+        |item| {
+            (
+                format!("category:{}", item.id),
+                tr!(app, "prefs.pen.wheel_category", name = solidcraft_ui_text::tr_command(&item.id, &item.label)).to_string(),
+            )
+        },
+    ));
     entries.extend(jobs.into_iter().filter(|(value, _)| value.starts_with("cmd:")));
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
-        hint_under_controls(ui, tr!(app, "prefs.pen.wheel_hint"), "pen_wheel_hint");
+        hint_under_controls(ui, tr!(app, "pen.wheel.hint"), "pen_wheel_hint");
         for position in 0..crate::pen_wheel::EDITABLE_SLOTS {
             let name = tr!(app, "prefs.pen.wheel_slot", number = &(position + 1).to_string()).to_string();
             ui_kit::row(ui, &name, |ui| {
@@ -111,14 +131,14 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let t = Tokens::get();
                     let width =
                         (ui.available_width() - 2.0 * (t.form_close_size - t.space_4) - 2.0 * ui.spacing().item_spacing.x).max(t.control_height);
-                    let current = app.preferences.pen_wheel_slots.get(position).cloned().flatten();
+                    let current = context.slots(&app.preferences).get(position).cloned().flatten();
                     let choice = ui
                         .allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             wheel_picker(ui, position, current.as_deref(), &entries)
                         })
                         .inner;
                     if let Some(choice) = choice
-                        && let Some(slot) = app.preferences.pen_wheel_slots.get_mut(position)
+                        && let Some(slot) = context.slots_mut(&mut app.preferences).get_mut(position)
                     {
                         *slot = choice;
                     }
@@ -136,7 +156,7 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if response.clicked()
                             && let Some(target) = target
                         {
-                            crate::pen_wheel::reorder(&mut app.preferences.pen_wheel_slots, position, target);
+                            crate::pen_wheel::reorder(context.slots_mut(&mut app.preferences), position, target);
                         }
                     }
                 });
@@ -146,7 +166,7 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
             let reset = ui_kit::button(ui, tr!(app, "ui.reset"), ui_kit::Button::Normal);
             crate::scenario::publish_target("prefs:pen_wheel_reset", reset.rect);
             if reset.clicked() {
-                app.preferences.pen_wheel_slots = Default::default();
+                *context.slots_mut(&mut app.preferences) = Default::default();
             }
         });
     });
@@ -160,7 +180,7 @@ fn wheel_picker(ui: &mut egui::Ui, position: usize, current: Option<&str>, entri
     let value = current.map_or_else(|| "selection".to_string(), |id| if id.starts_with("category:") { id.to_string() } else { format!("cmd:{id}") });
     let shown = picked_label(entries, &value, || {
         if current.is_some_and(|id| id.starts_with("category:")) {
-            crate::tr!("prefs.pen.wheel_category_missing").to_string()
+            crate::tr!("pen.wheel.category_unavailable").to_string()
         } else {
             current.unwrap_or_default().to_string()
         }

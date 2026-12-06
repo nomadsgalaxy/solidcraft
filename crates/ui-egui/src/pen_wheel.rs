@@ -1,7 +1,7 @@
-//! The pen wheel: a pen's right-click in the view opens the view's menu as a ring of big wedges
+//! The pen wheel: a pen's right-click in the view opens context tools as a ring of big wedges
 //! round the pen tip instead of a list, when Preferences > Pen & Touch says so (the default).
 //!
-//! More opens the menu's own categories; each category opens another ring. The centre of an
+//! More opens the context's ribbon groups or selection-menu categories; each category opens another ring. The centre of an
 //! inner ring goes back. A held pen can pass through categories before releasing on a command.
 //! Mouse, touch and the pen's Menu preference retain the list menu.
 
@@ -20,6 +20,145 @@ const DEAD_ZONE: f32 = 36.0;
 const HOLE: f32 = 56.0;
 /// The More wedge opens categories or the next page.
 pub(crate) const MORE: &str = "ui.penWheelMore";
+
+/// Wheel layouts follow existing editing and document state, independently of pointer input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Context {
+    Sketch,
+    SketchTool,
+    PartSelection,
+    #[default]
+    PartEmpty,
+    Assembly,
+    Drawing,
+}
+
+pub type Slots = [Option<String>; EDITABLE_SLOTS];
+const EMPTY_SLOTS: Slots = [const { None }; EDITABLE_SLOTS];
+
+impl Context {
+    pub(crate) const ALL: [Self; 6] = [Self::Sketch, Self::SketchTool, Self::PartSelection, Self::PartEmpty, Self::Assembly, Self::Drawing];
+
+    pub(crate) fn label(self, app: &SolveApp) -> &str {
+        app.tr_by_id(match self {
+            Self::Sketch => "pen.wheel.sketch",
+            Self::SketchTool => "pen.wheel.sketch_tool",
+            Self::PartSelection => "pen.wheel.part_selection",
+            Self::PartEmpty => "pen.wheel.part_empty",
+            Self::Assembly => "pen.wheel.assembly",
+            Self::Drawing => "pen.wheel.drawing",
+        })
+    }
+
+    fn center_label(self, app: &SolveApp) -> &str {
+        if matches!(self, Self::PartSelection | Self::PartEmpty) {
+            tr!(app, "pen.wheel.part")
+        } else if self == Self::SketchTool {
+            Context::Sketch.label(app)
+        } else {
+            self.label(app)
+        }
+    }
+
+    pub(crate) fn slots(self, prefs: &crate::prefs::Prefs) -> &Slots {
+        prefs.pen_wheel_contexts.get(&self).unwrap_or(if self == Self::PartSelection { &prefs.pen_wheel_slots } else { &EMPTY_SLOTS })
+    }
+
+    pub(crate) fn slots_mut(self, prefs: &mut crate::prefs::Prefs) -> &mut Slots {
+        let initial = self.slots(prefs).clone();
+        prefs.pen_wheel_contexts.entry(self).or_insert(initial)
+    }
+}
+
+pub(crate) fn context(app: &SolveApp) -> Context {
+    if crate::workspace::focused_sketch(app).is_some() {
+        if app.tool.is_some() || app.dialog.is_some() { Context::SketchTool } else { Context::Sketch }
+    } else if crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app) {
+        Context::Drawing
+    } else if !app.session.doc.occurrences.is_empty() {
+        Context::Assembly
+    } else if !app.session.selection.is_empty() || app.session.all_bodies_selected() {
+        Context::PartSelection
+    } else {
+        Context::PartEmpty
+    }
+}
+
+/// Root shortcuts and nested categories share the ribbon's panel lists and menu builders.
+/// Part roots retain their existing selection menu; Model groups extend its More ring.
+pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]) -> Vec<Item> {
+    if context == Context::PartSelection {
+        return selection.to_vec();
+    }
+    if context == Context::SketchTool {
+        let mut rows = vec![
+            Item::heading(tr!(app, "ui.ribbon_exit")),
+            Item::action("ui.penWheelDone", tr!(app, "ui.dialog_done"), "finish"),
+            Item::action("ui.penWheelCancel", tr!(app, "ui.cancel"), "close"),
+        ];
+        if let Some((family, _)) = crate::sketch_palette::active_feature(app) {
+            let options =
+                crate::toolbar::command_items(app, &family.commands.iter().filter_map(|id| solidcraft_engine::find_command(id)).collect::<Vec<_>>());
+            rows.push(Item::heading(app.tr_label(family.label)));
+            rows.extend(options);
+        }
+        return rows;
+    }
+    let mut tabs = match context {
+        Context::Sketch => vec!["SKETCH"],
+        Context::Assembly => vec!["ASSEMBLE"],
+        Context::Drawing => crate::workspace::DRAWING_TABS.to_vec(),
+        _ => vec!["MODEL"],
+    };
+    if context == Context::Drawing {
+        tabs.sort_by_key(|tab| *tab != app.ui.tab.as_str());
+    }
+    let mut primary = Vec::new();
+    let mut groups = Vec::new();
+    for tab in tabs {
+        let mut tab_groups = Vec::new();
+        for (panel, commands, buttons) in crate::toolbar::panel_lists(app, tab) {
+            if !crate::toolbar::panel_shown(app, tab, panel) || panel == "SELECT" {
+                continue;
+            }
+            let buttons = buttons.into_iter().map(|command| crate::toolbar::promoted_command(app, tab, panel, command)).collect::<Vec<_>>();
+            primary.extend(crate::toolbar::command_items(app, &buttons));
+            let children = crate::toolbar::command_menu_items(app, tab, panel, &commands);
+            if !children.is_empty() {
+                let mut group = Item::submenu(&format!("pen_group:{tab}:{panel}"), &crate::workspace::tab_name(panel), "dots", children);
+                group.enabled = group.children.iter().any(|item| item.enabled);
+                tab_groups.push(group);
+            }
+        }
+        if context == Context::Drawing {
+            let mut group = Item::submenu(&format!("pen_tab:{tab}"), &crate::workspace::tab_name(tab), "dots", tab_groups);
+            group.enabled = group.children.iter().any(|item| item.enabled);
+            groups.push(group);
+        } else {
+            groups.extend(tab_groups);
+        }
+    }
+    if context == Context::PartEmpty {
+        let mut rows = selection.to_vec();
+        rows.push(Item::sep());
+        rows.extend(groups);
+        rows
+    } else {
+        primary.push(Item::sep());
+        primary.extend(groups);
+        primary
+    }
+}
+
+/// Keep More's category ring on the toolbar groups rather than duplicating root shortcuts.
+pub(crate) fn context_categories(context: Context, list: &[Item]) -> Vec<Item> {
+    if matches!(context, Context::Sketch | Context::Assembly | Context::Drawing) {
+        list.iter().filter(|item| !item.children.is_empty()).cloned().collect()
+    } else {
+        categories(list)
+    }
+}
 
 /// An open wheel.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -50,7 +189,11 @@ pub(crate) fn is_open(app: &SolveApp) -> bool {
 
 /// Open the view's menu at `at` as the wheel. `flick`: the button that opened it is still down.
 pub(crate) fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held, flick: bool) {
-    crate::context_menu::open(app, at, held);
+    if context(app) == Context::SketchTool {
+        crate::context_menu::open_without_pick(app, at, held);
+    } else {
+        crate::context_menu::open(app, at, held);
+    }
     if app.viewport.context_menu == Some(at) && app.menu.target == crate::context_menu::Target::Viewport {
         app.menu.wheel = Some(Wheel { flick, ..Default::default() });
         app.menu.radial = false;
@@ -131,10 +274,10 @@ pub(crate) fn wedges(list: &[Item], more: &str) -> Vec<Item> {
     runs
 }
 
-/// Resolve saved slots against this selection. An untouched layout retains the original wheel,
+/// Resolve saved slots against the current context. An untouched layout retains the original wheel,
 /// including its variable number of wedges. Custom layouts always keep seven positions and More.
 fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
-    let slots = &app.preferences.pen_wheel_slots;
+    let slots = context(app).slots(&app.preferences);
     if slots.iter().all(Option::is_none) {
         return wedges(list, more);
     }
@@ -145,10 +288,10 @@ fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
         .map(|(position, command)| match command {
             Some(id) => {
                 if let Some(category_id) = id.strip_prefix("category:") {
-                    categories(list)
+                    context_categories(context(app), list)
                         .into_iter()
                         .find(|item| item.id == category_id)
-                        .unwrap_or_else(|| crate::context_menu::act(id, tr!(app, "prefs.pen.wheel_category_missing"), "dots").on(false))
+                        .unwrap_or_else(|| crate::context_menu::act(id, tr!(app, "pen.wheel.category_unavailable"), "dots").on(false))
                 } else {
                     fixed_wedge(app, id)
                 }
@@ -157,7 +300,7 @@ fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
                 .get(position)
                 .filter(|item| item.id != MORE)
                 .cloned()
-                .unwrap_or_else(|| crate::context_menu::act("ui.penWheelEmpty", tr!(app, "prefs.pen.wheel_selection"), "").on(false)),
+                .unwrap_or_else(|| crate::context_menu::act("ui.penWheelEmpty", tr!(app, "pen.wheel.from_context"), "").on(false)),
         })
         .collect();
     result.push(crate::context_menu::act(MORE, more, "dots"));
@@ -169,7 +312,7 @@ fn fixed_wedge(app: &SolveApp, id: &str) -> Item {
     let Some(command) = solidcraft_engine::find_command(id) else {
         return crate::context_menu::act(id, id, "").on(false);
     };
-    crate::context_menu::cmd(app, id, command.label)
+    crate::toolbar::command_items(app, &[command]).into_iter().next().unwrap_or_else(|| crate::context_menu::cmd(app, id, command.label).on(false))
 }
 
 /// Move a saved slot one position without accepting out-of-range indices from callers.
@@ -215,6 +358,9 @@ pub(crate) fn step(wheel: &mut Wheel, offset: Option<Vec2>, released: bool, tapp
 
 /// Draw the open wheel and act on this frame's input: `Some(item)` was picked.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[Item]) -> Option<Item> {
+    let context = context(app);
+    let list = context_items(app, context, list);
+    let list = list.as_slice();
     let id = egui::Id::unique("sc_pen_wheel");
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         Menu::dismiss(ctx, id);
@@ -251,7 +397,8 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         let _ = ui.allocate_exact_size(ring.size(), egui::Sense::click());
         // Picks come from `step`, so a flick and a tap pick the same way.
         let back = (!wheel.levels.is_empty()).then(|| tr!(app, "ui.back"));
-        let _ = crate::ui_kit::radial_menu_with_center(ui, center, &wedges, hot, back);
+        let label = back.unwrap_or_else(|| context.center_label(app));
+        let _ = crate::ui_kit::radial_menu_with_center(ui, center, &wedges, hot, Some(label));
         if back.is_some() {
             crate::scenario::publish_target("pen_wheel:back", Rect::from_center_size(center, Vec2::splat(HOLE)));
         }
@@ -285,17 +432,33 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         Step::Pick(k) => {
             let item = wedges.get(k).filter(|item| item.enabled).cloned()?;
             if item.id == MORE || !item.children.is_empty() {
-                let rows = if item.children.is_empty() { categories(list) } else { item.children };
+                let rows = if item.children.is_empty() { context_categories(context, list) } else { item.children };
                 if let Some(wheel) = &mut app.menu.wheel {
                     wheel.descend(rows, pointer);
                 }
                 return None;
             }
             let fixed =
-                !inner && app.preferences.pen_wheel_slots.get(k).is_some_and(|slot| slot.as_ref().is_some_and(|id| !id.starts_with("category:")));
+                !inner && context.slots(&app.preferences).get(k).is_some_and(|slot| slot.as_ref().is_some_and(|id| !id.starts_with("category:")));
             Menu::dismiss(ctx, id);
             crate::context_menu::close(app);
-            if fixed {
+            if item.id == "ui.penWheelDone" {
+                if app.tool.is_some() {
+                    crate::toolbar::finish_tool(app);
+                } else {
+                    crate::dialogs::confirm(app);
+                }
+                return None;
+            }
+            if item.id == "ui.penWheelCancel" {
+                if let Some(id) = app.tool.as_ref().map(|tool| tool.cmd) {
+                    crate::toolbar::end_running_command(app, id);
+                } else {
+                    crate::dialogs::cancel(app);
+                }
+                return None;
+            }
+            if fixed || !matches!(context, Context::PartSelection | Context::PartEmpty) {
                 app.start(&item.id);
                 return None;
             }
@@ -308,6 +471,229 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
 mod tests {
     use super::*;
     use egui::pos2;
+
+    #[test]
+    fn contexts_follow_existing_sketch_tool_selection_assembly_and_drawing_state() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        assert_eq!(context(&app), Context::PartEmpty);
+        app.session.selection.push(solidcraft_engine::Sel::Body { name: "Body".into() });
+        assert_eq!(context(&app), Context::PartSelection);
+        app.session.selection.clear();
+        app.session.execute("component.create", &serde_json::json!({"name":"Sub", "activate":false})).unwrap();
+        assert_eq!(context(&app), Context::Assembly);
+        app.ui.tab = "DRAWING LAYOUT".into();
+        assert_eq!(context(&app), Context::Drawing);
+        app.session = Default::default();
+        app.ui.tab = "MODEL".into();
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        assert_eq!(context(&app), Context::Sketch);
+        app.tool = crate::tools::Tool::for_command("sketch.line");
+        assert_eq!(context(&app), Context::SketchTool);
+        app.session.sketching_view = Some(app.docs.views.active().id + 1);
+        assert_eq!(context(&app), Context::PartEmpty, "an unfocused sketch does not own this view");
+    }
+
+    #[test]
+    fn sketch_wheel_uses_ribbon_panels_and_keeps_all_sketch_tools_reachable() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        let list = context_items(&app, Context::Sketch, &[]);
+        let groups = context_categories(Context::Sketch, &list);
+        for (panel, commands, _) in crate::toolbar::panel_lists(&app, "SKETCH") {
+            let group = groups.iter().find(|group| group.id == format!("pen_group:SKETCH:{panel}")).unwrap();
+            assert_eq!(group.children, crate::toolbar::command_menu_items(&app, "SKETCH", panel, &commands));
+        }
+        fn contains(rows: &[Item], id: &str) -> bool {
+            rows.iter().any(|item| item.id == id || contains(&item.children, id))
+        }
+        for id in [
+            "sketch.line",
+            "sketch.rectangle.two_point",
+            "sketch.circle.center",
+            "sketch.arc.three_point",
+            "sketch.spline.fit_point",
+            "sketch.dimension",
+            "sketch.trim",
+            "sketch.offset",
+            "sketch.finish",
+        ] {
+            assert!(contains(&list, id), "{id}");
+        }
+        let root = configured_wedges(&app, &list, "More");
+        assert_eq!(root[0].id, "sketch.line");
+        assert_eq!(root.last().unwrap().id, MORE);
+        assert!(groups.iter().all(|group| group.id.starts_with("pen_group:")));
+    }
+
+    #[test]
+    fn sketch_root_follows_the_ribbons_remembered_creation_variant() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        app.preferences.sketch_variants.remember("sketch.circle.two_point");
+        let list = context_items(&app, Context::Sketch, &[]);
+        let root = list.iter().take_while(|item| item.children.is_empty()).map(|item| item.id.as_str()).collect::<Vec<_>>();
+        assert!(root.contains(&"sketch.circle.two_point"));
+        assert!(!root.contains(&"sketch.circle.center"));
+    }
+
+    #[test]
+    fn drawing_uses_the_current_ribbon_tab_and_keeps_its_panel_groups_separate() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.ui.tab = "DRAWING ANNOTATE".into();
+        let list = context_items(&app, context(&app), &[]);
+        let groups = context_categories(Context::Drawing, &list);
+        assert_eq!(groups.len(), crate::workspace::DRAWING_TABS.len());
+        assert_eq!(groups[0].id, "pen_tab:DRAWING ANNOTATE");
+        for tab in crate::workspace::DRAWING_TABS {
+            let group = groups.iter().find(|group| group.id == format!("pen_tab:{tab}")).unwrap();
+            for (panel, _, _) in crate::toolbar::panel_lists(&app, tab) {
+                assert!(group.children.iter().any(|item| item.id == format!("pen_group:{tab}:{panel}")));
+            }
+        }
+    }
+
+    #[test]
+    fn menu_description_reports_pen_context_tools_and_keeps_the_mouse_menu() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        crate::context_menu::open_for(&mut app, pos2(640.0, 360.0), crate::context_menu::Target::Viewport);
+        let classic = crate::context_menu::describe(&app);
+        assert!(!classic["items"].as_array().unwrap().iter().any(|item| item["id"] == "pen_group:SKETCH:CREATE"));
+        app.menu.wheel = Some(Wheel::default());
+        let wheel = crate::context_menu::describe(&app);
+        assert!(wheel["items"].as_array().unwrap().iter().any(|item| item["id"] == "sketch.line"));
+        assert!(wheel["items"].as_array().unwrap().iter().any(|item| item["id"] == "pen_group:SKETCH:CREATE"));
+        app.menu.wheel = None;
+        let mouse = crate::context_menu::describe(&app);
+        assert_eq!(mouse["items"], classic["items"]);
+    }
+
+    #[test]
+    fn running_tool_reuses_palette_options_and_done_cancel() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        app.tool = crate::tools::Tool::for_command("sketch.circle.center");
+        let list = context_items(&app, context(&app), &[]);
+        let root = wedges(&list, "More");
+        assert_eq!(root[0].id, "ui.penWheelDone");
+        assert_eq!(root[1].id, "ui.penWheelCancel");
+        let (family, _) = crate::sketch_palette::active_feature(&app).unwrap();
+        assert_eq!(root[2..2 + family.commands.len()].iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), family.commands);
+        assert!(root.iter().all(|item| item.enabled));
+        let groups = context_categories(Context::SketchTool, &list);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].children.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["ui.penWheelDone", "ui.penWheelCancel"]);
+        assert_eq!(groups[1].label, app.tr_label(family.label));
+        app.tool = crate::tools::Tool::for_command("sketch.ellipse");
+        assert_eq!(wedges(&context_items(&app, context(&app), &[]), "More").len(), 2);
+    }
+
+    #[test]
+    fn opening_tool_options_does_not_select_the_sketch_point_under_the_pen() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        let sketch = app.session.active_sketch.unwrap();
+        app.tool = crate::tools::Tool::for_command("sketch.circle.center");
+        app.viewport.hover = Some(crate::viewport::Hit::SketchPoint { sketch, id: "origin".into(), at: solidcore_record::Vec2::new(0.0, 0.0) });
+        let selection = app.session.selection.clone();
+        open(&mut app, pos2(640.0, 360.0), Default::default(), false);
+        assert!(is_open(&app));
+        assert_eq!(app.session.selection, selection);
+        assert_eq!(app.tool.as_ref().unwrap().cmd, "sketch.circle.center");
+    }
+
+    #[test]
+    fn done_and_cancel_leave_the_tool_and_keep_the_sketch_open() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        let sketch = app.session.active_sketch;
+        for pointer in [pos2(640.0, 256.0), pos2(714.0, 286.0)] {
+            let ctx = crate::fonts::test_context();
+            app.tool = crate::tools::Tool::for_command("sketch.circle.center");
+            app.viewport.context_menu = Some(pos2(640.0, 360.0));
+            app.menu.wheel = Some(Wheel::default());
+            frame(&mut app, &ctx, &[], pointer, false, false);
+            assert!(frame(&mut app, &ctx, &[], pointer, false, true).is_none());
+            assert!(app.tool.is_none());
+            assert_eq!(app.session.active_sketch, sketch);
+        }
+    }
+
+    #[test]
+    fn legacy_slots_migrate_only_to_selection_and_context_layouts_roundtrip() {
+        let old: crate::prefs::Prefs =
+            serde_json::from_value(serde_json::json!({"pen_wheel_slots":["edit.undo",null,null,null,null,null,null]})).unwrap();
+        let mut prefs = crate::prefs::migrate(old);
+        assert_eq!(Context::PartSelection.slots(&prefs)[0].as_deref(), Some("edit.undo"));
+        for context in Context::ALL {
+            if context != Context::PartSelection {
+                assert!(context.slots(&prefs).iter().all(Option::is_none));
+            }
+            context.slots_mut(&mut prefs)[1] = Some(format!("context:{context:?}"));
+        }
+        let saved = serde_json::to_value(&prefs).unwrap();
+        let read: crate::prefs::Prefs = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read, prefs);
+        assert_eq!(serde_json::to_value(crate::prefs::migrate(read)).unwrap(), saved);
+        *Context::Sketch.slots_mut(&mut prefs) = Default::default();
+        assert_eq!(Context::PartSelection.slots(&prefs)[0].as_deref(), Some("edit.undo"));
+        assert!(Context::Sketch.slots(&prefs).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn wedge_overrides_follow_the_live_context_without_leaking_between_layouts() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        Context::PartEmpty.slots_mut(&mut app.preferences)[0] = Some("view.perspective".into());
+        Context::Sketch.slots_mut(&mut app.preferences)[0] = Some("edit.undo".into());
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "view.perspective");
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "edit.undo");
+        app.tool = crate::tools::Tool::for_command("sketch.line");
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "ui.row0");
+        Context::SketchTool.slots_mut(&mut app.preferences)[0] = Some("edit.redo".into());
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "edit.redo");
+    }
+
+    #[test]
+    fn custom_drawing_slots_keep_the_ribbons_interactive_option_availability() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.ui.tab = "DRAWING LAYOUT".into();
+        Context::Drawing.slots_mut(&mut app.preferences)[0] = Some("drawing.view.base.planned".into());
+        let wedge = configured_wedges(&app, &[], "More").remove(0);
+        assert_eq!(wedge.id, "drawing.view.base.planned");
+        assert!(wedge.enabled, "the ribbon can open this tool's reviewed options");
+    }
+
+    #[test]
+    fn root_center_labels_name_the_context_and_part_roots_keep_their_wedges() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        assert_eq!(Context::Sketch.center_label(&app), tr!(app, "pen.wheel.sketch"));
+        assert_eq!(Context::PartSelection.center_label(&app), tr!(app, "pen.wheel.part"));
+        for context in Context::ALL {
+            assert!(!context.center_label(&app).is_empty());
+        }
+        let mut app = app;
+        let ctx = crate::fonts::test_context();
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel::default());
+        let raw = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))), ..Default::default() };
+        // egui places a new Area on its first frame.
+        let _ = ctx.run_ui(raw(), |ui| {
+            show(&mut app, ui.ctx(), pos2(640.0, 360.0), &[]);
+        });
+        let output = ctx.run_ui(raw(), |ui| {
+            show(&mut app, ui.ctx(), pos2(640.0, 360.0), &[]);
+        });
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == Context::PartEmpty.center_label(&app)))
+        );
+        let menu = crate::context_menu::items(&app, &crate::context_menu::Target::Viewport);
+        assert_eq!(wedges(&context_items(&app, Context::PartEmpty, &menu), "More"), wedges(&menu, "More"));
+        assert_eq!(context_items(&app, Context::PartSelection, &menu), menu);
+    }
 
     fn rows(n: usize) -> Vec<Item> {
         (0..n).map(|i| crate::context_menu::act(&format!("ui.row{i}"), &format!("Row {i}"), "")).collect()
@@ -354,6 +740,7 @@ mod tests {
     fn custom_category_opens_the_current_menu_group_and_is_disabled_when_absent() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         let list = rows(3);
+        app.session.selection.push(solidcraft_engine::Sel::Body { name: "Body".into() });
         let category = categories(&list).remove(0);
         app.preferences.pen_wheel_slots[0] = Some(format!("category:{}", category.id));
         assert_eq!(configured_wedges(&app, &list, "More")[0], category);
@@ -467,6 +854,7 @@ mod tests {
         let mut app = SolveApp::new(Default::default(), Default::default());
         let ctx = crate::fonts::test_context();
         let list = vec![Item::submenu("ui.views", "Views", "", vec![Item::action("ui.nav", "Pan", "pan").with(serde_json::json!({"mode":"pan"}))])];
+        app.session.selection.push(solidcraft_engine::Sel::Body { name: "Body".into() });
         app.preferences.pen_wheel_slots[0] = Some("category:ui.views".into());
         app.viewport.context_menu = Some(pos2(640.0, 360.0));
         app.menu.wheel = Some(Wheel::default());
@@ -541,6 +929,7 @@ mod tests {
     #[test]
     fn fixed_slot_uses_its_command_and_keeps_more_and_positions() {
         let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.selection.push(solidcraft_engine::Sel::Body { name: "Body".into() });
         app.preferences.pen_wheel_slots[0] = Some("view.perspective".into());
         let result = configured_wedges(&app, &rows(2), "More");
         assert_eq!(result.len(), 8);
@@ -555,6 +944,7 @@ mod tests {
     #[test]
     fn fixed_command_unavailable_for_selection_stays_visible_and_disabled() {
         let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.selection.push(solidcraft_engine::Sel::Body { name: "Body".into() });
         app.preferences.pen_wheel_slots[0] = Some("sketch.line".into());
         app.preferences.pen_wheel_slots[1] = Some("future.unknown".into());
         let result = configured_wedges(&app, &[], "More");
