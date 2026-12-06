@@ -97,10 +97,10 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
             Item::action("ui.penWheelCancel", tr!(app, "ui.cancel"), "close"),
         ];
         if let Some((family, _)) = crate::sketch_palette::active_feature(app) {
-            rows.extend(crate::toolbar::command_items(
-                app,
-                &family.commands.iter().filter_map(|id| solidcraft_engine::find_command(id)).collect::<Vec<_>>(),
-            ));
+            let options =
+                crate::toolbar::command_items(app, &family.commands.iter().filter_map(|id| solidcraft_engine::find_command(id)).collect::<Vec<_>>());
+            rows.extend(options.clone());
+            rows.push(Item::submenu(&format!("pen_options:{}", family.label), app.tr_label(family.label), "dots", options));
         }
         return rows;
     }
@@ -140,7 +140,7 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
 
 /// Keep More's category ring on the toolbar groups rather than duplicating root shortcuts.
 pub(crate) fn context_categories(context: Context, list: &[Item]) -> Vec<Item> {
-    if matches!(context, Context::Sketch | Context::Assembly | Context::Drawing) {
+    if matches!(context, Context::Sketch | Context::SketchTool | Context::Assembly | Context::Drawing) {
         list.iter().filter(|item| !item.children.is_empty()).cloned().collect()
     } else {
         categories(list)
@@ -519,8 +519,11 @@ mod tests {
         assert_eq!(list[0].id, "ui.penWheelDone");
         assert_eq!(list[1].id, "ui.penWheelCancel");
         let (family, _) = crate::sketch_palette::active_feature(&app).unwrap();
-        assert_eq!(list[2..].iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), family.commands);
+        assert_eq!(list[2..2 + family.commands.len()].iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), family.commands);
         assert!(list.iter().all(|item| item.enabled));
+        let groups = context_categories(Context::SketchTool, &list);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, app.tr_label(family.label));
         app.tool = crate::tools::Tool::for_command("sketch.ellipse");
         assert_eq!(context_items(&app, context(&app), &[]).len(), 2);
     }
