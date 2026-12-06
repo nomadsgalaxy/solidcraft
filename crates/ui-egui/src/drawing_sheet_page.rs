@@ -770,10 +770,22 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.hover =
         hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object: hit.object });
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
-    // A right-click, as in the model and a sketch: it finishes the tool in hand, or else opens the
-    // menu on what is under the pointer.
+    // A pen opens the wheel on press, so a held pen can flick through its rings.
+    if owns_tools
+        && !placing
+        && crate::pen_wheel::wants(app)
+        && response.hovered()
+        && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary))
+        && !crate::mouse_gesture::took_press(app)
+        && let Some(point) = response.interact_pointer_pos().filter(|point| !crate::shell::covered(app, *point))
+    {
+        let held = crate::tool_modifiers::Held::from_modifiers(ui.input(|input| input.modifiers));
+        crate::pen_wheel::open(app, point, held, true);
+    }
+    // Other right-clicks finish the tool in hand, or open the menu under the pointer.
     if owns_tools
         && response.secondary_clicked()
+        && !crate::pen_wheel::is_open(app)
         && !crate::mouse_gesture::took_press(app)
         && let Some(point) = response.interact_pointer_pos().filter(|point| !crate::shell::covered(app, *point))
     {
