@@ -1,7 +1,7 @@
-//! The pen wheel: a pen's right-click in the view opens the view's menu as a ring of big wedges
+//! The pen wheel: a pen's right-click in the view opens context tools as a ring of big wedges
 //! round the pen tip instead of a list, when Preferences > Pen & Touch says so (the default).
 //!
-//! More opens the menu's own categories; each category opens another ring. The centre of an
+//! More opens the context's ribbon groups or selection-menu categories; each category opens another ring. The centre of an
 //! inner ring goes back. A held pen can pass through categories before releasing on a command.
 //! Mouse, touch and the pen's Menu preference retain the list menu.
 
@@ -257,7 +257,7 @@ pub(crate) fn wedges(list: &[Item], more: &str) -> Vec<Item> {
     runs
 }
 
-/// Resolve saved slots against this selection. An untouched layout retains the original wheel,
+/// Resolve saved slots against the current context. An untouched layout retains the original wheel,
 /// including its variable number of wedges. Custom layouts always keep seven positions and More.
 fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
     let slots = context(app).slots(&app.preferences);
@@ -470,16 +470,18 @@ mod tests {
         assert_eq!(context(&app), Context::Drawing);
         app.session = Default::default();
         app.ui.tab = "MODEL".into();
-        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY"})).unwrap();
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
         assert_eq!(context(&app), Context::Sketch);
         app.tool = crate::tools::Tool::for_command("sketch.line");
         assert_eq!(context(&app), Context::SketchTool);
+        app.session.sketching_view = Some(app.docs.views.active().id + 1);
+        assert_eq!(context(&app), Context::PartEmpty, "an unfocused sketch does not own this view");
     }
 
     #[test]
     fn sketch_wheel_uses_ribbon_panels_and_keeps_all_sketch_tools_reachable() {
         let mut app = SolveApp::new(Default::default(), Default::default());
-        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY"})).unwrap();
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
         let list = context_items(&app, Context::Sketch, &[]);
         let groups = context_categories(Context::Sketch, &list);
         for (panel, commands, _) in crate::toolbar::panel_lists(&app, "SKETCH") {
@@ -511,7 +513,7 @@ mod tests {
     #[test]
     fn running_tool_reuses_palette_options_and_done_cancel() {
         let mut app = SolveApp::new(Default::default(), Default::default());
-        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY"})).unwrap();
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
         app.tool = crate::tools::Tool::for_command("sketch.circle.center");
         let list = context_items(&app, context(&app), &[]);
         assert_eq!(list[0].id, "ui.penWheelDone");
