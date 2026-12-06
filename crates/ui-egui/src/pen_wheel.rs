@@ -533,8 +533,8 @@ mod tests {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
         let sketch = app.session.active_sketch;
-        let ctx = crate::fonts::test_context();
         for pointer in [pos2(640.0, 256.0), pos2(714.0, 286.0)] {
+            let ctx = crate::fonts::test_context();
             app.tool = crate::tools::Tool::for_command("sketch.circle.center");
             app.viewport.context_menu = Some(pos2(640.0, 360.0));
             app.menu.wheel = Some(Wheel::default());
