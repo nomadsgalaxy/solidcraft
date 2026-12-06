@@ -526,6 +526,23 @@ mod tests {
     }
 
     #[test]
+    fn done_and_cancel_leave_the_tool_and_keep_the_sketch_open() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        let sketch = app.session.active_sketch;
+        let ctx = crate::fonts::test_context();
+        for pointer in [pos2(640.0, 256.0), pos2(714.0, 286.0)] {
+            app.tool = crate::tools::Tool::for_command("sketch.circle.center");
+            app.viewport.context_menu = Some(pos2(640.0, 360.0));
+            app.menu.wheel = Some(Wheel::default());
+            frame(&mut app, &ctx, &[], pointer, false, false);
+            assert!(frame(&mut app, &ctx, &[], pointer, false, true).is_none());
+            assert!(app.tool.is_none());
+            assert_eq!(app.session.active_sketch, sketch);
+        }
+    }
+
+    #[test]
     fn legacy_slots_migrate_only_to_selection_and_context_layouts_roundtrip() {
         let old: crate::prefs::Prefs =
             serde_json::from_value(serde_json::json!({"pen_wheel_slots":["edit.undo",null,null,null,null,null,null]})).unwrap();
@@ -554,6 +571,24 @@ mod tests {
         for context in Context::ALL {
             assert!(!context.center_label(&app).is_empty());
         }
+        let mut app = app;
+        let ctx = crate::fonts::test_context();
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel::default());
+        let raw = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))), ..Default::default() };
+        // egui places a new Area on its first frame.
+        let _ = ctx.run_ui(raw(), |ui| {
+            show(&mut app, ui.ctx(), pos2(640.0, 360.0), &[]);
+        });
+        let output = ctx.run_ui(raw(), |ui| {
+            show(&mut app, ui.ctx(), pos2(640.0, 360.0), &[]);
+        });
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == Context::PartEmpty.center_label(&app)))
+        );
         let menu = crate::context_menu::items(&app, &crate::context_menu::Target::Viewport);
         assert_eq!(wedges(&context_items(&app, Context::PartEmpty, &menu), "More"), wedges(&menu, "More"));
         assert_eq!(context_items(&app, Context::PartSelection, &menu), menu);
