@@ -306,7 +306,7 @@ fn fixed_wedge(app: &SolveApp, id: &str) -> Item {
     let Some(command) = solidcraft_engine::find_command(id) else {
         return crate::context_menu::act(id, id, "").on(false);
     };
-    crate::context_menu::cmd(app, id, command.label)
+    crate::toolbar::command_items(app, &[command]).into_iter().next().unwrap_or_else(|| crate::context_menu::cmd(app, id, command.label).on(false))
 }
 
 /// Move a saved slot one position without accepting out-of-range indices from callers.
@@ -605,6 +605,16 @@ mod tests {
         assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "ui.row0");
         Context::SketchTool.slots_mut(&mut app.preferences)[0] = Some("edit.redo".into());
         assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "edit.redo");
+    }
+
+    #[test]
+    fn custom_drawing_slots_keep_the_ribbons_interactive_option_availability() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.ui.tab = "DRAWING LAYOUT".into();
+        Context::Drawing.slots_mut(&mut app.preferences)[0] = Some("drawing.view.base.planned".into());
+        let wedge = configured_wedges(&app, &[], "More").remove(0);
+        assert_eq!(wedge.id, "drawing.view.base.planned");
+        assert!(wedge.enabled, "the ribbon can open this tool's reviewed options");
     }
 
     #[test]
