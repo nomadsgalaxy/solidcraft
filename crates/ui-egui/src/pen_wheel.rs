@@ -594,7 +594,7 @@ mod tests {
         app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
         let sketch = app.session.active_sketch.unwrap();
         app.tool = crate::tools::Tool::for_command("sketch.circle.center");
-        app.viewport.hover = Some(crate::viewport::Hit::SketchPoint { sketch, id: "origin".into(), at: solidcore_record::Vec2::new(0.0, 0.0) });
+        app.viewport.hover = Some(crate::viewport::Hit::SketchPoint { sketch, id: "origin".into(), at: Default::default() });
         let selection = app.session.selection.clone();
         open(&mut app, pos2(640.0, 360.0), Default::default(), false);
         assert!(is_open(&app));
