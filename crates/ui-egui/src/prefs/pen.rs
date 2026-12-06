@@ -101,19 +101,16 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.data_mut(|data| data.insert_temp(picker, context));
     let (_, jobs) = button_job_entries(app, false);
     let mut entries = vec![("selection".to_string(), tr!(app, "pen.wheel.from_context").to_string())];
-    entries.extend(
-        crate::pen_wheel::context_categories(
-            context,
-            &crate::pen_wheel::context_items(app, context, &crate::context_menu::items(app, &crate::context_menu::Target::Viewport)),
-        )
-        .into_iter()
-        .map(|item| {
+    let selection =
+        if crate::pen_wheel::context(app) == context { crate::context_menu::items(app, &crate::context_menu::Target::Viewport) } else { Vec::new() };
+    entries.extend(crate::pen_wheel::context_categories(context, &crate::pen_wheel::context_items(app, context, &selection)).into_iter().map(
+        |item| {
             (
                 format!("category:{}", item.id),
                 tr!(app, "prefs.pen.wheel_category", name = solidcraft_ui_text::tr_command(&item.id, &item.label)).to_string(),
             )
-        }),
-    );
+        },
+    ));
     entries.extend(jobs.into_iter().filter(|(value, _)| value.starts_with("cmd:")));
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
         hint_under_controls(ui, tr!(app, "pen.wheel.hint"), "pen_wheel_hint");
