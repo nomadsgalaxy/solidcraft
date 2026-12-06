@@ -116,7 +116,7 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
     );
     entries.extend(jobs.into_iter().filter(|(value, _)| value.starts_with("cmd:")));
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
-        hint_under_controls(ui, tr!(app, "prefs.pen.wheel_hint"), "pen_wheel_hint");
+        hint_under_controls(ui, tr!(app, "pen.wheel.hint"), "pen_wheel_hint");
         for position in 0..crate::pen_wheel::EDITABLE_SLOTS {
             let name = tr!(app, "prefs.pen.wheel_slot", number = &(position + 1).to_string()).to_string();
             ui_kit::row(ui, &name, |ui| {
@@ -173,7 +173,7 @@ fn wheel_picker(ui: &mut egui::Ui, position: usize, current: Option<&str>, entri
     let value = current.map_or_else(|| "selection".to_string(), |id| if id.starts_with("category:") { id.to_string() } else { format!("cmd:{id}") });
     let shown = picked_label(entries, &value, || {
         if current.is_some_and(|id| id.starts_with("category:")) {
-            crate::tr!("prefs.pen.wheel_category_missing").to_string()
+            crate::tr!("pen.wheel.category_unavailable").to_string()
         } else {
             current.unwrap_or_default().to_string()
         }

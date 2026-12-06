@@ -274,7 +274,7 @@ fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
                     context_categories(context(app), list)
                         .into_iter()
                         .find(|item| item.id == category_id)
-                        .unwrap_or_else(|| crate::context_menu::act(id, tr!(app, "prefs.pen.wheel_category_missing"), "dots").on(false))
+                        .unwrap_or_else(|| crate::context_menu::act(id, tr!(app, "pen.wheel.category_unavailable"), "dots").on(false))
                 } else {
                     fixed_wedge(app, id)
                 }
