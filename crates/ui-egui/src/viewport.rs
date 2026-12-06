@@ -11233,14 +11233,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
             && !crate::mouse_gesture::took_press(app)
             && !chord
-            && app.tool.is_none()
-            && app.dialog.is_none()
+            && ((app.tool.is_none() && app.dialog.is_none()) || crate::pen_wheel::context(app) == crate::pen_wheel::Context::SketchTool)
             && !(picks_joint_glyphs(app)
                 && crate::dialogs_assembly::joint_glyph_at(&crate::dialogs_assembly::joint_glyph_plan(app, &proj), p).is_some())
         {
             crate::pen_wheel::open(app, p, held_mods, true);
         }
-        if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
+        if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold && !crate::pen_wheel::is_open(app) {
             if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);

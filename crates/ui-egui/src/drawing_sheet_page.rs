@@ -781,7 +781,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::drawing_workspace::close_panel(app);
         } else {
             let held = crate::tool_modifiers::Held::from_modifiers(ui.input(|input| input.modifiers));
-            crate::context_menu::open(app, point, held);
+            if crate::pen_wheel::wants(app) {
+                crate::pen_wheel::open(app, point, held, false);
+            } else {
+                crate::context_menu::open(app, point, held);
+            }
         }
     }
     if owns_tools
