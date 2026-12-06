@@ -11239,7 +11239,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             crate::pen_wheel::open(app, p, held_mods, true);
         }
-        if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold && !crate::pen_wheel::is_open(app) {
+        if resp.secondary_clicked()
+            && !crate::mouse_gesture::took_press(app)
+            && !chord
+            && !finger_hold
+            && !(pen_wheel && crate::pen_wheel::is_open(app))
+        {
             if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);

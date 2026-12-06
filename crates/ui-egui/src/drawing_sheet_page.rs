@@ -785,7 +785,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // Other right-clicks finish the tool in hand, or open the menu under the pointer.
     if owns_tools
         && response.secondary_clicked()
-        && !crate::pen_wheel::is_open(app)
+        && !(crate::pen_wheel::wants(app) && crate::pen_wheel::is_open(app))
         && !crate::mouse_gesture::took_press(app)
         && let Some(point) = response.interact_pointer_pos().filter(|point| !crate::shell::covered(app, *point))
     {
