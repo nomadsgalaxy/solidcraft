@@ -24,7 +24,7 @@ pub(crate) const MORE: &str = "ui.penWheelMore";
 /// Wheel layouts follow existing editing and document state, independently of pointer input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Context {
+pub enum Context {
     Sketch,
     SketchTool,
     PartSelection,
@@ -34,7 +34,7 @@ pub(crate) enum Context {
     Drawing,
 }
 
-pub(crate) type Slots = [Option<String>; EDITABLE_SLOTS];
+pub type Slots = [Option<String>; EDITABLE_SLOTS];
 const EMPTY_SLOTS: Slots = [const { None }; EDITABLE_SLOTS];
 
 impl Context {
@@ -113,11 +113,10 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
     let mut primary = Vec::new();
     let mut groups = Vec::new();
     for tab in tabs {
-        for (panel, commands, count) in crate::toolbar_custom::panel_lists_for(app, tab) {
+        for (panel, commands, buttons) in crate::toolbar::panel_lists(app, tab) {
             if !crate::toolbar::panel_shown(app, tab, panel) || panel == "SELECT" {
                 continue;
             }
-            let buttons = crate::toolbar_custom::buttons(app, tab, panel, &commands, count);
             primary.extend(crate::toolbar::command_items(app, &buttons));
             let children = crate::toolbar::command_menu_items(app, tab, panel, &commands);
             if !children.is_empty() {
@@ -483,7 +482,7 @@ mod tests {
         app.session.execute("sketch.create", &serde_json::json!({"plane":"XY"})).unwrap();
         let list = context_items(&app, Context::Sketch, &[]);
         let groups = context_categories(Context::Sketch, &list);
-        for (panel, commands, _) in crate::toolbar_custom::panel_lists_for(&app, "SKETCH") {
+        for (panel, commands, _) in crate::toolbar::panel_lists(&app, "SKETCH") {
             let group = groups.iter().find(|group| group.id == format!("pen_group:SKETCH:{panel}")).unwrap();
             assert_eq!(group.children, crate::toolbar::command_menu_items(&app, "SKETCH", panel, &commands));
         }
