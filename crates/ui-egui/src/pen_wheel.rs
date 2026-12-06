@@ -104,15 +104,19 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
         }
         return rows;
     }
-    let tabs: &[&str] = match context {
-        Context::Sketch => &["SKETCH"],
-        Context::Assembly => &["ASSEMBLE"],
-        Context::Drawing => crate::workspace::DRAWING_TABS,
-        _ => &["MODEL"],
+    let mut tabs = match context {
+        Context::Sketch => vec!["SKETCH"],
+        Context::Assembly => vec!["ASSEMBLE"],
+        Context::Drawing => crate::workspace::DRAWING_TABS.to_vec(),
+        _ => vec!["MODEL"],
     };
+    if context == Context::Drawing {
+        tabs.sort_by_key(|tab| *tab != app.ui.tab.as_str());
+    }
     let mut primary = Vec::new();
     let mut groups = Vec::new();
     for tab in tabs {
+        let mut tab_groups = Vec::new();
         for (panel, commands, buttons) in crate::toolbar::panel_lists(app, tab) {
             if !crate::toolbar::panel_shown(app, tab, panel) || panel == "SELECT" {
                 continue;
@@ -122,8 +126,15 @@ pub(crate) fn context_items(app: &SolveApp, context: Context, selection: &[Item]
             if !children.is_empty() {
                 let mut group = Item::submenu(&format!("pen_group:{tab}:{panel}"), &crate::workspace::tab_name(panel), "dots", children);
                 group.enabled = group.children.iter().any(|item| item.enabled);
-                groups.push(group);
+                tab_groups.push(group);
             }
+        }
+        if context == Context::Drawing {
+            let mut group = Item::submenu(&format!("pen_tab:{tab}"), &crate::workspace::tab_name(tab), "dots", tab_groups);
+            group.enabled = group.children.iter().any(|item| item.enabled);
+            groups.push(group);
+        } else {
+            groups.extend(tab_groups);
         }
     }
     if context == Context::PartEmpty {
@@ -508,6 +519,22 @@ mod tests {
         assert_eq!(root[0].id, "sketch.line");
         assert_eq!(root.last().unwrap().id, MORE);
         assert!(groups.iter().all(|group| group.id.starts_with("pen_group:")));
+    }
+
+    #[test]
+    fn drawing_uses_the_current_ribbon_tab_and_keeps_its_panel_groups_separate() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.ui.tab = "DRAWING ANNOTATE".into();
+        let list = context_items(&app, context(&app), &[]);
+        let groups = context_categories(Context::Drawing, &list);
+        assert_eq!(groups.len(), crate::workspace::DRAWING_TABS.len());
+        assert_eq!(groups[0].id, "pen_tab:DRAWING ANNOTATE");
+        for tab in crate::workspace::DRAWING_TABS {
+            let group = groups.iter().find(|group| group.id == format!("pen_tab:{tab}")).unwrap();
+            for (panel, _, _) in crate::toolbar::panel_lists(&app, tab) {
+                assert!(group.children.iter().any(|item| item.id == format!("pen_group:{tab}:{panel}")));
+            }
+        }
     }
 
     #[test]
