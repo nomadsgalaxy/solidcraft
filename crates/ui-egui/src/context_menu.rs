@@ -4175,6 +4175,9 @@ pub fn describe(app: &SolveApp) -> Value {
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
     let mut rows = items(app, &app.menu.target);
+    if app.menu.wheel.is_some() {
+        rows = crate::pen_wheel::context_items(app, crate::pen_wheel::context(app), &rows);
+    }
     show_current_keys(app, &mut rows);
     /// A row with its `placeholder` flag, and a flyout's rows likewise.
     fn describe_items(items: Vec<Item>) -> Vec<Value> {
