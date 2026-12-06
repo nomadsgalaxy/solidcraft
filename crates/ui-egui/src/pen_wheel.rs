@@ -567,6 +567,20 @@ mod tests {
     }
 
     #[test]
+    fn wedge_overrides_follow_the_live_context_without_leaking_between_layouts() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        Context::PartEmpty.slots_mut(&mut app.preferences)[0] = Some("view.perspective".into());
+        Context::Sketch.slots_mut(&mut app.preferences)[0] = Some("edit.undo".into());
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "view.perspective");
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "edit.undo");
+        app.tool = crate::tools::Tool::for_command("sketch.line");
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "ui.row0");
+        Context::SketchTool.slots_mut(&mut app.preferences)[0] = Some("edit.redo".into());
+        assert_eq!(configured_wedges(&app, &rows(2), "More")[0].id, "edit.redo");
+    }
+
+    #[test]
     fn root_center_labels_name_the_context_and_part_roots_keep_their_wedges() {
         let app = SolveApp::new(Default::default(), Default::default());
         assert_eq!(Context::Sketch.center_label(&app), tr!(app, "pen.wheel.sketch"));
