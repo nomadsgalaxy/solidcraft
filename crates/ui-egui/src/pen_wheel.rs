@@ -189,7 +189,11 @@ pub(crate) fn is_open(app: &SolveApp) -> bool {
 
 /// Open the view's menu at `at` as the wheel. `flick`: the button that opened it is still down.
 pub(crate) fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held, flick: bool) {
-    crate::context_menu::open(app, at, held);
+    if context(app) == Context::SketchTool {
+        crate::context_menu::open_without_pick(app, at, held);
+    } else {
+        crate::context_menu::open(app, at, held);
+    }
     if app.viewport.context_menu == Some(at) && app.menu.target == crate::context_menu::Target::Viewport {
         app.menu.wheel = Some(Wheel { flick, ..Default::default() });
         app.menu.radial = false;
@@ -581,6 +585,20 @@ mod tests {
         assert_eq!(groups[1].label, app.tr_label(family.label));
         app.tool = crate::tools::Tool::for_command("sketch.ellipse");
         assert_eq!(wedges(&context_items(&app, context(&app), &[]), "More").len(), 2);
+    }
+
+    #[test]
+    fn opening_tool_options_does_not_select_the_sketch_point_under_the_pen() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &serde_json::json!({"plane":"XY", "view":app.docs.views.active().id})).unwrap();
+        let sketch = app.session.active_sketch.unwrap();
+        app.tool = crate::tools::Tool::for_command("sketch.circle.center");
+        app.viewport.hover = Some(crate::viewport::Hit::SketchPoint { sketch, id: "origin".into(), at: solidcore_record::Vec2::new(0.0, 0.0) });
+        let selection = app.session.selection.clone();
+        open(&mut app, pos2(640.0, 360.0), Default::default(), false);
+        assert!(is_open(&app));
+        assert_eq!(app.session.selection, selection);
+        assert_eq!(app.tool.as_ref().unwrap().cmd, "sketch.circle.center");
     }
 
     #[test]
