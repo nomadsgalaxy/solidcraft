@@ -1235,7 +1235,7 @@ pub struct SolveApp {
     pub(crate) pen_buttons: pen_buttons::State,
     /// The pen-tip release of a held click.
     held_pen_release: Option<egui::Pos2>,
-    held_pen_line_press: Option<egui::Pos2>,
+    held_pen_line_press: Option<(egui::Pos2, Vec<input_sources::PointerEvent>)>,
     /// What the app was last used with ([`SolveApp::last_input`]).
     last_input: pen::InputKind,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
@@ -5542,6 +5542,9 @@ impl SolveApp {
     /// readable in [`Self::pointers`] for navigation and tools. The web app calls this before each
     /// frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        if input.lost {
+            select_other::cancel_area_chip_touch(self);
+        }
         select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
@@ -5576,6 +5579,9 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        if input.lost {
+            select_other::cancel_area_chip_touch(self);
+        }
         select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
@@ -5607,7 +5613,7 @@ impl SolveApp {
         if self.viewport.pen_line_lost {
             self.pen.pen_release = None;
             if let Some((_, _, previous)) = self.viewport.pen_line_stroke.take()
-                && self.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && t.pts.len() == 1)
+                && self.tool.as_ref().is_some_and(|t| (t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)) && t.pts.len() == 1)
             {
                 self.tool = Some(previous);
             }
@@ -5631,6 +5637,9 @@ impl SolveApp {
     /// The frame's pen and taps, then the usual hook: Pencil mode keeps a finger in the view from clicking there and the pen's touches out of
     /// the frame, and a bare tip's press gets more room to wobble.
     fn input_with_pen(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, mut taps: pencil::PlatformTaps, mut pen: pen::PenFrame) {
+        if taps.lost {
+            select_other::cancel_area_chip_touch(self);
+        }
         select_other::area_chip_input(self, raw);
         pen.sanitize();
         taps.lost |= pen.samples.iter().any(|sample| sample.phase == pen::PenPhase::Cancel);
@@ -5693,7 +5702,7 @@ impl SolveApp {
         select_other::area_chip_input(self, raw);
         self.last_input = pen::input_kind(&pen, &raw.events).unwrap_or(self.last_input);
         self.pen = pen;
-        self.viewport.pen_line_press = press;
+        self.viewport.pen_line_press = press.map(|p| (p, Vec::new()));
         self.viewport.pen_line_lost = false;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
@@ -5718,7 +5727,7 @@ impl SolveApp {
             events.append(&mut raw.events);
             raw.events = events;
             self.pen.pen_release = self.pen.pen_release.or(self.held_pen_release.take());
-            self.viewport.pen_line_press = self.viewport.pen_line_press.or(self.held_pen_line_press.take());
+            self.viewport.pen_line_press = self.viewport.pen_line_press.take().or(self.held_pen_line_press.take());
         }
         let button = raw.events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. }));
         if let Some(i) = button
@@ -5727,6 +5736,20 @@ impl SolveApp {
             self.held_click = raw.events.split_off(i);
             self.held_pen_release = self.pen.pen_release.take();
             self.held_pen_line_press = self.viewport.pen_line_press.take();
+            if let Some((p, replay)) = self.held_pen_line_press.as_mut() {
+                let reported = &self.pointers.frame().events;
+                if let Some(contact) = replay.first().map(|e| e.id) {
+                    replay.extend(reported.iter().filter(|e| e.source == input_sources::Source::Pen && e.id == contact).cloned());
+                } else if let Some((start, down)) = reported
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| e.source == input_sources::Source::Pen && e.phase == input_sources::Phase::Down && e.sample.pos == *p)
+                {
+                    let contact = down.id;
+                    replay.extend(reported.iter().skip(start).filter(|e| e.source == input_sources::Source::Pen && e.id == contact).cloned());
+                }
+            }
         }
     }
 
