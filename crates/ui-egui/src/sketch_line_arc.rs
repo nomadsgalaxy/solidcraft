@@ -26,136 +26,45 @@ const AWAY: f32 = 20.0;
 /// How far a resting pointer may drift, as a hand does (screen points).
 const STILL: f32 = 2.0;
 
-/// A deliberate shake stays local and backtracks at least five points on each reversal,
-/// twice within 300 ms. The dead band ignores ordinary pen jitter; the corridor rejects loops.
-const WIGGLE_SECONDS: f64 = 0.30;
-const WIGGLE_LEG: f32 = 5.0;
-/// Establish direction before a full leg, so a small incoming move does not skew the shake.
-const WIGGLE_DIRECTION: f32 = 2.0;
-const WIGGLE_RADIUS: f32 = 12.0;
-const WIGGLE_CORRIDOR: f32 = 3.0;
-const WIGGLE_COOLDOWN: f64 = 0.45;
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PenWiggle {
     pub(crate) switched: bool,
     contact: Option<i64>,
-    origin: Option<(Pos2, f64)>,
-    axis: Option<egui::Vec2>,
-    extreme: f32,
-    direction: f32,
-    reversals: u8,
-    latest: Option<(Pos2, f64)>,
-    quiet_until: f64,
+    motion: solidcraft_pen_input::Wiggle,
 }
 
 impl PenWiggle {
-    fn seed(&mut self, p: Pos2, time: f64) {
-        self.origin = Some((p, time));
-        self.axis = None;
-        self.extreme = 0.0;
-        self.direction = 1.0;
-        self.reversals = 0;
-    }
-
-    fn sample(&mut self, p: Pos2, time: f64) -> bool {
-        if !p.is_finite() || !time.is_finite() || self.latest.is_some_and(|(_, last)| time <= last) {
-            return false;
-        }
-        let previous = self.latest;
-        self.latest = Some((p, time));
-        if time < self.quiet_until {
-            self.seed(p, time);
-            return false;
-        }
-        let Some((origin, since)) = self.origin else {
-            self.seed(p, time);
-            return false;
-        };
-        let delta = p - origin;
-        if (self.reversals > 0 && time - since > WIGGLE_SECONDS) || delta.length() > WIGGLE_RADIUS {
-            self.seed(p, time);
-            return false;
-        }
-        let Some(mut axis) = self.axis else {
-            if delta.length() >= WIGGLE_DIRECTION {
-                self.axis = Some(delta.normalized());
-                self.origin = Some((p, time));
-                self.extreme = 0.0;
-            }
-            return false;
-        };
-        if (delta.x * axis.y - delta.y * axis.x).abs() > WIGGLE_CORRIDOR {
-            if self.reversals == 0 && delta.dot(axis) < 0.0 {
-                // The incoming stroke need not point along the shake. Use the backtrack from
-                // its last forward point to establish the shake's axis.
-                axis = (-delta).normalized();
-                self.axis = Some(axis);
-            } else {
-                let step = previous.map(|(at, _)| p - at);
-                self.seed(p, time);
-                if let Some(step) = step.filter(|step| step.length() > 0.0 && step.length() <= WIGGLE_RADIUS) {
-                    self.axis = Some(step.normalized());
-                }
-                return false;
-            }
-        }
-        let along = delta.dot(axis);
-        if (along - self.extreme) * self.direction >= 0.0 {
-            self.extreme = along;
-            if self.reversals == 0 && along > 0.0 {
-                // Follow the current end until it turns back, rather than an older stroke point.
-                self.origin = Some((p, time));
-                self.extreme = 0.0;
-            }
-        } else if (along - self.extreme).abs() >= WIGGLE_LEG {
-            self.direction = -self.direction;
-            self.extreme = along;
-            self.reversals += 1;
-            if self.reversals == 1 {
-                // Count the turns, rather than time spent drawing or resting before the shake.
-                self.origin = Some((origin, time));
-            }
-            if self.reversals >= 2 {
-                self.quiet_until = time + WIGGLE_COOLDOWN;
-                self.seed(p, time);
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn event(&mut self, e: &crate::input_sources::PointerEvent) -> bool {
+    pub(crate) fn switches(&mut self, e: &crate::input_sources::PointerEvent) -> usize {
         use crate::input_sources::{Phase, Source};
         if e.source != Source::Pen {
-            return false;
+            return 0;
         }
         if e.phase == Phase::Down {
             // egui can paint another pass with the same platform frame.
-            if self.contact == Some(e.id) && self.latest.is_some_and(|(_, last)| e.sample.time <= last) {
-                return false;
+            if self.contact == Some(e.id) && self.motion.latest_time().is_some_and(|last| e.sample.time <= last) {
+                return 0;
             }
             *self = Self::default();
             self.contact = (e.on_canvas && e.buttons == 1 && e.button == Some(0)).then_some(e.id);
             // A press starts contact at its own sample; earlier history can be hovering.
             if self.contact.is_some() {
-                self.sample(e.sample.pos, e.sample.time);
+                self.motion.sample(e.sample.pos, e.sample.time);
             }
-            return false;
+            return 0;
         }
         if self.contact != Some(e.id) {
-            return false;
+            return 0;
         }
         let lift = e.phase == Phase::Up && e.buttons == 0;
         if !e.on_canvas || (e.buttons != 1 && !lift) || matches!(e.phase, Phase::Cancel | Phase::Leave) {
             let switched = self.switched;
             *self = Self { switched, ..Self::default() };
-            return false;
+            return 0;
         }
-        let mut detected = false;
+        let mut detected = 0;
         // Predicted positions never count as travel. Duplicate coalesced timestamps count once.
         for s in e.coalesced.iter().chain(std::iter::once(&e.sample)) {
-            detected |= self.sample(s.pos, s.time);
+            detected += usize::from(self.motion.sample(s.pos, s.time));
         }
         if lift {
             let switched = self.switched;
@@ -163,20 +72,26 @@ impl PenWiggle {
         }
         detected
     }
+
+    #[cfg(test)]
+    pub(crate) fn event(&mut self, e: &crate::input_sources::PointerEvent) -> bool {
+        self.switches(e) > 0
+    }
 }
 
 /// Read the reported tip samples while the viewport owns a pen stroke. This shares the hold
 /// trigger's switch and chip, but does not require the mouse hover preference.
-pub(crate) fn follow_pen(app: &mut SolveApp) {
+pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::PointerEvent]) {
     if !app.tool.as_ref().is_some_and(can_switch) || app.dialog.is_some() || crate::dim_view::editing() {
-        app.viewport.pen_line_wiggle = PenWiggle::default();
+        let switched = app.viewport.pen_line_wiggle.switched;
+        app.viewport.pen_line_wiggle = PenWiggle { switched, ..PenWiggle::default() };
         return;
     }
-    let mut detected = false;
-    for e in &app.pointers.frame().events {
-        detected |= app.viewport.pen_line_wiggle.event(e);
+    let mut detected = 0;
+    for e in replay.iter().chain(&app.pointers.frame().events) {
+        detected += app.viewport.pen_line_wiggle.switches(e);
     }
-    if detected {
+    for _ in 0..detected {
         switch(app);
         app.viewport.pen_line_wiggle.switched = true;
     }
