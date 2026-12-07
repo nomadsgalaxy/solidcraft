@@ -1550,8 +1550,18 @@ mod web {
                 })
                 .flatten();
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            // The raw stream carries Safari's stylus identity, which egui's Touch event lacks.
+            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
+            let pen_touches: Vec<_> = input
+                .touch_sources
+                .iter()
+                .filter_map(|(id, source)| {
+                    use solidcraft_ui_egui::input_sources::Source;
+                    matches!(source, Source::Pen | Source::Eraser).then_some(*id)
+                })
+                .collect();
             // The browser's buttons are already right: a focus move inside the page lets go of none.
-            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
+            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons_and_pen_touches(ctx, raw, &pen_touches);
             if let Some(from_eframe) = from_eframe {
                 let to_app = crate::pen::touch_frame_summary(&raw.events, true).unwrap_or_default();
                 log::warn!("touch-log: frame from eframe: {from_eframe}; to the app: {to_app}");
@@ -1570,8 +1580,6 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            // The raw pointer stream: the pen model, Pencil mode and pen clicks read the source from it.
-            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
             self.app.raw_input_hook_with_input(ctx, raw, input);
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
