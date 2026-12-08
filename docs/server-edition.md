@@ -144,6 +144,65 @@ The browser app asks for the token once, keeps it in that browser's storage for 
 origin, and sends it as the same header, only over HTTPS or to this computer. There are no cookies,
 so a page on another site can't make the browser use the token (no CSRF).
 
+## Several people (`--auth proxy`)
+
+Off by default: `--auth token` (one token, everyone is the same person) stays the default and
+needs none of this. With `--auth proxy`, people sign in at a reverse proxy in front of `serve`, the
+way open question 2 below leaves SSO and OIDC to the proxy, and `serve` decides what each person
+may reach.
+
+- **Who someone is** comes from the proxy, in `--user-header` (default `X-Forwarded-Email`), and
+  their groups in `--groups-header` (default `X-Forwarded-Groups`, comma-separated: an OIDC
+  provider's `groups` claim). Both are believed only from a `--trusted-proxy` address (default
+  `127.0.0.1` and `::1`) that also sends the secret from `--proxy-secret-file` in
+  `X-Serve-Proxy-Secret`. A name from anywhere else is refused (403), never ignored.
+- **What they reach** comes from the access file (`--access FILE`, TOML, outside the data
+  folder). Each person writes their own `users/<id>/`, made at their first sign-in. Grants give
+  folders to `*`, to a person, or to a `group:NAME` (a `[groups]` list, or a provider group such as
+  a Gitea team `group:org:team`), to `read` or to `write`. Admins write everything. Listings show
+  only what a person can reach, and everything else is refused with 403.
+
+  ```toml
+  admins = ["group:cad:admins"]
+
+  [[grant]]
+  path = "library"
+  who = ["*"]
+  can = "read"
+
+  [[grant]]
+  path = "projects/fixtures"
+  who = ["group:cad:fixtures", "ann@example.com"]
+  can = "write"
+  ```
+- **Read-only folders hold for agents too.** A person's MCP sessions get the same reach. A folder
+  they only read is open to `open` but refused to `save`, exports and anything else that writes,
+  even after a design from it is opened.
+- **Agents** can't follow a browser sign-in, so `/mcp` takes only a token. A signed-in person makes
+  personal access tokens in the app (Files on this server > Tokens for agents), each lasting 90
+  days and holding the groups the person had when making it. A token can't make or revoke another.
+  Only digests are kept, in `--state DIR` (outside the data folder). A session answers only the
+  person who started it, and `--user-sessions` (default 2) caps each person's sessions.
+- `SOLIDCRAFT_SERVE_TOKEN` or `--token-file`, if given, is an admin token for the operator's own
+  agents.
+
+An oauth2-proxy in front, for an OIDC provider (Gitea here), with a TLS proxy such as Caddy before
+it:
+
+```sh
+oauth2-proxy --http-address 127.0.0.1:4180 --upstream http://127.0.0.1:8787 \
+  --provider oidc --oidc-issuer-url https://git.example.com --client-id … --client-secret-file … \
+  --scope "openid profile email groups" --code-challenge-method S256 --oidc-groups-claim groups \
+  --email-domain '*' --cookie-secret-file … --cookie-secure --redirect-url https://cad.example.com/oauth2/callback \
+  --pass-user-headers --skip-auth-route '^/mcp' --skip-auth-route '^/api/v1/health$' \
+  --alpha-config … # or a static header: X-Serve-Proxy-Secret
+solidcraft-cli serve --auth proxy --dir /srv/designs --web /srv/solidcraft-web --access /etc/solidcraft/access.toml \
+  --state /var/lib/solidcraft --proxy-secret-file /etc/solidcraft/proxy-secret
+```
+
+The proxy must overwrite any `X-Forwarded-Email`, `X-Forwarded-Groups` and `X-Serve-Proxy-Secret`
+a client sends. Grants are read at start, so restart `serve` after changing them.
+
 ## HTTP API
 
 All under `/api/v1/`, JSON unless the call moves a file's bytes. Paths are relative to the
