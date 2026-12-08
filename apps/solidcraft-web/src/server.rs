@@ -185,6 +185,26 @@ mod web {
         pub etags: RefCell<HashMap<String, String>>,
         /// The design `serve --dir DESIGN.sc` named was asked for (once per page).
         pub opened_start: Cell<bool>,
+        /// People sign in at the server's proxy (`serve --auth proxy`): no token to ask for.
+        pub proxy: Cell<bool>,
+        /// Who is signed in, and their own folder (with a proxy).
+        pub user: RefCell<String>,
+        pub home: RefCell<String>,
+        /// The "Tokens for agents" part is shown, the person's tokens, the name field, and a
+        /// token just made (shown this once).
+        pub tokens_open: Cell<bool>,
+        pub tokens: RefCell<Vec<TokenRow>>,
+        pub token_name: RefCell<String>,
+        pub made_token: RefCell<Option<String>>,
+    }
+
+    /// One personal access token, as listed (never its secret).
+    #[derive(Clone)]
+    pub struct TokenRow {
+        pub id: String,
+        pub name: String,
+        /// When it stops working, in seconds since 1970.
+        pub expires: u64,
     }
 
     impl Server {
@@ -251,7 +271,8 @@ mod web {
         init.set_method(method);
         init.set_headers(&headers);
         init.set_cache(web_sys::RequestCache::NoStore);
-        init.set_credentials(web_sys::RequestCredentials::Omit);
+        // serve sets no cookies; a sign-in proxy in front (`serve --auth proxy`) needs its own.
+        init.set_credentials(web_sys::RequestCredentials::SameOrigin);
         let array;
         if let Some(b) = body {
             array = Uint8Array::from(b);
@@ -268,9 +289,22 @@ mod web {
     pub fn detect(files: &Rc<Files>) {
         let files = files.clone();
         spawn_local(async move {
-            let present = matches!(request("GET", "api/v1/health", None, &[]).await, Ok(r) if r.status == 200
-                && r.json().get("ok").and_then(serde_json::Value::as_bool) == Some(true));
+            let health = request("GET", "api/v1/health", None, &[]).await.ok().filter(|r| r.status == 200).map(|r| r.json());
+            let present = health.as_ref().is_some_and(|h| h.get("ok").and_then(serde_json::Value::as_bool) == Some(true));
             files.server.present.set(Some(present));
+            if present && health.as_ref().and_then(|h| h.get("auth")).and_then(serde_json::Value::as_str) == Some("proxy") {
+                files.server.proxy.set(true);
+                // Signed in already (the proxy let the page through): start in their own folder.
+                if let Ok(info) = request("GET", "api/v1/info", None, &[]).await
+                    && info.status == 200
+                {
+                    let user = info.json().get("user").cloned().unwrap_or_default();
+                    let text = |k: &str| user.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                    *files.server.user.borrow_mut() = text("id");
+                    *files.server.home.borrow_mut() = text("home");
+                    *files.server.dir.borrow_mut() = text("home");
+                }
+            }
             if present {
                 files.server.panel.set(true);
                 refresh(&files);
@@ -312,6 +346,9 @@ mod web {
                         open(&files, &start);
                     }
                 }
+                Ok(r) if r.status == 401 && files.server.proxy.get() => {
+                    files.say("Your sign-in has ended. Reload the page to sign in again.".to_string(), true);
+                }
                 Ok(r) if r.status == 401 => files.server.needs_token.set(true),
                 // The folder went away: back to the top.
                 Ok(r) if r.status == 404 && !dir.is_empty() => {
@@ -325,6 +362,67 @@ mod web {
             files.server.listing.set(false);
             files.wake();
         });
+    }
+
+    /// List the signed-in person's tokens for agents.
+    pub fn load_tokens(files: &Rc<Files>) {
+        let files = files.clone();
+        spawn_local(async move {
+            match request("GET", "api/v1/tokens", None, &[]).await {
+                Ok(r) if r.status == 200 => {
+                    let rows = r.json().get("tokens").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+                    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                    *files.server.tokens.borrow_mut() = rows
+                        .iter()
+                        .map(|t| TokenRow {
+                            id: text(t, "id"),
+                            name: text(t, "name"),
+                            expires: t.get("expires").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                        })
+                        .collect();
+                }
+                Ok(r) => files.say(status_text(r.status, "Tokens", &r.said()), true),
+                Err(e) => files.say(e, true),
+            }
+            files.wake();
+        });
+    }
+
+    /// Make a token for an agent, named `name`; its secret is shown once.
+    pub fn make_token(files: &Rc<Files>, name: &str) {
+        let (files, body) = (files.clone(), serde_json::json!({"name": name.trim()}).to_string());
+        spawn_local(async move {
+            match request("POST", "api/v1/tokens", Some(body.as_bytes()), &[("Content-Type", "application/json")]).await {
+                Ok(r) if r.status == 201 => {
+                    *files.server.made_token.borrow_mut() = r.json().get("token").and_then(serde_json::Value::as_str).map(String::from);
+                    files.server.token_name.borrow_mut().clear();
+                    load_tokens(&files);
+                }
+                Ok(r) => files.say(status_text(r.status, "The token", &r.said()), true),
+                Err(e) => files.say(e, true),
+            }
+            files.wake();
+        });
+    }
+
+    /// Revoke the token `id`: agents using it are refused from now on.
+    pub fn revoke_token(files: &Rc<Files>, id: &str) {
+        let (files, url) = (files.clone(), format!("api/v1/tokens/{}", super::encode(id)));
+        spawn_local(async move {
+            match request("DELETE", &url, None, &[]).await {
+                Ok(r) if r.status == 204 => load_tokens(&files),
+                Ok(r) => files.say(status_text(r.status, "The token", &r.said()), true),
+                Err(e) => files.say(e, true),
+            }
+            files.wake();
+        });
+    }
+
+    /// Sign out at the proxy (oauth2-proxy's own address for it).
+    pub fn sign_out() {
+        if let Some(w) = web_sys::window() {
+            let _ = w.location().set_href("/oauth2/sign_out");
+        }
     }
 
     /// Make the folder `name` in the folder shown.

@@ -1298,7 +1298,7 @@ mod web {
                         ui.label("This server is reached over plain HTTP, so the page won't send it the token. Open it over HTTPS.");
                         return;
                     }
-                    if server.needs_token.get() {
+                    if server.needs_token.get() && !server.proxy.get() {
                         ui.label("Enter the token the server was started with. It is kept in this browser.");
                         let mut token = server.token_input.borrow_mut();
                         ui.horizontal(|ui| {
@@ -1309,6 +1309,9 @@ mod web {
                             }
                         });
                         return;
+                    }
+                    if server.proxy.get() {
+                        ui.weak(format!("Signed in as {}", server.user.borrow()));
                     }
                     let dir = server.dir.borrow().clone();
                     // The path bar: the top, then each folder down to this one.
@@ -1337,11 +1340,55 @@ mod web {
                             if ui_kit::button(ui, "Files in this browser…", ui_kit::Button::Normal).clicked() {
                                 act = Some(("browser", String::new()));
                             }
-                            if ui_kit::button(ui, "Forget token", ui_kit::Button::Normal).clicked() {
+                            if server.proxy.get() {
+                                if ui_kit::button(ui, "Tokens for agents…", ui_kit::Button::Normal).clicked() {
+                                    act = Some(("tokens", String::new()));
+                                }
+                                if ui_kit::button(ui, "Sign out", ui_kit::Button::Normal).clicked() {
+                                    act = Some(("sign_out", String::new()));
+                                }
+                            } else if ui_kit::button(ui, "Forget token", ui_kit::Button::Normal).clicked() {
                                 act = Some(("forget", String::new()));
                             }
                         }
                     });
+                    if server.proxy.get() && server.tokens_open.get() && server.save_as.borrow().is_none() {
+                        ui.separator();
+                        ui.label(
+                            "Tokens let your agents (Claude Code, Codex and the like) use this server as you, over MCP at /mcp. They last 90 days.",
+                        );
+                        if let Some(made) = server.made_token.borrow().as_ref() {
+                            ui.label("Your new token. Copy it now: it isn't shown again.");
+                            ui.horizontal(|ui| {
+                                ui.monospace(made);
+                                if ui_kit::button(ui, "Copy", ui_kit::Button::Small).clicked() {
+                                    ui.ctx().copy_text(made.clone());
+                                }
+                            });
+                        }
+                        ui_kit::name_list(ui, "server_tokens", &["Name", "Expires", "Actions"], "No tokens yet.", |list| {
+                            for t in server.tokens.borrow().iter() {
+                                list.row(&t.id, |row| {
+                                    row.name(&t.name);
+                                    let days = (t.expires as f64 - js_sys::Date::now() / 1000.0) / 86_400.0;
+                                    row.cell(|ui| ui.weak(format!("in {} days", days.max(0.0).ceil())));
+                                    row.cell(|ui| {
+                                        if ui_kit::button(ui, "Revoke", ui_kit::Button::Small).clicked() {
+                                            act = Some(("revoke", t.id.clone()));
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let mut name = server.token_name.borrow_mut();
+                            let field = ui.add(egui::TextEdit::singleline(&mut *name).hint_text("Token name, such as laptop Claude Code"));
+                            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (ui_kit::button(ui, "Make token", ui_kit::Button::Normal).clicked() || enter) && !name.trim().is_empty() {
+                                act = Some(("make_token", name.clone()));
+                            }
+                        });
+                    }
                     if let Some(name) = server.new_folder.borrow_mut().as_mut() {
                         ui.horizontal(|ui| {
                             let field = ui.add(egui::TextEdit::singleline(name).hint_text("Folder name"));
@@ -1428,6 +1475,17 @@ mod web {
                     files.server.folders.borrow_mut().clear();
                 }
                 "refresh" => crate::server::refresh(&files),
+                "tokens" => {
+                    let open = !files.server.tokens_open.get();
+                    files.server.tokens_open.set(open);
+                    *files.server.made_token.borrow_mut() = None;
+                    if open {
+                        crate::server::load_tokens(&files);
+                    }
+                }
+                "make_token" => crate::server::make_token(&files, &value),
+                "revoke" => crate::server::revoke_token(&files, &value),
+                "sign_out" => crate::server::sign_out(),
                 "go" => crate::server::go(&files, &value),
                 "mkdir" => {
                     *files.server.new_folder.borrow_mut() = None;
