@@ -2064,7 +2064,14 @@ mod tests {
         let expected = ((roots.capacity() + design_roots.capacity()) * std::mem::size_of::<std::path::PathBuf>()
             + roots[0].capacity()
             + design_roots[0].capacity()) as u64;
-        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false, follow_open_design: false };
+        let scope = super::PathScope {
+            roots,
+            design_roots,
+            rejected: Vec::new(),
+            roots_skip_hidden: false,
+            follow_open_design: false,
+            read_only: Vec::new(),
+        };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);
