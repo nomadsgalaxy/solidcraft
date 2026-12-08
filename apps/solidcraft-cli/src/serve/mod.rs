@@ -408,9 +408,10 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     let path = head.path.as_str();
     let method = head.method.as_str();
     if path == "/api/v1/health" {
-        let auth = if config.people.is_some() { "proxy" } else { "token" };
+        // Says nothing else with one token; with several people, the app needs to know not to ask.
+        let health = if config.people.is_some() { json!({"ok": true, "auth": "proxy"}) } else { json!({"ok": true}) };
         return match method {
-            "GET" | "HEAD" => Ok(Response::json(200, &json!({"ok": true, "auth": auth}))),
+            "GET" | "HEAD" => Ok(Response::json(200, &health)),
             _ => Err(HttpError::new(405, "GET only")),
         };
     }
