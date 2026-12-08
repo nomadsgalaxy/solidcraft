@@ -1,0 +1,247 @@
+//! Who may read and write what in the data folder, with several people (`--auth proxy`,
+//! docs/server-edition.md "Several people"). The access file (`--access FILE`, TOML, kept outside
+//! the data folder so nobody changes their own access by saving a file) grants folders to people
+//! and groups; each person also writes their own `users/<id>/`. Admins write everything. A
+//! `group:NAME` is a group in `[groups]`, or one the sign-in provider puts the person in (its
+//! `groups` claim, which the proxy passes on: a Gitea team is `group:org:team`).
+//!
+//! ```toml
+//! admins = ["anthony@example.com", "group:cad:admins"]
+//!
+//! [groups]
+//! library-editors = ["anthony@example.com"]
+//!
+//! [[grant]]
+//! path = "library"
+//! who = ["*"]
+//! can = "read"
+//!
+//! [[grant]]
+//! path = "library"
+//! who = ["group:library-editors"]
+//! can = "write"
+//! ```
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use solidcraft_engine::io::vfs::PathScope;
+
+/// The folder every person's own folder is made in.
+pub const USERS: &str = "users";
+/// The largest access file read.
+const MAX_FILE: usize = 1 << 20;
+/// At most this many grants, groups and names in each list.
+const MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Can {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    path: String,
+    who: Vec<String>,
+    can: Can,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    #[serde(default)]
+    admins: Vec<String>,
+    #[serde(default)]
+    groups: HashMap<String, Vec<String>>,
+    #[serde(default, rename = "grant")]
+    grants: Vec<Grant>,
+}
+
+/// What one person may reach, as folders relative to the data folder (`""`: all of it).
+#[derive(Debug, Default, PartialEq)]
+pub struct Reach {
+    pub write: Vec<String>,
+    pub read: Vec<String>,
+    pub admin: bool,
+    /// Their own folder.
+    pub home: String,
+}
+
+impl Access {
+    /// The access file at `path`, checked.
+    pub fn load(path: &str) -> Result<Access, String> {
+        let bytes = solidcraft_engine::io::vfs::read(path, MAX_FILE).map_err(|e| format!("--access {path}: {e}"))?;
+        let text = String::from_utf8(bytes).map_err(|_| format!("--access {path}: not UTF-8 text"))?;
+        Access::parse(&text).map_err(|e| format!("--access {path}: {e}"))
+    }
+
+    pub fn parse(text: &str) -> Result<Access, String> {
+        let mut access: Access = toml::from_str(text).map_err(|e| e.to_string())?;
+        if access.grants.len() > MAX_ENTRIES || access.groups.len() > MAX_ENTRIES || access.admins.len() > MAX_ENTRIES {
+            return Err(format!("at most {MAX_ENTRIES} admins, groups and grants"));
+        }
+        for name in access.groups.values_mut().flatten() {
+            *name = user_id(name).ok_or_else(|| format!("`{name}` is not a user name"))?;
+        }
+        for name in &mut access.admins {
+            *name = who(name).ok_or_else(|| format!("admin `{name}` is not a user name or `group:NAME`"))?;
+        }
+        for g in &mut access.grants {
+            g.path = g.path.trim_matches('/').to_string();
+            super::files::check_folder(&g.path).map_err(|e| format!("grant path `{}`: {}", g.path, e.message))?;
+            if g.who.is_empty() || g.who.len() > MAX_ENTRIES {
+                return Err(format!("grant `{}`: `who` names nobody", g.path));
+            }
+            for w in &mut g.who {
+                *w = who(w).ok_or_else(|| format!("grant `{}`: `{w}` is not `*`, a user name or `group:NAME`", g.path))?;
+            }
+        }
+        Ok(access)
+    }
+
+    /// What `id` (a checked [`user_id`]) may reach, in the sign-in provider's `groups` (lower case).
+    pub fn reach(&self, id: &str, groups: &[String]) -> Reach {
+        let home = format!("{USERS}/{id}");
+        let named = |w: &String| {
+            w == "*"
+                || w == id
+                || w.strip_prefix("group:")
+                    .is_some_and(|g| groups.iter().any(|mine| mine == g) || self.groups.get(g).is_some_and(|members| members.iter().any(|m| m == id)))
+        };
+        if self.admins.iter().any(named) {
+            return Reach { write: vec![String::new()], read: Vec::new(), admin: true, home };
+        }
+        let mut reach = Reach { write: vec![home.clone()], home, ..Reach::default() };
+        for g in self.grants.iter().filter(|g| g.who.iter().any(named)) {
+            let list = if g.can == Can::Write { &mut reach.write } else { &mut reach.read };
+            if !list.contains(&g.path) {
+                list.push(g.path.clone());
+            }
+        }
+        // A folder written is read too; listed once, as written.
+        let write = reach.write.clone();
+        reach.read.retain(|r| !write.contains(r));
+        reach
+    }
+}
+
+/// `*`, a user name or `group:NAME` from the access file, checked (a group name in lower case).
+fn who(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw == "*" {
+        return Some(raw.into());
+    }
+    match raw.strip_prefix("group:") {
+        Some(g) => group_name(g).map(|g| format!("group:{g}")),
+        None => user_id(raw),
+    }
+}
+
+/// A group name from the access file or the sign-in provider: lower case, visible characters, no
+/// commas (the proxy's header lists groups with commas).
+pub fn group_name(raw: &str) -> Option<String> {
+    let g = raw.trim().to_lowercase();
+    (!g.is_empty() && g.len() <= 256 && !g.contains(',') && !g.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(g)
+}
+
+/// A person's name from the proxy or the access file as the id their folder is named by: trimmed,
+/// lower case, one folder name the path rules accept (no `/`, `\`, `:`, no leading dot).
+pub fn user_id(raw: &str) -> Option<String> {
+    let id = raw.trim().to_lowercase();
+    (!id.is_empty() && id.len() <= 254 && !id.contains('/') && super::files::check_folder(&id).is_ok()).then_some(id)
+}
+
+impl Reach {
+    /// The scopes for this person: the file API's (their folders only) and an MCP session's
+    /// (also the session's scratch folder). Their own folder is made first; a granted folder that
+    /// doesn't exist is left out until it does.
+    pub fn scopes(&self, root: &Path) -> (PathScope, PathScope) {
+        if !self.admin {
+            let _ = std::fs::create_dir_all(root.join(USERS));
+            let _ = std::fs::create_dir(root.join(&self.home));
+        }
+        let abs = |list: &[String]| list.iter().map(|r| if r.is_empty() { root.to_path_buf() } else { root.join(r) }).collect::<Vec<PathBuf>>();
+        let (write, read) = (abs(&self.write), abs(&self.read));
+        let http = PathScope::new(write.clone()).with_read_only(read.clone());
+        let mcp = solidcraft_mcp::agent_scope_with(None, write).with_read_only(read);
+        (http, mcp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grants_follow_names_groups_and_everyone() {
+        let access = Access::parse(
+            r#"
+admins = ["Boss@Example.com"]
+[groups]
+editors = ["ed@example.com"]
+[[grant]]
+path = "library/"
+who = ["*"]
+can = "read"
+[[grant]]
+path = "library"
+who = ["group:editors"]
+can = "write"
+[[grant]]
+path = "projects/case"
+who = ["ann@example.com"]
+can = "write"
+[[grant]]
+path = "projects/shop"
+who = ["group:SOP:Shop"]
+can = "write"
+"#,
+        )
+        .unwrap();
+        // A team from the sign-in provider's groups claim.
+        let shop = access.reach("zoe@example.com", &["sop:shop".to_string()]);
+        assert_eq!(shop.write, ["users/zoe@example.com", "projects/shop"]);
+        assert_eq!(shop.read, ["library"]);
+        let admins = Access::parse("admins = [\"group:cad:admins\"]").unwrap();
+        assert!(admins.reach("x@example.com", &["cad:admins".to_string()]).admin);
+        assert!(!admins.reach("x@example.com", &["cad:users".to_string()]).admin);
+        let ann = access.reach("ann@example.com", &[]);
+        assert_eq!(ann.write, ["users/ann@example.com", "projects/case"]);
+        assert_eq!(ann.read, ["library"]);
+        assert!(!ann.admin);
+        let ed = access.reach("ed@example.com", &[]);
+        assert_eq!(ed.write, ["users/ed@example.com", "library"]);
+        assert!(ed.read.is_empty(), "written, so not listed again as read");
+        let boss = access.reach("boss@example.com", &[]);
+        assert!(boss.admin && boss.write == [""]);
+        let nobody = Access::default().reach("x@example.com", &[]);
+        assert_eq!((nobody.write, nobody.read), (vec!["users/x@example.com".to_string()], vec![]));
+    }
+
+    #[test]
+    fn a_bad_access_file_is_refused() {
+        for (bad, why) in [
+            ("[[grant]]\npath = \"../x\"\nwho = [\"*\"]\ncan = \"read\"", "a path out of the folder"),
+            ("[[grant]]\npath = \".git\"\nwho = [\"*\"]\ncan = \"read\"", "a hidden folder"),
+            ("[[grant]]\npath = \"lib\"\nwho = [\"group:a,b\"]\ncan = \"read\"", "a group name with a comma"),
+            ("[[grant]]\npath = \"lib\"\nwho = []\ncan = \"read\"", "nobody"),
+            ("[[grant]]\npath = \"lib\"\nwho = [\"*\"]\ncan = \"delete\"", "an unknown ability"),
+            ("admins = [\"a/b\"]", "a user name with a slash"),
+            ("owners = []", "an unknown key"),
+        ] {
+            assert!(Access::parse(bad).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn user_ids_are_one_safe_folder_name() {
+        assert_eq!(user_id(" Ann@Example.COM ").as_deref(), Some("ann@example.com"));
+        for bad in ["", ".hidden", "a/b", "a\\b", "c:x", "..", "x\u{7}"] {
+            assert_eq!(user_id(bad), None, "{bad:?}");
+        }
+    }
+}

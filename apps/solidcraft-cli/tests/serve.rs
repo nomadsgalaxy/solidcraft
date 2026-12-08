@@ -53,8 +53,14 @@ fn start_with(tag: &str, extra: &[&str], prepare: impl FnOnce(&std::path::Path) 
     let data = dir.0.join("data");
     std::fs::create_dir_all(&data).unwrap();
     let target = prepare(&data).unwrap_or_else(|| data.clone());
+    let args: Vec<std::ffi::OsString> = extra.iter().map(|a| a.into()).collect();
+    launch(dir, data, target, &args, token)
+}
+
+/// Run serve over `target` (in `data`, in `dir`) with `args`.
+fn launch(dir: TempDir, data: PathBuf, target: PathBuf, args: &[std::ffi::OsString], token: Option<&str>) -> Server {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
-    cmd.args(["serve", "--listen", "127.0.0.1:0", "--dir"]).arg(&target).args(extra);
+    cmd.args(["serve", "--listen", "127.0.0.1:0", "--dir"]).arg(&target).args(args);
     match token {
         Some(t) => cmd.env("SOLIDCRAFT_SERVE_TOKEN", t),
         None => cmd.env_remove("SOLIDCRAFT_SERVE_TOKEN"),
@@ -134,28 +140,42 @@ fn authed(addr: &str, method: &str, path: &str, extra: &[(&str, &str)], body: &[
 
 /// One MCP message in, its reply out.
 fn mcp(addr: &str, session: Option<&str>, msg: &Value) -> Reply {
-    let mut extra = vec![("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
+    mcp_as(addr, &bearer(), session, msg)
+}
+
+/// [`mcp`] with `auth` as the Authorization header.
+fn mcp_as(addr: &str, auth: &str, session: Option<&str>, msg: &Value) -> Reply {
+    let mut extra = vec![("Authorization", auth), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
     if let Some(s) = session {
         extra.push(("Mcp-Session-Id", s));
     }
-    authed(addr, "POST", "/mcp", &extra, msg.to_string().as_bytes())
+    request(addr, "POST", "/mcp", &extra, msg.to_string().as_bytes())
 }
 
 /// An initialized MCP session's id.
 fn initialize(addr: &str) -> String {
+    initialize_as(addr, &bearer())
+}
+
+fn initialize_as(addr: &str, auth: &str) -> String {
     let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}});
-    let r = mcp(addr, None, &init);
+    let r = mcp_as(addr, auth, None, &init);
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert!(r.json()["result"]["serverInfo"]["name"].is_string(), "{}", r.json());
     let id = r.header("Mcp-Session-Id").expect("a session id").to_string();
-    let note = mcp(addr, Some(&id), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let note = mcp_as(addr, auth, Some(&id), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     assert_eq!(note.status, 202);
     id
 }
 
 fn tool(addr: &str, session: &str, name: &str, args: Value) -> Value {
-    let r = mcp(addr, Some(session), &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+    tool_as(addr, &bearer(), session, name, args)
+}
+
+fn tool_as(addr: &str, auth: &str, session: &str, name: &str, args: Value) -> Value {
+    let r =
+        mcp_as(addr, auth, Some(session), &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}}));
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     r.json()["result"].clone()
 }
@@ -494,4 +514,170 @@ fn a_reverse_proxy_may_serve_it_under_several_names() {
         assert_eq!(get(&allowed.addr, &allowed.addr, origin), 200, "{origin} allowed by --allow-origin");
     }
     assert_eq!(get(&allowed.addr, &allowed.addr, "https://evil.example"), 403, "an origin not named is still refused");
+}
+
+const PROXY_SECRET: &str = "fedcba9876543210fedcba9876543210-proxy-secret";
+
+/// serve with several people (`--auth proxy`) over a data folder `prepare` fills, with `access`
+/// as the access file and `more` arguments; the proxy's files sit beside the data folder.
+fn start_people(tag: &str, access: &str, more: &[&str], prepare: impl FnOnce(&std::path::Path)) -> Server {
+    let dir = TempDir::new(tag);
+    let data = dir.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    prepare(&data);
+    let (access_file, secret, state) = (dir.0.join("access.toml"), dir.0.join("proxy-secret"), dir.0.join("state"));
+    std::fs::write(&access_file, access).unwrap();
+    std::fs::write(&secret, format!("{PROXY_SECRET}\n")).unwrap();
+    let mut args: Vec<std::ffi::OsString> = ["--auth", "proxy", "--access"].iter().map(|a| a.into()).collect();
+    args.push(access_file.into());
+    args.push("--state".into());
+    args.push(state.into());
+    args.push("--proxy-secret-file".into());
+    args.push(secret.into());
+    args.extend(more.iter().map(|a| a.into()));
+    launch(dir, data.clone(), data, &args, None)
+}
+
+/// A request as the proxy sends it for `user` (in `groups`).
+fn as_person(addr: &str, user: &str, groups: &str, method: &str, path: &str, body: &[u8]) -> Reply {
+    request(addr, method, path, &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", user), ("X-Forwarded-Groups", groups)], body)
+}
+
+const PEOPLE_ACCESS: &str = r#"
+[[grant]]
+path = "library"
+who = ["*"]
+can = "read"
+
+[[grant]]
+path = "projects/shop"
+who = ["group:sop:shop"]
+can = "write"
+"#;
+
+#[test]
+fn the_proxy_is_believed_only_with_its_secret_from_its_address() {
+    let s = start_people("people-auth", PEOPLE_ACCESS, &[], |_| {});
+    let info = |headers: &[(&str, &str)]| request(&s.addr, "GET", "/api/v1/info", headers, b"").status;
+    assert_eq!(info(&[]), 401, "nobody named");
+    assert_eq!(info(&[("X-Forwarded-Email", "ann@example.com")]), 403, "a name without the proxy's secret");
+    assert_eq!(info(&[("X-Forwarded-Email", "ann@example.com"), ("X-Serve-Proxy-Secret", "wrong-secret-wrong-secret-wrong-secret")]), 403);
+    assert_eq!(info(&[("X-Forwarded-Email", "ann/../bob@example.com"), ("X-Serve-Proxy-Secret", PROXY_SECRET)]), 403, "a name no folder can have");
+    let me = as_person(&s.addr, "Ann@Example.com", "", "GET", "/api/v1/info", b"").json();
+    assert_eq!(me["user"]["id"], "ann@example.com", "{me}");
+    assert_eq!(me["user"]["home"], "users/ann@example.com");
+    assert_eq!(me["auth"], "proxy");
+    assert!(s.data.join("users/ann@example.com").is_dir(), "a person's own folder is made at sign-in");
+    // Agents need a token: the proxy's word is not enough on /mcp.
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    assert_eq!(as_person(&s.addr, "ann@example.com", "", "POST", "/mcp", init.to_string().as_bytes()).status, 401);
+    assert_eq!(request(&s.addr, "GET", "/api/v1/health", &[], b"").json()["auth"], "proxy");
+
+    // From an address that isn't the proxy's, even the right secret is refused.
+    let elsewhere = start_people("people-elsewhere", PEOPLE_ACCESS, &["--trusted-proxy", "10.255.255.1"], |_| {});
+    assert_eq!(as_person(&elsewhere.addr, "ann@example.com", "", "GET", "/api/v1/info", b"").status, 403);
+}
+
+#[test]
+fn people_reach_their_own_folder_and_what_they_are_granted() {
+    let s = start_people("people-folders", PEOPLE_ACCESS, &[], |data| {
+        for (path, text) in [("library/part.sc", "part"), ("users/bob@example.com/secret.sc", "bob's"), ("projects/shop/jig.sc", "jig")] {
+            std::fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            std::fs::write(data.join(path), text).unwrap();
+        }
+    });
+    let ann = |method: &str, path: &str, body: &[u8]| as_person(&s.addr, "ann@example.com", "", method, path, body);
+    let names = |r: &Reply, key: &str| r.json()[key].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let top = ann("GET", "/api/v1/folder", b"");
+    assert_eq!(names(&top, "folders"), ["library", "users"], "projects/shop isn't Ann's: {}", top.json());
+    assert_eq!(names(&ann("GET", "/api/v1/folder/users", b""), "folders"), ["ann@example.com"], "nobody else's folder shows");
+    assert_eq!(ann("GET", "/api/v1/folder/users/bob@example.com", b"").status, 403);
+    assert_eq!(ann("GET", "/api/v1/files/users/bob@example.com/secret.sc", b"").status, 403);
+    assert_eq!(ann("GET", "/api/v1/files/library/part.sc", b"").body, b"part");
+    assert_eq!(ann("PUT", "/api/v1/files/library/part.sc", b"changed").status, 403, "the library is read only");
+    assert_eq!(ann("PUT", "/api/v1/files/library/new.sc", b"new").status, 403);
+    assert_eq!(ann("DELETE", "/api/v1/files/library/part.sc", b"").status, 403);
+    assert_eq!(ann("PUT", "/api/v1/folder/library/sub", b"").status, 403);
+    assert_eq!(ann("PUT", "/api/v1/files/users/ann@example.com/mine.sc", b"mine").status, 200);
+    assert_eq!(ann("PUT", "/api/v1/files/mine.sc", b"top").status, 403, "the top of the folder isn't hers");
+    let listed: Vec<String> =
+        ann("GET", "/api/v1/files", b"").json()["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect();
+    assert_eq!(listed, ["library/part.sc", "users/ann@example.com/mine.sc"]);
+    assert_eq!(std::fs::read(s.data.join("library/part.sc")).unwrap(), b"part");
+    assert!(!s.data.join("library/new.sc").exists() && !s.data.join("mine.sc").exists());
+
+    // A team from the provider's groups claim opens its project.
+    let shop = |method: &str, path: &str, body: &[u8]| as_person(&s.addr, "zoe@example.com", "sop:shop, sop:all", method, path, body);
+    assert_eq!(names(&shop("GET", "/api/v1/folder", b""), "folders"), ["library", "projects", "users"]);
+    assert_eq!(shop("PUT", "/api/v1/files/projects/shop/jig.sc", b"jig 2").status, 200);
+    assert_eq!(ann("GET", "/api/v1/files/projects/shop/jig.sc", b"").status, 403);
+}
+
+#[test]
+fn agents_use_personal_tokens_confined_like_their_person() {
+    let s = start_people("people-agents", PEOPLE_ACCESS, &["--all-tools"], |data| {
+        std::fs::create_dir_all(data.join("library")).unwrap();
+    });
+    // A library design to open, made by an agent of the operator's would be the same; write it directly.
+    let token_for = |user: &str| {
+        let made = as_person(&s.addr, user, "", "POST", "/api/v1/tokens", br#"{"name": "agent"}"#);
+        assert_eq!(made.status, 201, "{}", String::from_utf8_lossy(&made.body));
+        format!("Bearer {}", made.json()["token"].as_str().unwrap())
+    };
+    let ann = token_for("ann@example.com");
+    let bob = token_for("bob@example.com");
+    // A token can't make, list or revoke tokens.
+    assert_eq!(request(&s.addr, "GET", "/api/v1/tokens", &[("Authorization", &ann)], b"").status, 403);
+    let listed = as_person(&s.addr, "ann@example.com", "", "GET", "/api/v1/tokens", b"").json();
+    assert_eq!(listed["tokens"].as_array().unwrap().len(), 1, "{listed}");
+    assert!(!listed.to_string().contains("scpat_"), "the secret is shown only once");
+
+    let session = initialize_as(&s.addr, &ann);
+    let made = tool_as(&s.addr, &ann, &session, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    assert_ne!(made["isError"], true, "{made}");
+    let home = s.data.join("users/ann@example.com");
+    let saved = tool_as(&s.addr, &ann, &session, "save", json!({"path": home.join("box.sc")}));
+    assert_ne!(saved["isError"], true, "{saved}");
+    assert!(home.join("box.sc").is_file());
+    let refused = tool_as(&s.addr, &ann, &session, "save", json!({"path": s.data.join("library/box.sc")}));
+    assert_eq!(refused["isError"], true, "the library is read only: {refused}");
+    assert!(!s.data.join("library/box.sc").exists());
+    let other = tool_as(&s.addr, &ann, &session, "save", json!({"path": s.data.join("users/bob@example.com/box.sc")}));
+    assert_eq!(other["isError"], true, "{other}");
+    // The library opens read only.
+    std::fs::copy(home.join("box.sc"), s.data.join("library/shared.sc")).unwrap();
+    let opened = tool_as(&s.addr, &ann, &session, "open", json!({"path": s.data.join("library/shared.sc")}));
+    assert_ne!(opened["isError"], true, "{opened}");
+    let back = tool_as(&s.addr, &ann, &session, "save", json!({}));
+    assert_eq!(back["isError"], true, "saving the opened library design in place is refused: {back}");
+    let beside = tool_as(&s.addr, &ann, &session, "save", json!({"path": s.data.join("library/copy.sc")}));
+    assert_eq!(beside["isError"], true, "{beside}");
+    assert!(!s.data.join("library/copy.sc").exists());
+
+    // Bob can't use Ann's session, and a revoked token stops working.
+    let peek = mcp_as(&s.addr, &bob, Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    assert_eq!(peek.status, 404);
+    let id = listed["tokens"][0]["id"].as_str().unwrap();
+    assert_eq!(as_person(&s.addr, "ann@example.com", "", "DELETE", &format!("/api/v1/tokens/{id}"), b"").status, 204);
+    assert_eq!(mcp_as(&s.addr, &ann, Some(&session), &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).status, 401);
+}
+
+#[test]
+fn several_people_need_the_proxys_settings() {
+    let dir = TempDir::new("people-flags");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--dir"])
+            .arg(&dir.0)
+            .args(args)
+            .env_remove("SOLIDCRAFT_SERVE_TOKEN")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} started");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(run(&["--auth", "proxy"]).contains("--proxy-secret-file"));
+    assert!(run(&["--access", "x.toml"]).contains("--auth proxy"));
+    assert!(run(&["--auth", "proxy", "--no-token"]).contains("--no-token"));
+    assert!(run(&["--auth", "magic"]).contains("--auth magic"));
 }

@@ -25,14 +25,22 @@ pub struct SessionConfig {
     pub plugins: bool,
     pub idle: Duration,
     pub max_sessions: usize,
+    /// Sessions one person may have at once (`--user-sessions`).
+    pub per_user: usize,
     /// The design `serve --dir DESIGN.sc` named: each session starts with it open.
     pub open: Option<std::path::PathBuf>,
+}
+
+/// A live session: whose it is, and where its messages go.
+struct Live {
+    owner: String,
+    tx: Sender<Job>,
 }
 
 /// The live sessions, by id.
 pub struct Sessions {
     config: SessionConfig,
-    live: Arc<Mutex<HashMap<String, Sender<Job>>>>,
+    live: Arc<Mutex<HashMap<String, Live>>>,
 }
 
 impl Sessions {
@@ -40,16 +48,18 @@ impl Sessions {
         Sessions { config, live: Arc::new(Mutex::new(HashMap::new())) }
     }
 
-    /// `POST /mcp` with `body`, for the session `id` names (none for `initialize`).
-    pub fn post(&self, id: Option<&str>, body: &[u8]) -> Result<Response, HttpError> {
+    /// `POST /mcp` with `body` from `owner`, for the session `id` names (none for `initialize`,
+    /// which starts one confined to `scope`). A session answers only the person who started it.
+    pub fn post(&self, owner: &str, scope: &PathScope, id: Option<&str>, body: &[u8]) -> Result<Response, HttpError> {
         let text = std::str::from_utf8(body).map_err(|_| HttpError::new(400, "the body is not UTF-8 text"))?;
         let msg: Value = serde_json::from_str(text).map_err(|e| HttpError::new(400, format!("the body is not JSON: {e}")))?;
         let initialize = msg.get("method").and_then(Value::as_str) == Some("initialize");
         let (id, tx) = if initialize {
-            self.start()?
+            self.start(owner, scope)?
         } else {
             let id = id.ok_or_else(|| HttpError::new(400, "send the Mcp-Session-Id header from the initialize reply"))?;
-            let tx = self.lookup(id).ok_or_else(|| HttpError::new(404, "no such session (it ended or the server restarted); initialize again"))?;
+            let tx =
+                self.lookup(owner, id).ok_or_else(|| HttpError::new(404, "no such session (it ended or the server restarted); initialize again"))?;
             (id.to_string(), tx)
         };
         // One line, as on stdio: the server's own size and batch checks apply.
@@ -67,22 +77,23 @@ impl Sessions {
         Ok(response.with("Mcp-Session-Id", id))
     }
 
-    /// `DELETE /mcp`: end the session now.
-    pub fn delete(&self, id: Option<&str>) -> Result<Response, HttpError> {
+    /// `DELETE /mcp`: end `owner`'s session now.
+    pub fn delete(&self, owner: &str, id: Option<&str>) -> Result<Response, HttpError> {
         let id = id.ok_or_else(|| HttpError::new(400, "send the Mcp-Session-Id header of the session to end"))?;
-        if self.end(id) { Ok(Response::empty(204)) } else { Err(HttpError::new(404, "no such session")) }
+        if self.lookup(owner, id).is_some() && self.end(id) { Ok(Response::empty(204)) } else { Err(HttpError::new(404, "no such session")) }
     }
 
-    fn lookup(&self, id: &str) -> Option<Sender<Job>> {
-        self.live.lock().ok()?.get(id).cloned()
+    /// `owner`'s session `id`: another person's is no session at all to them.
+    fn lookup(&self, owner: &str, id: &str) -> Option<Sender<Job>> {
+        self.live.lock().ok()?.get(id).filter(|l| l.owner == owner).map(|l| l.tx.clone())
     }
 
     fn end(&self, id: &str) -> bool {
         self.live.lock().ok().and_then(|mut l| l.remove(id)).is_some()
     }
 
-    /// A new session on a thread of its own.
-    fn start(&self) -> Result<(String, Sender<Job>), HttpError> {
+    /// A new session for `owner`, confined to `scope`, on a thread of its own.
+    fn start(&self, owner: &str, scope: &PathScope) -> Result<(String, Sender<Job>), HttpError> {
         let id = solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers for a session id"))?;
         let (tx, rx) = mpsc::channel::<Job>();
         {
@@ -90,9 +101,14 @@ impl Sessions {
             if live.len() >= self.config.max_sessions {
                 return Err(HttpError::new(503, format!("{} MCP sessions are open, the most this server takes; end one first", live.len())));
             }
-            live.insert(id.clone(), tx.clone());
+            let mine = live.values().filter(|l| l.owner == owner).count();
+            if mine >= self.config.per_user {
+                return Err(HttpError::new(503, format!("you have {mine} MCP sessions open, the most one person may; end one first")));
+            }
+            live.insert(id.clone(), Live { owner: owner.to_string(), tx: tx.clone() });
         }
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        config.scope = scope.clone();
         let live = Arc::clone(&self.live);
         let thread_id = id.clone();
         let spawned = std::thread::Builder::new().name("mcp-session".into()).spawn(move || {
@@ -189,7 +205,7 @@ impl solidcraft_mcp::Backend for ServeBackend {
 
 /// The `info` reply's MCP part.
 pub fn info(config: &SessionConfig) -> Value {
-    json!({"path": "/mcp", "max_sessions": config.max_sessions, "plugins": config.plugins})
+    json!({"path": "/mcp", "max_sessions": config.max_sessions, "per_user": config.per_user, "plugins": config.plugins})
 }
 
 #[cfg(test)]

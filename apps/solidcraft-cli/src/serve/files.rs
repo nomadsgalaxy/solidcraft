@@ -50,24 +50,50 @@ impl Store {
         &self.root
     }
 
-    /// The file `rel` names, judged as text and as resolved; `new`: it may not exist yet.
-    pub fn resolve(&self, rel: &str, new: bool) -> Result<PathBuf, HttpError> {
+    /// The whole folder, for someone who may write all of it (`--auth token`).
+    pub fn scope(&self) -> &PathScope {
+        &self.scope
+    }
+
+    /// The file `rel` names, judged as text and as resolved, in `scope` (whose reach it is);
+    /// `new`: it may not exist yet; `write`: it is to be written, not only read.
+    pub fn resolve(&self, scope: &PathScope, rel: &str, new: bool, write: bool) -> Result<PathBuf, HttpError> {
         let path = self.root.join(check_relative(rel)?);
+        self.judge(scope, path, rel, new, write, "file")
+    }
+
+    fn judge(&self, scope: &PathScope, path: PathBuf, rel: &str, new: bool, write: bool, what: &str) -> Result<PathBuf, HttpError> {
         let text = path.to_string_lossy();
         // Where it would lead first (existing folders resolved through links), so a path out of
         // the folder is refused the same way whether or not its file exists.
-        let checked = self.scope.check_new(&text).and_then(|()| if new { Ok(()) } else { self.scope.check(&text) });
+        let checked =
+            if write { scope.check_new(&text).and_then(|()| if new { Ok(()) } else { scope.check(&text) }) } else { scope.check_read(&text) };
         match checked {
             Ok(()) => Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HttpError::new(404, format!("{rel}: no such file"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HttpError::new(404, format!("{rel}: no such {what}"))),
+            // Inside the folder, but not this person's to read or change.
+            Err(_) if self.scope.check_new(&text).is_ok() => Err(HttpError::new(
+                403,
+                if write { format!("{rel}: you may not change this (ask the server's operator)") } else { format!("{rel}: not yours to read") },
+            )),
             Err(_) => Err(HttpError::new(400, format!("{rel}: outside the data folder"))),
         }
     }
 
-    /// `GET /api/v1/files`: every design file, sorted by path.
-    pub fn list(&self) -> Response {
+    /// Whether `scope` reaches the folder `dir`, or a folder inside it (so it is shown, to get there).
+    fn reaches(scope: &PathScope, dir: &Path) -> bool {
+        if scope.check_read(&dir.to_string_lossy()).is_ok() {
+            return true;
+        }
+        let Ok(dir) = std::fs::canonicalize(dir) else { return false };
+        scope.roots().iter().chain(scope.read_only_roots()).any(|r| r.starts_with(&dir))
+    }
+
+    /// `GET /api/v1/files`: every design file `scope` may read, sorted by path.
+    pub fn list(&self, scope: &PathScope) -> Response {
         let mut out = Vec::new();
         walk(&self.root, "", 0, &mut out);
+        out.retain(|(path, _)| scope.check_read(&self.root.join(path).to_string_lossy()).is_ok());
         out.sort_by(|a, b| a.0.cmp(&b.0));
         let truncated = out.len() > MAX_LISTED;
         out.truncate(MAX_LISTED);
@@ -75,23 +101,16 @@ impl Store {
         Response::json(200, &json!({"files": files, "truncated": truncated}))
     }
 
-    /// The folder `rel` names, judged as text and as resolved (`""`: the data folder);
-    /// `new`: it may not exist yet.
-    fn resolve_folder(&self, rel: &str, new: bool) -> Result<PathBuf, HttpError> {
-        let path = self.root.join(check_folder(rel)?);
-        let text = path.to_string_lossy();
-        let checked = self.scope.check_new(&text).and_then(|()| if new { Ok(()) } else { self.scope.check(&text) });
-        match checked {
-            Ok(()) => Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HttpError::new(404, format!("{rel}: no such folder"))),
-            Err(_) => Err(HttpError::new(400, format!("{rel}: outside the data folder"))),
-        }
-    }
-
     /// `GET /api/v1/folder/{rel}`: one folder's folders and design files, for the browser's
-    /// folder browser. Hidden entries (`.git`, dotfiles) and links are left out.
-    pub fn folder(&self, rel: &str) -> Result<Response, HttpError> {
-        let dir = self.resolve_folder(rel, false)?;
+    /// folder browser. Hidden entries (`.git`, dotfiles) and links are left out, and so is what
+    /// `scope` can't reach: a folder shows when it can be read or leads to one that can.
+    pub fn folder(&self, scope: &PathScope, rel: &str) -> Result<Response, HttpError> {
+        let dir = self.root.join(check_folder(rel)?);
+        // The text is judged against the whole folder first: a link out is refused as before.
+        let dir = self.judge(&self.scope, dir, rel, false, false, "folder")?;
+        if !Store::reaches(scope, &dir) {
+            return Err(HttpError::new(403, format!("{rel}: not yours to read")));
+        }
         let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => HttpError::new(404, format!("{rel}: no such folder")),
             _ => HttpError::new(409, format!("{rel}: not a folder")),
@@ -106,9 +125,9 @@ impl Store {
             // Not followed: a link is neither a folder nor a file here.
             let Ok(meta) = entry.metadata() else { continue };
             let path = join(&name);
-            if meta.is_dir() && check_folder(&path).is_ok() {
+            if meta.is_dir() && check_folder(&path).is_ok() && Store::reaches(scope, &entry.path()) {
                 folders.push(json!({"name": name, "path": path}));
-            } else if meta.is_file() && check_relative(&path).is_ok() {
+            } else if meta.is_file() && check_relative(&path).is_ok() && scope.check_read(&entry.path().to_string_lossy()).is_ok() {
                 let mut d = describe(&path, &meta);
                 d["name"] = json!(name);
                 files.push(d);
@@ -121,11 +140,12 @@ impl Store {
     }
 
     /// `PUT /api/v1/folder/{rel}`: make one new folder inside an existing one.
-    pub fn make_folder(&self, rel: &str) -> Result<Response, HttpError> {
+    pub fn make_folder(&self, scope: &PathScope, rel: &str) -> Result<Response, HttpError> {
         if rel.is_empty() {
             return Err(HttpError::new(400, "name the folder to make"));
         }
-        let dir = self.resolve_folder(rel, true)?;
+        let dir = self.root.join(check_folder(rel)?);
+        let dir = self.judge(scope, dir, rel, true, true, "folder")?;
         match std::fs::create_dir(&dir) {
             Ok(()) => Ok(Response::json(201, &json!({"path": rel}))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(Response::json(200, &json!({"path": rel}))),
@@ -136,8 +156,8 @@ impl Store {
     }
 
     /// `GET /api/v1/files/{rel}`.
-    pub fn get(&self, rel: &str) -> Result<Response, HttpError> {
-        let path = self.resolve(rel, false)?;
+    pub fn get(&self, scope: &PathScope, rel: &str) -> Result<Response, HttpError> {
+        let path = self.resolve(scope, rel, false, false)?;
         let file = std::fs::File::open(&path).map_err(|e| not_found(rel, &e))?;
         let meta = file.metadata().map_err(|e| not_found(rel, &e))?;
         if !meta.is_file() {
@@ -150,12 +170,12 @@ impl Store {
     }
 
     /// `PUT /api/v1/files/{rel}`: the body becomes the file, atomically.
-    pub fn put(&self, rel: &str, head: &Head, body: &mut impl std::io::Read, max: u64) -> Result<Response, HttpError> {
-        let path = self.resolve(rel, true)?;
+    pub fn put(&self, scope: &PathScope, rel: &str, head: &Head, body: &mut impl std::io::Read, max: u64) -> Result<Response, HttpError> {
+        let path = self.resolve(scope, rel, true, true)?;
         let dir = path.parent().ok_or_else(|| HttpError::new(400, "no folder"))?.to_path_buf();
         std::fs::create_dir_all(&dir).map_err(|e| HttpError::new(500, format!("{rel}: could not make its folder: {e}")))?;
         // Resolved again now the folders exist: one made meanwhile through a link is caught here.
-        let path = self.resolve(rel, true)?;
+        let path = self.resolve(scope, rel, true, true)?;
         if path.is_dir() {
             return Err(HttpError::new(409, format!("{rel}: a folder, not a file")));
         }
@@ -178,8 +198,8 @@ impl Store {
     }
 
     /// `DELETE /api/v1/files/{rel}`: files only, never folders.
-    pub fn delete(&self, rel: &str, head: &Head) -> Result<Response, HttpError> {
-        let path = self.resolve(rel, false)?;
+    pub fn delete(&self, scope: &PathScope, rel: &str, head: &Head) -> Result<Response, HttpError> {
+        let path = self.resolve(scope, rel, false, true)?;
         let _held = REPLACE.lock().map_err(|_| HttpError::new(500, "the save lock is broken"))?;
         let meta = std::fs::symlink_metadata(&path).map_err(|e| not_found(rel, &e))?;
         if meta.is_dir() {
