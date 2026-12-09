@@ -91,7 +91,7 @@ pub fn changed_since(path: &str, known: &FileStamp) -> bool {
         return false;
     }
     let Some(expected) = known.sha256 else { return true };
-    if crate::vfs::check(path).is_err() {
+    if crate::vfs::check_read(path).is_err() {
         return true;
     }
     let Ok(mut file) = std::fs::File::open(path) else { return true };

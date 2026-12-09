@@ -6366,7 +6366,9 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "signal-hook",
+ "solidcraft-control",
  "solidcraft-engine",
  "solidcraft-exchange",
  "solidcraft-gpu",
@@ -6375,6 +6377,7 @@ dependencies = [
  "solidcraft-mcp",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
+ "toml 1.1.8+spec-1.1.0",
  "wat",
 ]
 

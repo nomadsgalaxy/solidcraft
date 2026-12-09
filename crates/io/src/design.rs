@@ -1542,7 +1542,7 @@ type FileSource = Cursor<Vec<u8>>;
 fn open_regular_file(path: &str) -> Result<FileSource> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut source = {
-        crate::vfs::check(path).map_err(invalid)?;
+        crate::vfs::check_read(path).map_err(invalid)?;
         let metadata = std::fs::metadata(path).map_err(invalid)?;
         if !metadata.is_file() {
             return Err(invalid("not a regular file"));

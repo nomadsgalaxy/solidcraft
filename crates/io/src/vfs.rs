@@ -23,7 +23,7 @@ mod imp {
     /// blocks the caller instead. Refuse anything that is not a regular file, and never read
     /// more than the caller's cap plus the byte that proves it was exceeded.
     pub fn read(path: &str, max: usize) -> Result<Vec<u8>> {
-        check(path)?;
+        check_read(path)?;
         touched();
         // Cheap and non-blocking: refuse before opening, in case the open itself would block.
         let meta = std::fs::metadata(path)?;
@@ -51,26 +51,26 @@ mod imp {
         std::fs::write(path, bytes)
     }
     pub fn len(path: &str) -> Result<u64> {
-        check(path)?;
+        check_read(path)?;
         touched();
         std::fs::metadata(path).map(|m| m.len())
     }
     /// The file's modification time and size (`None`: not there, or the platform keeps no times).
     pub fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
-        check(path).ok()?;
+        check_read(path).ok()?;
         touched();
         let meta = std::fs::metadata(path).ok()?;
         Some((meta.modified().ok()?, meta.len()))
     }
     /// Single metadata lookup returning both the regular-file check and modification stamp.
     pub fn stat(path: &str) -> Result<FileStat> {
-        check(path)?;
+        check_read(path)?;
         touched();
         let meta = std::fs::metadata(path)?;
         Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
     }
     pub fn exists(path: &str) -> bool {
-        check(path).is_ok() && {
+        check_read(path).is_ok() && {
             touched();
             std::path::Path::new(path).exists()
         }
@@ -84,7 +84,7 @@ mod imp {
     }
     /// Whether the path names a regular file the caller may access.
     pub fn is_file(path: &str) -> bool {
-        check(path).is_ok() && {
+        check_read(path).is_ok() && {
             touched();
             std::path::Path::new(path).is_file()
         }
@@ -109,7 +109,7 @@ mod imp {
     }
     /// The paths of the regular files directly in a folder, sorted; at most `max` of them.
     pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
-        check(dir)?;
+        check_read(dir)?;
         touched();
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -127,7 +127,7 @@ mod imp {
     /// The paths of the folders directly in a folder, sorted; at most `max` of them. A link to a
     /// folder is not one (its file type is the link's), so a listing never leaves `dir`.
     pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
-        check(dir)?;
+        check_read(dir)?;
         touched();
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -286,6 +286,9 @@ pub struct PathScope {
     /// Whether a bridged MCP server without explicit `--allow-path` folders may follow the app's
     /// open design (and inherit its folder) rather than refusing designs outside `roots` (#26031).
     follow_open_design: bool,
+    /// Folders only this module's reads may reach ([`PathScope::with_read_only`]): [`check`]
+    /// refuses them, so a caller that checks and then writes on its own never writes there.
+    read_only: Vec<std::path::PathBuf>,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -472,9 +475,14 @@ impl PathScope {
     /// its PathScope/Vec headers once with size_of, without revealing paths.
     pub fn retained_heap_bytes(&self) -> Result<u64> {
         let fail = || Error::new(ErrorKind::InvalidData, "path scope byte overflow");
-        let slots = self.roots.capacity().checked_add(self.design_roots.capacity()).ok_or_else(fail)?;
+        let slots = self
+            .roots
+            .capacity()
+            .checked_add(self.design_roots.capacity())
+            .and_then(|n| n.checked_add(self.read_only.capacity()))
+            .ok_or_else(fail)?;
         let mut bytes = slots.checked_mul(std::mem::size_of::<std::path::PathBuf>()).ok_or_else(fail)?;
-        for path in self.roots.iter().chain(&self.design_roots) {
+        for path in self.roots.iter().chain(&self.design_roots).chain(&self.read_only) {
             bytes = bytes.checked_add(path.capacity()).ok_or_else(fail)?;
         }
         let rejected = self.rejected.capacity().checked_mul(std::mem::size_of::<RejectedRoot>()).ok_or_else(fail)?;
@@ -549,6 +557,34 @@ impl PathScope {
         self.follow_open_design
     }
 
+    /// Also `roots` (resolved now; one that can't be resolved is left out), for reading only:
+    /// this module's own reads ([`read`], [`exists`], [`files_in`] and the like) reach them, while
+    /// [`PathScope::check`] and [`PathScope::check_new`], which writes and every caller outside
+    /// this module use, refuse them. A shared library a person or an agent may open but never
+    /// change, so a caller that forgets to ask is refused rather than let through. Hidden files
+    /// and folders inside them stay out of reach.
+    pub fn with_read_only(mut self, roots: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        for r in roots {
+            if let Some(c) = canonical(&r)
+                && !self.read_only.contains(&c)
+            {
+                self.read_only.push(c);
+            }
+        }
+        self
+    }
+
+    /// The folders this scope may only read.
+    pub fn read_only_roots(&self) -> &[std::path::PathBuf] {
+        &self.read_only
+    }
+
+    /// Whether `path` may be read: inside one of the folders, or one only read
+    /// ([`PathScope::with_read_only`]).
+    pub fn check_read(&self, path: &str) -> Result<()> {
+        self.check_path_as(path, false, true)
+    }
+
     /// The folders named for this scope that were left out, with the reason.
     pub fn rejected(&self) -> &[RejectedRoot] {
         &self.rejected
@@ -589,6 +625,8 @@ impl PathScope {
         if design_folder_refusal(dir).is_none()
             && let Some(d) = canonical(dir)
             && !self.design_roots.contains(&d)
+            // A design opened from a folder only read leaves that folder read only.
+            && !self.read_only_contains(&d)
         {
             if self.design_roots.len() >= MAX_DESIGN_FOLDERS {
                 self.design_roots.remove(0);
@@ -620,6 +658,10 @@ impl PathScope {
     }
 
     fn check_path(&self, path: &str, new: bool) -> Result<()> {
+        self.check_path_as(path, new, false)
+    }
+
+    fn check_path_as(&self, path: &str, new: bool, read: bool) -> Result<()> {
         let refused = || {
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
@@ -670,7 +712,18 @@ impl PathScope {
         if cfg!(windows) && !local_drive_path(&resolved) {
             return Err(windows("only paths on a local drive"));
         }
-        if self.contains(&resolved) { Ok(()) } else { Err(refused()) }
+        if self.contains(&resolved) || (read && self.read_only_contains(&resolved)) {
+            Ok(())
+        } else if self.read_only_contains(&resolved) {
+            Err(Error::new(ErrorKind::PermissionDenied, format!("{path}: in a folder this agent may only read")))
+        } else {
+            Err(refused())
+        }
+    }
+
+    /// Whether the resolved path `p` lies inside a folder only read, hidden entries never.
+    fn read_only_contains(&self, p: &std::path::Path) -> bool {
+        self.read_only.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !rel.components().any(|c| hidden(c.as_os_str()))))
     }
 
     /// Whether the resolved path `p` lies inside one of the folders.
@@ -1191,6 +1244,15 @@ pub fn read_in_library(path: &str, libraries: &[std::path::PathBuf], extensions:
     Some(scoped(None, || read(&resolved.to_string_lossy(), max)))
 }
 
+/// [`check`], also passing folders the scope may only read ([`PathScope::with_read_only`]): for
+/// this module's own reads, never for a write.
+pub fn check_read(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_read(path)))
+}
+
 /// Authorize a destination before creating its missing parents. This grants no additional roots.
 pub fn check_new(path: &str) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
@@ -1677,6 +1739,45 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn read_only_folders_are_read_but_never_written() {
+        let root = super::temp_dir().join(format!("solidcraft-vfs-read-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, library) = (root.join("home"), root.join("library"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(library.join(".git")).unwrap();
+        std::fs::write(library.join("part.sc"), b"part").unwrap();
+        std::fs::write(library.join(".git/config"), b"secret").unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+        let scope = super::PathScope::new([home.clone()]).with_read_only([library.clone(), root.join("missing")]);
+        assert_eq!(scope.read_only_roots().len(), 1, "a folder that isn't there is left out");
+        super::scoped(Some(scope.clone()), || {
+            assert_eq!(super::read(&s(library.join("part.sc")), 64).unwrap(), b"part");
+            assert!(super::exists(&s(library.join("part.sc"))));
+            assert_eq!(super::files_in(&s(library.clone()), 8).unwrap().len(), 1);
+            // Anything that writes, or checks for itself, is refused there.
+            let refused = super::check(&s(library.join("part.sc"))).unwrap_err();
+            assert!(refused.to_string().contains("may only read"), "{refused}");
+            assert!(super::write(&s(library.join("part.sc")), b"changed").is_err());
+            assert!(super::write(&s(library.join("new.sc")), b"new").is_err());
+            assert!(super::check_new(&s(library.join("sub/new.sc"))).is_err());
+            assert!(super::remove(&s(library.join("part.sc"))).is_err());
+            assert!(super::create_dir_all(&s(library.join("sub"))).is_err());
+            // Hidden entries stay out of reach, and the writable folder still works.
+            assert!(super::read(&s(library.join(".git/config")), 64).is_err());
+            assert!(super::write(&s(home.join("mine.sc")), b"mine").is_ok());
+            assert!(super::read(&s(root.join("outside.sc")), 64).is_err());
+        });
+        assert_eq!(std::fs::read(library.join("part.sc")).unwrap(), b"part");
+        assert!(!library.join("new.sc").exists() && !library.join("sub").exists());
+        // Opening a design there doesn't make its folder writable.
+        let opened = scope.with_design_file(&s(library.join("part.sc")));
+        assert!(opened.design_roots().is_empty());
+        assert!(opened.check(&s(library.join("part.sc"))).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn future_destinations_preserve_scope_and_do_not_create_directories() {
         let root = super::temp_dir().join(format!("solidcraft-vfs-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1963,7 +2064,14 @@ mod tests {
         let expected = ((roots.capacity() + design_roots.capacity()) * std::mem::size_of::<std::path::PathBuf>()
             + roots[0].capacity()
             + design_roots[0].capacity()) as u64;
-        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false, follow_open_design: false };
+        let scope = super::PathScope {
+            roots,
+            design_roots,
+            rejected: Vec::new(),
+            roots_skip_hidden: false,
+            follow_open_design: false,
+            read_only: Vec::new(),
+        };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);
