@@ -71,7 +71,7 @@ pub enum TeamRole {
     Viewer,
 }
 
-pub const TEAM_ROLES: [TeamRole; 4] = [TeamRole::Manager, TeamRole::Creator, TeamRole::Worker, TeamRole::Viewer];
+pub const TEAM_ROLES: &[TeamRole] = &[TeamRole::Manager, TeamRole::Creator, TeamRole::Worker, TeamRole::Viewer];
 
 /// What a role may do in one team. Files abilities rank `files.write` > `files.read` > `files.view`;
 /// `share.*` is the most a role may share an item at, to people outside the team.
@@ -103,7 +103,7 @@ pub enum Ability {
     SharesApprove,
 }
 
-pub const ALL_ABILITIES: [Ability; 12] = [
+pub const ALL_ABILITIES: &[Ability] = &[
     Ability::FilesView,
     Ability::FilesRead,
     Ability::FilesWrite,
@@ -444,7 +444,7 @@ impl Directory {
     /// What `id` may do in team `tid` (admins: everything).
     pub fn abilities(&self, tid: &str, id: &str, groups: &[String]) -> BTreeSet<Ability> {
         if self.roles(id, groups).contains(&GlobalRole::Admin) {
-            return ALL_ABILITIES.into_iter().collect();
+            return ALL_ABILITIES.iter().copied().collect();
         }
         let Some(t) = self.teams.get(tid) else { return BTreeSet::new() };
         self.team_roles(tid, id, groups).into_iter().flat_map(|r| t.abilities_of(r)).collect()
