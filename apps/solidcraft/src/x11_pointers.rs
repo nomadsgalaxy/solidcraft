@@ -284,7 +284,8 @@ impl Reader {
         let mut masks = vec![EventMask { deviceid: 1, mask: vec![XIEventMask::ENTER | XIEventMask::LEAVE] }];
         let mut proximity = Vec::new();
         self.devices.clear();
-        for info in self.conn.xinput_xi_query_device(0u16)?.reply()?.infos {
+        let infos = self.conn.xinput_xi_query_device(0u16)?.reply()?.infos;
+        for info in infos {
             if !(info.type_ == DeviceType::SLAVE_POINTER && info.enabled) {
                 continue;
             }
