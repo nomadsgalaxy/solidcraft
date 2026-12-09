@@ -505,6 +505,13 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             _ => Err(HttpError::new(405, "GET only")),
         };
     }
+    // A share link's holder: anonymous, before any sign-in (docs/teams-api.md, "`/s/`").
+    #[cfg(feature = "teams")]
+    if let (Some(t), Some(rest)) = (&config.teams, path.strip_prefix("/s/"))
+        && !rest.is_empty()
+    {
+        return Ok(share_link(config, t, head, peer, rest));
+    }
     let api = path == "/mcp" || path.starts_with("/mcp/") || path == "/api" || path.starts_with("/api/");
     if !api {
         if config.teams_on() && (path == "/teams" || path.starts_with("/teams/")) {
@@ -743,19 +750,43 @@ fn teams_answer(
     // Folders seen only (viewers, view shares) list too.
     if (rest == "folder" || rest.starts_with("folder/")) && (method == "GET" || method == "HEAD") {
         let rel = rest.strip_prefix("folder").unwrap_or("").trim_start_matches('/');
-        return Some(config.store.folder(&c.reach.list_scope(config.store.root(), &c.scope), rel));
+        let listed = config.store.folder(&c.reach.list_scope(config.store.root(), &c.scope), rel);
+        if !head.query.iter().any(|(k, v)| k == "with" && v == "can") {
+            return Some(listed);
+        }
+        // `?with=can`: each row's owner and abilities, from the same checks as `GET /item`.
+        return Some(listed.map(|r| {
+            let http::Body::Bytes(bytes) = &r.body else { return r };
+            let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return r };
+            for key in ["folders", "files"] {
+                for e in v.get_mut(key).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                    if let Some(item) = e["path"].as_str().and_then(|p| t.item(&env, c, p).ok()) {
+                        e["owner"] = item["owner"].clone();
+                        e["can"] = item["can"].clone();
+                    }
+                }
+            }
+            Response::json(r.status, &v)
+        }));
     }
     if let Some(rel) = rest.strip_prefix("files/") {
         match method {
             "DELETE" => {
                 let trash = |p: &std::path::Path| t.trash_file(p, rel, &c.id);
-                return Some(config.store.delete(&c.scope, rel, head, Some(&trash)));
+                let deleted = config.store.delete(&c.scope, rel, head, Some(&trash));
+                if deleted.is_ok() {
+                    t.file_changed(c, "delete", rel);
+                }
+                return Some(deleted);
             }
             "PUT" => {
                 let new = config.store.resolve(&c.scope, rel, true, true).map(|p| !p.exists()).unwrap_or(false);
                 let saved = config.store.put(&c.scope, rel, head, stream, config.max_upload);
                 if new && saved.is_ok() {
                     t.set_owner_if_new(rel, &c.id);
+                }
+                if saved.is_ok() {
+                    t.file_changed(c, if new { "upload" } else { "save" }, rel);
                 }
                 return Some(saved);
             }
@@ -781,6 +812,53 @@ fn teams_answer(
         args["_if_match"] = json!(v);
     }
     Some(t.call(&env, c, op, &args).map(|(status, v)| if status == 204 { Response::empty(204) } else { Response::json(status, &v) }))
+}
+
+/// `/s/<rest>`: a share link's page, the app's files under `/s/_app/`, or a link's data. Every
+/// answer is `no-store`, and refusals wait like a refused token.
+#[cfg(feature = "teams")]
+fn share_link(config: &Config, t: &teams::Teams, head: &Head, peer: std::net::IpAddr, rest: &str) -> Response {
+    let (token, what) = rest.split_once('/').unwrap_or((rest, ""));
+    let answer = match (&config.site, token, what) {
+        (Some(site), "_app", file) if !file.is_empty() => site.get(&format!("/{file}")).unwrap_or_else(|e| Response::error(&e)),
+        // The page never looks the token up: a valid and an unknown one get the same answer.
+        (Some(site), _, "") if head.method == "GET" || head.method == "HEAD" => site.index_at("/s/_app/").unwrap_or_else(|e| Response::error(&e)),
+        (_, _, "") => Response::error(&HttpError::new(404, "this server has no browser app (start it with --web DIR)")),
+        (_, _, what) => {
+            let trusted = config.people.as_ref().map(|p| p.proxy.trusted.as_slice()).unwrap_or(&[]);
+            t.public(config.store.root(), &config.store, head, token, what, &client_address(head, peer, trusted))
+        }
+    };
+    if answer.status >= 400 && !(token == "_app" && answer.status == 404) {
+        std::thread::sleep(REFUSAL_WAIT);
+    }
+    let mut answer = answer;
+    answer.headers.retain(|(n, _)| !n.eq_ignore_ascii_case("cache-control"));
+    answer.with("Cache-Control", "no-store")
+}
+
+/// Who a request is from, for rate limits: the connection's address, or behind `trusted`
+/// proxies the first `X-Forwarded-For` entry from the right that isn't one of them.
+fn client_address(head: &Head, peer: std::net::IpAddr, trusted: &[std::net::IpAddr]) -> String {
+    // An IPv6 visitor usually holds a whole /64: counted as one.
+    let key = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        v4 => v4.to_string(),
+    };
+    if !trusted.contains(&peer) {
+        return key(peer);
+    }
+    for part in head.header("x-forwarded-for").unwrap_or("").rsplit(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.parse::<std::net::IpAddr>() {
+            Ok(ip) if trusted.contains(&ip) => continue,
+            Ok(ip) => return key(ip),
+            Err(_) => return part.chars().take(64).collect(),
+        }
+    }
+    key(peer)
 }
 
 /// `POST /mcp` with Teams: its tools run here, as the session's person; `tools/list` gains them.

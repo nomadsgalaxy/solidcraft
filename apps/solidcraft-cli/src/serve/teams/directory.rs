@@ -498,6 +498,12 @@ impl Directory {
 
     /// What user `id` (with sign-in `groups`) may reach (docs/teams-api.md, "Who sees what").
     pub fn reach(&self, id: &str, groups: &[String], now: u64) -> Reach {
+        self.reach_with(id, groups, now, true)
+    }
+
+    /// [`Directory::reach`], with or without what's shared with them (a share's maker is judged
+    /// on their own reach, without shares, so two shares can't hold each other up).
+    fn reach_with(&self, id: &str, groups: &[String], now: u64, shares: bool) -> Reach {
         let Some(user) = self.users.get(id).filter(|u| u.state == UserState::Active) else {
             return Reach::default();
         };
@@ -544,7 +550,7 @@ impl Directory {
                     deny.push(path);
                 }
             }
-            for s in t.shares.iter().filter(|s| s.live(now) && self.may_share(tid, &s.by, s.can, false, now)) {
+            for s in t.shares.iter().filter(|s| shares && s.live(now) && self.may_share(tid, &s.by, &s.path, s.can, false, now)) {
                 let to_me =
                     s.to.strip_prefix("user:") == Some(id) || s.to.strip_prefix("team:").is_some_and(|other| self.member_of(other, id, groups));
                 if to_me {
@@ -574,9 +580,11 @@ impl Directory {
         self.users.get(id).filter(|u| now.saturating_sub(u.last_seen) <= GROUPS_TTL).map(|u| u.last_groups.clone()).unwrap_or_default()
     }
 
-    /// Whether `by` may still share in team `tid` at `level` (a link: also `links.create`). A share
-    /// or link works only while this holds: deny wins (docs/teams-api.md, "Deny wins").
-    pub fn may_share(&self, tid: &str, by: &str, level: Level, link: bool, now: u64) -> bool {
+    /// Whether `by` may still share `path` in team `tid` at `level` (a link: also `links.create`):
+    /// they hold the ability, and still reach `path` themselves (at least `level`, or read for a
+    /// write share, the most an approver needs). A share or link works only while this holds: deny
+    /// wins (docs/teams-api.md, "Deny wins").
+    pub fn may_share(&self, tid: &str, by: &str, path: &str, level: Level, link: bool, now: u64) -> bool {
         if !self.users.get(by).is_some_and(|u| u.state == UserState::Active) {
             return false;
         }
@@ -588,7 +596,9 @@ impl Directory {
             Level::Write => Ability::ShareWrite,
             Level::None => return false,
         };
-        a.contains(&need) && (!link || a.contains(&Ability::LinksCreate))
+        a.contains(&need)
+            && (!link || a.contains(&Ability::LinksCreate))
+            && level_at(&self.reach_with(by, &groups, now, false), path) >= level.min(Level::Read)
     }
 
     /// Whether `id` is a guest of team `tid`: on one of its projects, with no role in the team.
@@ -655,6 +665,26 @@ impl Directory {
     /// Active users holding the stored `admin` role.
     pub fn active_admins(&self) -> usize {
         self.users.values().filter(|u| u.state == UserState::Active && u.roles.contains(&GlobalRole::Admin)).count()
+    }
+}
+
+/// The most `r` reaches at `rel`: write, read, view or none (a denied folder is none).
+pub fn level_at(r: &Reach, rel: &str) -> Level {
+    if r.admin {
+        return Level::Write;
+    }
+    let under = |p: &String| p.is_empty() || rel == p || rel.starts_with(&format!("{p}/"));
+    if r.deny.iter().any(under) {
+        return Level::None;
+    }
+    if under(&r.home) || r.write.iter().any(under) {
+        Level::Write
+    } else if r.read.iter().any(under) {
+        Level::Read
+    } else if r.view.iter().any(under) {
+        Level::View
+    } else {
+        Level::None
     }
 }
 
@@ -747,8 +777,14 @@ mod tests {
         assert_eq!(d.reach("aud", &[], 0).read, [""]);
         assert!(d.reach("boss", &[], 0).admin);
         // A share to bob, then expired, then pending.
-        let share =
-            Share { id: "s1".into(), path: "teams/fixtures/a.sc".into(), to: "user:bob".into(), can: Level::View, by: "ann".into(), ..Share::default() };
+        let share = Share {
+            id: "s1".into(),
+            path: "teams/fixtures/a.sc".into(),
+            to: "user:bob".into(),
+            can: Level::View,
+            by: "ann".into(),
+            ..Share::default()
+        };
         d.teams.get_mut("fixtures").unwrap().shares.push(share);
         assert_eq!(d.reach("bob", &[], 0).view, ["teams/fixtures/a.sc"]);
         d.teams.get_mut("fixtures").unwrap().shares[0].expires = Some(5);
@@ -762,6 +798,9 @@ mod tests {
         assert!(d.reach("bob", &[], 0).view.is_empty(), "a maker lowered to viewer");
         d.teams.get_mut("fixtures").unwrap().members.insert("ann".into(), TeamRole::Worker);
         assert_eq!(d.reach("bob", &[], 0).view, ["teams/fixtures/a.sc"]);
+        // The item moves into a private project the maker isn't on: the share stops too.
+        d.teams.get_mut("fixtures").unwrap().shares[0].path = "teams/fixtures/secret/a.sc".into();
+        assert!(d.reach("bob", &[], 0).view.is_empty(), "the maker can't reach it any more");
         d.teams.get_mut("fixtures").unwrap().shares[0].state = ShareState::Revoked;
         // A linked group gives a role live.
         let t = d.teams.get_mut("fixtures").unwrap();

@@ -55,14 +55,22 @@ impl Site {
     /// and starts the Teams pages. A `<base href="/">` goes in after `<head>` when the page has
     /// none, so the bundle's relative names load from `/` on nested routes.
     pub fn teams_index(&self) -> Result<Response, HttpError> {
+        self.index_at("/")
+    }
+
+    /// The app's `index.html` with `<base href="{base}">` (one the page had is replaced): `/s/_app/`
+    /// for a share link's page, so its files load from under `/s/`, which needs no sign-in.
+    pub fn index_at(&self, base: &str) -> Result<Response, HttpError> {
         let page = std::fs::read_to_string(self.root.join("index.html")).map_err(|_| HttpError::new(404, "no such file"))?;
-        let page = if page.contains("<base") {
-            page
-        } else {
-            match page.find("<head>") {
-                Some(i) => format!("{}<head>\n  <base href=\"/\">{}", page.get(..i).unwrap_or(""), page.get(i + 6..).unwrap_or("")),
-                None => page,
+        let tag = format!("<base href=\"{base}\">");
+        let page = match (page.find("<base"), page.find("<head>")) {
+            (Some(i), _) if base != "/" => {
+                let end = page.get(i..).and_then(|r| r.find('>')).map_or(i, |e| i + e + 1);
+                format!("{}{tag}{}", page.get(..i).unwrap_or(""), page.get(end..).unwrap_or(""))
             }
+            (Some(_), _) => page,
+            (None, Some(i)) => format!("{}<head>\n  {tag}{}", page.get(..i).unwrap_or(""), page.get(i + 6..).unwrap_or("")),
+            (None, None) => page,
         };
         Ok(Response::new(200, "text/html; charset=utf-8", page.into_bytes()).with("Cache-Control", "no-cache"))
     }

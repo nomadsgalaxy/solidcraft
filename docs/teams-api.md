@@ -355,10 +355,14 @@ anything not listed is denied, and a deny wins over any allow.
   to what gates it. An operation missing from it answers 403; a test fails the build when a route
   or MCP tool has no row, and another checks what a Viewer gets from each row.
 - **Deny wins.** A share or link works only while its maker could still make it: when the maker
-  is disabled, removed from the team, or loses `share.*` or `links.create` (a lowered role, a
-  changed override, a removed sign-in group), everything they shared stops working on the next
-  request. Restoring their role restores what hasn't expired or been revoked. (This answers the
-  phase-1 review's "shares outlive a removed member".)
+  is disabled, removed from the team, loses `share.*` or `links.create` (a lowered role, a changed
+  override, a removed sign-in group), or can't reach the item any more themselves (removed from a
+  private project, or the item moved into one they're not on), everything they shared stops
+  working on the next request. The maker must reach the item at the share's level (`view` for
+  view, `read` for read and download, and `read` for a write share, the most an approver has). Restoring their role restores what hasn't expired or been revoked. (This answers the
+  phase-1 review's "shares outlive a removed member".) A maker whose role comes from a sign-in
+  group is judged with the groups of their last browser sign-in, for 7 days after it, the same as
+  their tokens.
 
 ## Comments
 
@@ -440,7 +444,7 @@ A link as listed (never with its token):
 | `POST /teams/{team}/links/{id}:approve` / `:deny` | decide a pending link | `shares.approve`, admin |
 | `DELETE /teams/{team}/links/{id}` | revoke. 204. | its maker, `shares.approve`, admin |
 | `GET /shares/pending` | now also lists pending links, each with `"kind": "link"` (shares have `"kind": "share"`) | as before |
-| `GET /item/{path}` | gains `links: [...]` (the caller's own, or all for approvers) and `can.link_view`, `can.link_download`, `can.comment` (may add comments, reply and resolve), `can.manage_comments` (may edit and delete anyone's) | as before |
+| `GET /item/{path}` | gains `links: [...]` (the caller's own, or all for approvers and auditors, as in `GET /teams/{team}/links`) and `can.link_view`, `can.link_download`, `can.comment` (may add comments, reply and resolve), `can.manage_comments` (may edit and delete anyone's) | as before |
 | `GET /folder/{path}?with=can` | each folder and file row also carries `owner` and `can`, the same object `GET /item` gives (so a panel needs one call per folder, not one per row) | as before |
 
 Making, approving, denying and revoking a link are audit lines (`link.create`, `link.approve`,
@@ -491,7 +495,7 @@ Only a path that starts with exactly `/s/` and has a token after it is a link re
 `/sx`, `/S/...`, `//s/...`, `/api/v1/s/...` and `/api/v1/../s/...` are ordinary requests and go
 through sign-in.
 
-Limits, per client address. The address is the connection's, unless that's a `--trusted-proxy`:
+Limits, per client address (an IPv6 address counts by its /64). The address is the connection's, unless that's a `--trusted-proxy`:
 then serve walks `X-Forwarded-For` from the right and takes the first entry that isn't a
 `--trusted-proxy`. A deployment with several hops on this computer (a TLS proxy, then
 oauth2-proxy) lists each hop's address in `--trusted-proxy` (loopback is the default), or every
@@ -525,7 +529,7 @@ change, and for each share decision, in `--state/activity.jsonl`:
 ```
 
 `kind` is `save`, `upload`, `delete`, `restore`, `move`, `comment`, `comment.resolve`,
-`comment.delete`, `link.create`, `link.revoke`, `link.decide`, `share.decide`. `to` is the new path
+`comment.reopen`, `comment.delete`, `link.create`, `link.revoke`, `link.decide`. `to` is the new path
 of a `move`. `notify` is who it's for.
 
 **What a reader sees:** a line only when they can see its `path` now (view reach), and for a move,
