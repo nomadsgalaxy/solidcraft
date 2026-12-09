@@ -440,7 +440,8 @@ A link as listed (never with its token):
 | `POST /teams/{team}/links/{id}:approve` / `:deny` | decide a pending link | `shares.approve`, admin |
 | `DELETE /teams/{team}/links/{id}` | revoke. 204. | its maker, `shares.approve`, admin |
 | `GET /shares/pending` | now also lists pending links, each with `"kind": "link"` (shares have `"kind": "share"`) | as before |
-| `GET /item/{path}` | gains `links: [...]` (the caller's own, or all for approvers) and `can.link_view`, `can.link_download` | as before |
+| `GET /item/{path}` | gains `links: [...]` (the caller's own, or all for approvers) and `can.link_view`, `can.link_download`, `can.comment` (may add comments, reply and resolve), `can.manage_comments` (may edit and delete anyone's) | as before |
+| `GET /folder/{path}?with=can` | each folder and file row also carries `owner` and `can`, the same object `GET /item` gives (so a panel needs one call per folder, not one per row) | as before |
 
 Making, approving, denying and revoking a link are audit lines (`link.create`, `link.approve`,
 `link.deny`, `link.revoke`) with `team`, and activity lines.
@@ -459,13 +460,16 @@ opens it. `/s/` never answers a `/api/v1/` or `/mcp` call.
 
 | Call | Does |
 |---|---|
-| `GET /s/<token>` | the web app's page (`index.html` with `<base href="/s/_app/">`), which reads the token from the address |
+| `GET /s/<token>` | the web app's page (`index.html` with `<base href="/s/_app/">`), which reads the token from the address. serve doesn't look the token up for the page: a valid and an unknown token get the same page, status and timing. |
 | `GET /s/_app/<file>` | the web app's own static files (the same files as `--web`), so the page loads without sign-in |
 | `GET /s/<token>/info` | `{name, kind: file\|folder, mode, expires, team_name}`. `name` is the target's last path segment; the team's folder layout above it is never sent. |
 | `GET /s/<token>/folder?path=` | a folder link's listing: `path` is relative to the link's target (`""` for the target itself); same shape as `GET /api/v1/folder` |
 | `GET /s/<token>/preview?path=` | the display meshes, `{"meshes": [...]}`: the same JSON as `/api/v1/preview` (for a file link, leave out `path`) |
 | `GET /s/<token>/thumbnail?path=` | the stored PNG |
-| `GET /s/<token>/download?path=` | the file's bytes, `Content-Disposition: attachment`. `download` links only; a `view` link gets 403 `view_only`. |
+| `GET /s/<token>/download?path=` | the file's bytes, `Content-Disposition: attachment; filename="<ASCII name>"; filename*=UTF-8''<percent-encoded name>` (the plain name has quotes, backslashes, control and non-ASCII characters replaced with `_`). `download` links only; a `view` link gets 403 `view_only`. |
+
+Every `/s/` answer, the page included, carries `Cache-Control: no-store` and `Referrer-Policy:
+no-referrer`.
 
 A link with a password needs `X-Link-Password: <password>` on every call but the page and
 `_app`. The page asks for it and keeps it in memory only.
@@ -487,11 +491,16 @@ Only a path that starts with exactly `/s/` and has a token after it is a link re
 `/sx`, `/S/...`, `//s/...`, `/api/v1/s/...` and `/api/v1/../s/...` are ordinary requests and go
 through sign-in.
 
-Limits, per client address (the last `X-Forwarded-For` entry when the request comes from a
-`--trusted-proxy`, else the connection's address):
+Limits, per client address. The address is the connection's, unless that's a `--trusted-proxy`:
+then serve walks `X-Forwarded-For` from the right and takes the first entry that isn't a
+`--trusted-proxy`. A deployment with several hops on this computer (a TLS proxy, then
+oauth2-proxy) lists each hop's address in `--trusted-proxy` (loopback is the default), or every
+visitor shares one count.
 - 300 `/s/` requests a minute;
-- 20 refused `/s/` requests (unknown token, wrong password, expired) per 10 minutes, after which
-  every `/s/` request from that address is 429 until the window ends;
+- 20 refused tokens (unknown, revoked, expired and the rest of the 404s above) per 10 minutes,
+  after which an unknown token from that address is 429 instead of 404 until the window ends. A
+  token that resolves is never held up by this count (the per-link password limit below guards
+  guessing a password);
 - per link, 10 wrong passwords per 10 minutes, after which that link answers 429 to everyone until
   the window ends (a right password then too, so guessing can't continue).
 

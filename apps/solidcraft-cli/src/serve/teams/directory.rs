@@ -18,6 +18,8 @@ pub const MAX_ID: usize = 64;
 pub const TEAMS: &str = "teams";
 /// Where deleted users' homes are archived.
 pub const ARCHIVE: &str = "archive/users";
+/// How long a person's last browser sign-in groups stand for their personal tokens (seconds).
+pub const GROUPS_TTL: u64 = 7 * 24 * 3600;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "kebab-case")]
@@ -101,6 +103,12 @@ pub enum Ability {
     ShareWrite,
     #[serde(rename = "shares.approve")]
     SharesApprove,
+    #[serde(rename = "comments.write")]
+    CommentsWrite,
+    #[serde(rename = "comments.manage")]
+    CommentsManage,
+    #[serde(rename = "links.create")]
+    LinksCreate,
 }
 
 pub const ALL_ABILITIES: &[Ability] = &[
@@ -116,6 +124,9 @@ pub const ALL_ABILITIES: &[Ability] = &[
     Ability::ShareRead,
     Ability::ShareWrite,
     Ability::SharesApprove,
+    Ability::CommentsWrite,
+    Ability::CommentsManage,
+    Ability::LinksCreate,
 ];
 
 /// What an ability lets a role do, in one line (for the team settings page).
@@ -133,6 +144,9 @@ pub fn meaning(a: Ability) -> &'static str {
         Ability::ShareRead => "Share items so others can open and download them (read)",
         Ability::ShareWrite => "Share items so others can change them (write)",
         Ability::SharesApprove => "See every share of the team; approve, deny or revoke them",
+        Ability::CommentsWrite => "Comment, reply, and resolve threads; edit and delete their own comments",
+        Ability::CommentsManage => "Also edit and delete anyone's comments",
+        Ability::LinksCreate => "Make share links, at most at the role's share level",
     }
 }
 
@@ -141,11 +155,25 @@ pub fn default_abilities(role: TeamRole) -> Vec<Ability> {
     use Ability::*;
     match role {
         TeamRole::Manager => {
-            vec![FilesRead, TrashPurge, MembersManage, ProjectsManage, SettingsManage, OwnerTransfer, ShareView, ShareRead, ShareWrite, SharesApprove]
+            vec![
+                FilesRead,
+                TrashPurge,
+                MembersManage,
+                ProjectsManage,
+                SettingsManage,
+                OwnerTransfer,
+                ShareView,
+                ShareRead,
+                ShareWrite,
+                SharesApprove,
+                CommentsWrite,
+                CommentsManage,
+                LinksCreate,
+            ]
         }
-        TeamRole::Creator => vec![FilesWrite, TrashPurge, ProjectsManage, ShareView],
-        TeamRole::Worker => vec![FilesWrite, ShareView],
-        TeamRole::Viewer => vec![FilesView],
+        TeamRole::Creator => vec![FilesWrite, TrashPurge, ProjectsManage, ShareView, CommentsWrite, CommentsManage, LinksCreate],
+        TeamRole::Worker => vec![FilesWrite, ShareView, CommentsWrite, LinksCreate],
+        TeamRole::Viewer => vec![FilesView, CommentsWrite],
     }
 }
 
@@ -516,7 +544,7 @@ impl Directory {
                     deny.push(path);
                 }
             }
-            for s in t.shares.iter().filter(|s| s.live(now)) {
+            for s in t.shares.iter().filter(|s| s.live(now) && self.may_share(tid, &s.by, s.can, false, now)) {
                 let to_me =
                     s.to.strip_prefix("user:") == Some(id) || s.to.strip_prefix("team:").is_some_and(|other| self.member_of(other, id, groups));
                 if to_me {
@@ -538,6 +566,84 @@ impl Directory {
             }
         }
         reach
+    }
+
+    /// The sign-in groups of `id` that a request without a browser sign-in may use: those of their
+    /// last browser sign-in, for [`GROUPS_TTL`] after it.
+    pub fn groups_of(&self, id: &str, now: u64) -> Vec<String> {
+        self.users.get(id).filter(|u| now.saturating_sub(u.last_seen) <= GROUPS_TTL).map(|u| u.last_groups.clone()).unwrap_or_default()
+    }
+
+    /// Whether `by` may still share in team `tid` at `level` (a link: also `links.create`). A share
+    /// or link works only while this holds: deny wins (docs/teams-api.md, "Deny wins").
+    pub fn may_share(&self, tid: &str, by: &str, level: Level, link: bool, now: u64) -> bool {
+        if !self.users.get(by).is_some_and(|u| u.state == UserState::Active) {
+            return false;
+        }
+        let groups = self.groups_of(by, now);
+        let a = self.abilities(tid, by, &groups);
+        let need = match level {
+            Level::View => Ability::ShareView,
+            Level::Read => Ability::ShareRead,
+            Level::Write => Ability::ShareWrite,
+            Level::None => return false,
+        };
+        a.contains(&need) && (!link || a.contains(&Ability::LinksCreate))
+    }
+
+    /// Whether `id` is a guest of team `tid`: on one of its projects, with no role in the team.
+    pub fn is_guest(&self, tid: &str, id: &str, groups: &[String]) -> bool {
+        self.team_roles(tid, id, groups).is_empty() && self.teams.get(tid).is_some_and(|t| t.projects.values().any(|p| p.members.contains_key(id)))
+    }
+
+    /// The project of team `tid` a path is in (`teams/<tid>/<project>/…`), when it has a record.
+    pub fn project_of<'a>(&self, path: &'a str) -> Option<(&'a str, &'a str)> {
+        let mut parts = path.strip_prefix(TEAMS)?.strip_prefix('/')?.split('/');
+        let (tid, pid) = (parts.next()?, parts.next()?);
+        self.teams.get(tid)?.projects.contains_key(pid).then_some((tid, pid))
+    }
+
+    /// What `id` may do at `path` in a team: the team's abilities, plus a project role's on that
+    /// project; in a private project, only a project role counts. Admins: everything.
+    pub fn abilities_at(&self, path: &str, id: &str, groups: &[String]) -> BTreeSet<Ability> {
+        let Some(tid) = Directory::team_of(path) else { return BTreeSet::new() };
+        if self.roles(id, groups).contains(&GlobalRole::Admin) {
+            return ALL_ABILITIES.iter().copied().collect();
+        }
+        let Some(t) = self.teams.get(tid) else { return BTreeSet::new() };
+        let mut out = BTreeSet::new();
+        let project = self.project_of(path).and_then(|(_, pid)| t.projects.get(pid));
+        if !project.is_some_and(|p| p.private) {
+            out = self.abilities(tid, id, groups);
+        }
+        if let Some(r) = project.and_then(|p| p.members.get(id)) {
+            out.extend(t.abilities_of(*r));
+        }
+        out
+    }
+
+    /// Where each person's role in team `tid` comes from (docs/teams-api.md, "Where a member's
+    /// role comes from"): `(user, [(kind, role, group or project)])`. Group members are known
+    /// from static groups and each person's last sign-in.
+    pub fn sources(&self, tid: &str, now: u64) -> BTreeMap<String, Vec<(&'static str, TeamRole, Option<String>)>> {
+        let mut out: BTreeMap<String, Vec<(&'static str, TeamRole, Option<String>)>> = BTreeMap::new();
+        let Some(t) = self.teams.get(tid) else { return out };
+        for (u, r) in &t.members {
+            out.entry(u.clone()).or_default().push(("direct", *r, None));
+        }
+        if let (Some(g), Some(r)) = (&t.link_group, t.link_role) {
+            for (u, user) in &self.users {
+                if user.state != UserState::Deleted && self.in_group(u, g, &self.groups_of(u, now)) {
+                    out.entry(u.clone()).or_default().push(("group", r, Some(g.clone())));
+                }
+            }
+        }
+        for (pid, p) in &t.projects {
+            for (u, r) in &p.members {
+                out.entry(u.clone()).or_default().push(("project", *r, Some(pid.clone())));
+            }
+        }
+        out
     }
 
     /// The team a path inside `--dir` belongs to (`teams/<team>/…`).
@@ -641,7 +747,8 @@ mod tests {
         assert_eq!(d.reach("aud", &[], 0).read, [""]);
         assert!(d.reach("boss", &[], 0).admin);
         // A share to bob, then expired, then pending.
-        let share = Share { id: "s1".into(), path: "teams/fixtures/a.sc".into(), to: "user:bob".into(), can: Level::View, ..Share::default() };
+        let share =
+            Share { id: "s1".into(), path: "teams/fixtures/a.sc".into(), to: "user:bob".into(), can: Level::View, by: "ann".into(), ..Share::default() };
         d.teams.get_mut("fixtures").unwrap().shares.push(share);
         assert_eq!(d.reach("bob", &[], 0).view, ["teams/fixtures/a.sc"]);
         d.teams.get_mut("fixtures").unwrap().shares[0].expires = Some(5);
@@ -649,6 +756,13 @@ mod tests {
         d.teams.get_mut("fixtures").unwrap().shares[0].expires = None;
         d.teams.get_mut("fixtures").unwrap().shares[0].state = ShareState::Pending;
         assert!(d.reach("bob", &[], 0).view.is_empty());
+        d.teams.get_mut("fixtures").unwrap().shares[0].state = ShareState::Active;
+        // Deny wins: the share stops while its maker can't share, and comes back with the role.
+        d.teams.get_mut("fixtures").unwrap().members.insert("ann".into(), TeamRole::Viewer);
+        assert!(d.reach("bob", &[], 0).view.is_empty(), "a maker lowered to viewer");
+        d.teams.get_mut("fixtures").unwrap().members.insert("ann".into(), TeamRole::Worker);
+        assert_eq!(d.reach("bob", &[], 0).view, ["teams/fixtures/a.sc"]);
+        d.teams.get_mut("fixtures").unwrap().shares[0].state = ShareState::Revoked;
         // A linked group gives a role live.
         let t = d.teams.get_mut("fixtures").unwrap();
         t.link_group = Some("cad:fixtures".into());
