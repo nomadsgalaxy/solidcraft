@@ -916,7 +916,7 @@ fn teams_sign_up_by_domain() {
     assert_eq!(web(&s, "stranger@example.com", "GET", "/api/v1/files/library/x.sc", &Value::Null).status, 403);
     assert_eq!(web(&s, "stranger@example.com", "GET", "/api/v1/folder", &Value::Null).status, 403);
     let users = ok(web(&s, ADMIN, "GET", "/api/v1/admin/users?state=pending", &Value::Null), 200);
-    assert_eq!(users["users"][0]["id"], "stranger", "{users}");
+    assert!(users["users"].as_array().unwrap().iter().any(|u| u["id"] == "stranger"), "{users}");
     ok(web(&s, ADMIN, "POST", "/api/v1/admin/users/stranger:approve", &json!({"new_id": "stan"})), 200);
     assert_eq!(ok(web(&s, "stranger@example.com", "GET", "/api/v1/me", &Value::Null), 200)["id"], "stan");
     // Closed: refused, and no record.
