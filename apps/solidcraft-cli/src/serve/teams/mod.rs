@@ -5,8 +5,13 @@
 //! REST and MCP both reach the same operations through [`Teams::call`], so a rule lives in one
 //! place.
 
+pub mod activity;
 pub mod audit;
+mod collab;
+pub mod comments;
 pub mod directory;
+pub mod links;
+mod public;
 pub mod trash;
 
 use std::collections::BTreeMap;
@@ -64,6 +69,9 @@ pub struct Teams {
     pub audit: audit::Audit,
     pub trash: trash::Trash,
     owners: Mutex<BTreeMap<String, String>>,
+    links: links::Links,
+    comments: comments::Comments,
+    activity: activity::Activity,
 }
 
 fn bad(msg: impl Into<String>) -> HttpError {
@@ -103,39 +111,81 @@ fn line(action: &str, target: &str) -> Map<String, Value> {
     m
 }
 
-/// The operations that change who may reach what: a personal token needs admin tools for them.
-const ACCESS_OPS: &[&str] = &[
-    "teams.create",
-    "teams.update",
-    "teams.delete",
-    "members.set",
-    "members.remove",
-    "projects.update",
-    "shares.create",
-    "shares.approve",
-    "shares.deny",
-    "shares.revoke",
-    "owners.set",
-    "users.list",
-    "users.get",
-    "users.create",
-    "users.update",
-    "users.approve",
-    "users.reject",
-    "users.disable",
-    "users.enable",
-    "users.delete",
-    "tokens.list",
-    "tokens.revoke",
-    "sessions.list",
-    "sessions.end",
-    "settings.get",
-    "settings.update",
-    "grants.get",
-    "grants.put",
-    "audit.query",
-    "audit.verify",
-    "storage",
+/// What gates an operation (docs/teams-api.md, "Every operation is classified").
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gate {
+    /// Anyone signed in; what they get is narrowed by their reach inside.
+    Any,
+    /// An ability in the team (or project) the call names.
+    Team(Ability),
+    /// A global role (admin, user-manager or auditor), checked inside.
+    Global,
+}
+
+/// Every operation, what gates it, and whether a personal token needs admin tools for it (it
+/// changes or reads who may reach what). An operation not listed is refused: deny unless listed.
+const OPS: &[(&str, Gate, bool)] = &[
+    ("me", Gate::Any, false),
+    ("abilities", Gate::Any, false),
+    ("teams.list", Gate::Any, false),
+    ("teams.get", Gate::Any, false),
+    ("teams.create", Gate::Global, true),
+    ("teams.update", Gate::Team(Ability::SettingsManage), true),
+    ("teams.delete", Gate::Global, true),
+    ("members.set", Gate::Team(Ability::MembersManage), true),
+    ("members.remove", Gate::Team(Ability::MembersManage), true),
+    ("members.effective", Gate::Any, false),
+    ("projects.create", Gate::Team(Ability::ProjectsManage), false),
+    ("projects.update", Gate::Team(Ability::ProjectsManage), true),
+    ("shares.list", Gate::Any, false),
+    ("shares.create", Gate::Team(Ability::ShareView), true),
+    ("shares.approve", Gate::Team(Ability::SharesApprove), true),
+    ("shares.deny", Gate::Team(Ability::SharesApprove), true),
+    ("shares.revoke", Gate::Team(Ability::ShareView), true),
+    ("shares.pending", Gate::Any, false),
+    ("links.list", Gate::Any, false),
+    ("links.create", Gate::Team(Ability::LinksCreate), true),
+    ("links.approve", Gate::Team(Ability::SharesApprove), true),
+    ("links.deny", Gate::Team(Ability::SharesApprove), true),
+    ("links.revoke", Gate::Team(Ability::LinksCreate), true),
+    ("team.activity", Gate::Any, false),
+    ("activity", Gate::Any, false),
+    ("notifications", Gate::Any, false),
+    ("notifications.read", Gate::Any, false),
+    ("comments.list", Gate::Any, false),
+    ("comments.add", Gate::Team(Ability::CommentsWrite), false),
+    ("comments.update", Gate::Team(Ability::CommentsWrite), false),
+    ("comments.resolve", Gate::Team(Ability::CommentsWrite), false),
+    ("comments.delete", Gate::Team(Ability::CommentsWrite), false),
+    ("files.move", Gate::Team(Ability::FilesWrite), false),
+    ("folder.delete", Gate::Team(Ability::FilesWrite), false),
+    ("trash.list", Gate::Any, false),
+    ("trash.restore", Gate::Team(Ability::FilesWrite), false),
+    ("trash.purge", Gate::Team(Ability::TrashPurge), false),
+    ("preview", Gate::Any, false),
+    ("item", Gate::Any, false),
+    ("owners.get", Gate::Any, false),
+    ("owners.set", Gate::Team(Ability::OwnerTransfer), true),
+    ("users.list", Gate::Global, true),
+    ("users.get", Gate::Global, true),
+    ("users.create", Gate::Global, true),
+    ("users.update", Gate::Global, true),
+    ("users.approve", Gate::Global, true),
+    ("users.reject", Gate::Global, true),
+    ("users.disable", Gate::Global, true),
+    ("users.enable", Gate::Global, true),
+    ("users.delete", Gate::Global, true),
+    ("tokens.list", Gate::Global, true),
+    ("tokens.revoke", Gate::Global, true),
+    ("sessions.list", Gate::Global, true),
+    ("sessions.end", Gate::Global, true),
+    ("settings.get", Gate::Global, true),
+    ("settings.update", Gate::Global, true),
+    ("grants.get", Gate::Global, true),
+    ("grants.put", Gate::Global, true),
+    ("audit.query", Gate::Global, true),
+    ("audit.verify", Gate::Global, true),
+    ("storage", Gate::Global, true),
 ];
 
 impl Teams {
@@ -179,7 +229,16 @@ impl Teams {
             Err(e) => return Err(format!("{}: {e}", file.display())),
         };
         let owners = std::fs::read(state.join(OWNERS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Ok(Teams { state: state.to_path_buf(), dir: Mutex::new(dir), audit, trash: trash::Trash::open(state)?, owners: Mutex::new(owners) })
+        Ok(Teams {
+            state: state.to_path_buf(),
+            dir: Mutex::new(dir),
+            audit,
+            trash: trash::Trash::open(state)?,
+            owners: Mutex::new(owners),
+            links: links::Links::open(state)?,
+            comments: comments::Comments::open(state)?,
+            activity: activity::Activity::open(state),
+        })
     }
 
     /// The team folders, made if missing (a scope leaves out a folder that isn't there).
@@ -357,7 +416,10 @@ impl Teams {
 
     /// One operation (docs/teams-api.md) for `c`, with `args`; answers a status and JSON.
     pub fn call(&self, env: &Env, c: &Caller, op: &str, args: &Value) -> Result<(u16, Value), HttpError> {
-        if ACCESS_OPS.contains(&op) && !c.admin_tools {
+        let Some(&(_, _, access)) = OPS.iter().find(|(name, _, _)| *name == op) else {
+            return Err(forbidden(format!("{op}: not an operation anyone may run")));
+        };
+        if access && !c.admin_tools {
             return Err(forbidden("this needs a personal access token made with admin tools (or a browser sign-in)"));
         }
         let if_match = args.get("_if_match").and_then(Value::as_u64).or_else(|| args.get("version").and_then(Value::as_u64));
@@ -378,7 +440,19 @@ impl Teams {
             "teams.update" => ok(self.team_update(c, args, if_match)?),
             "teams.delete" => self.team_delete(env, c, need(args, "team")?, if_match).map(|()| (204, Value::Null)),
             "members.set" => ok(self.member_set(c, args, if_match)?),
-            "members.remove" => self.member_remove(c, args, if_match).map(|()| (204, Value::Null)),
+            "members.remove" => ok(self.member_remove(c, args, if_match)?),
+            "members.effective" => ok(self.members_effective(c, args)?),
+            "links.list" => ok(self.links_list(c, args)?),
+            "links.create" => Ok((201, self.links_create(env, c, args)?)),
+            "links.approve" | "links.deny" | "links.revoke" => ok(self.links_decide(c, op, args)?),
+            "activity" => ok(self.activity_feed(c, args)?),
+            "notifications" => ok(self.notifications(c, args)?),
+            "notifications.read" => ok(self.notifications_read(c, args)?),
+            "comments.list" => ok(self.comments_list(env, c, need(args, "path")?)?),
+            "comments.add" => Ok((201, self.comments_add(env, c, args)?)),
+            "comments.update" => ok(self.comments_update(env, c, args)?),
+            "comments.resolve" => ok(self.comments_resolve(env, c, args)?),
+            "comments.delete" => self.comments_delete(env, c, args).map(|()| (204, Value::Null)),
             "projects.create" => Ok((201, self.project_create(env, c, args, if_match)?)),
             "projects.update" => ok(self.project_update(c, args, if_match)?),
             "shares.list" => ok(self.shares_list(c, need(args, "team")?, arg(args, "state"))?),
@@ -501,7 +575,7 @@ impl Teams {
             .map(|(tid, t)| {
                 let role = d.team_roles(tid, &c.id, &c.groups).into_iter().min();
                 let can: Vec<String> = d.abilities(tid, &c.id, &c.groups).iter().map(enum_name).collect();
-                json!({"id": tid, "name": t.name, "role": role.map(|r| enum_name(&r)), "can": can})
+                json!({"id": tid, "name": t.name, "role": role.map(|r| enum_name(&r)), "can": can, "guest": d.is_guest(tid, &c.id, &c.groups)})
             })
             .collect();
         let t = now();
@@ -527,6 +601,7 @@ impl Teams {
             "teams": teams,
             "shared": shared,
             "reach": {"write": c.reach.write, "read": c.reach.read, "view": c.reach.view},
+            "groups_as_of": u.map(|u| u.last_seen).filter(|t| *t > 0),
             "version": d.version,
         }))
     }
@@ -538,8 +613,11 @@ impl Teams {
             .keys()
             .filter_map(|tid| self.visible(&d, c, tid).ok().map(|t| (tid, t)))
             .map(|(tid, t)| {
+                if d.is_guest(tid, &c.id, &c.groups) && !self.user_admin(&d, c) {
+                    return json!({"id": tid, "name": t.name, "role": null, "guest": true});
+                }
                 let role = d.team_roles(tid, &c.id, &c.groups).into_iter().min();
-                json!({"id": tid, "name": t.name, "role": role.map(|r| enum_name(&r)), "others": enum_name(&t.others), "members": t.members.len()})
+                json!({"id": tid, "name": t.name, "role": role.map(|r| enum_name(&r)), "others": enum_name(&t.others), "members": t.members.len(), "guest": false})
             })
             .collect();
         Ok(json!(list))
@@ -565,6 +643,15 @@ impl Teams {
     fn team_get(&self, c: &Caller, tid: &str) -> Result<Value, HttpError> {
         let d = self.dir.lock().map_err(|_| broken())?;
         let t = self.visible(&d, c, tid)?;
+        if d.is_guest(tid, &c.id, &c.groups) && !self.user_admin(&d, c) {
+            // A guest sees their project and nothing else of the team.
+            let project = t
+                .projects
+                .iter()
+                .find(|(_, p)| p.members.contains_key(&c.id))
+                .map(|(pid, p)| json!({"id": pid, "name": p.name, "role": p.members.get(&c.id).map(enum_name)}));
+            return Ok(json!({"id": tid, "name": t.name, "guest": true, "role": null, "project": project}));
+        }
         Ok(self.team_json(&d, c, tid, t))
     }
 
@@ -666,10 +753,9 @@ impl Teams {
         })
     }
 
-    /// Whether `c` may give `role` in team `tid` to `user` (docs/teams-permissions.md): never
-    /// to themselves unless an admin, and a role that manages people or approves shares only by
-    /// someone who manages the team's people.
-    fn may_assign(&self, d: &Directory, c: &Caller, tid: &str, user: &str, role: TeamRole) -> Result<(), HttpError> {
+    /// Whether `c` may give a role in team `tid` to `user` (docs/teams-permissions.md): never to
+    /// themselves unless an admin, and only by someone who manages the team's people.
+    fn may_assign(&self, d: &Directory, c: &Caller, tid: &str, user: &str, _role: TeamRole) -> Result<(), HttpError> {
         let admin = self.is_admin(d, c);
         if admin {
             return Ok(());
@@ -677,17 +763,14 @@ impl Teams {
         if user == c.id {
             return Err(forbidden("you can't change your own role in a team; ask a manager or an admin"));
         }
+        // A user-manager too: they make accounts, and adding one to a team would be reaching its
+        // files through an email they control (docs/teams-api.md, "Review follow-ups").
         let manages = d.abilities(tid, &c.id, &c.groups).contains(&Ability::MembersManage);
-        let is_user_manager = self.roles(d, c).contains(&GlobalRole::UserManager);
-        if !manages && !is_user_manager {
-            return Err(forbidden("adding people to this team needs members.manage"));
+        if !manages {
+            return Err(forbidden("adding people to this team needs members.manage in it"));
         }
-        let t = d.teams.get(tid).ok_or_else(|| missing("team", tid))?;
-        let strong = t.abilities_of(role).iter().any(|a| matches!(a, Ability::MembersManage | Ability::SharesApprove | Ability::SettingsManage));
-        if strong && !manages {
-            return Err(forbidden(format!("only someone who manages this team's people may make someone a {}", enum_name(&role))));
-        }
-        Ok(())
+        // Only people who manage the team's people get here, so any role may be given.
+        d.teams.get(tid).map(|_| ()).ok_or_else(|| missing("team", tid))
     }
 
     fn member_set(&self, c: &Caller, args: &Value, if_match: Option<u64>) -> Result<Value, HttpError> {
@@ -720,7 +803,7 @@ impl Teams {
         })
     }
 
-    fn member_remove(&self, c: &Caller, args: &Value, if_match: Option<u64>) -> Result<(), HttpError> {
+    fn member_remove(&self, c: &Caller, args: &Value, if_match: Option<u64>) -> Result<Value, HttpError> {
         let tid = need(args, "team")?.to_string();
         let user = need(args, "user")?.to_string();
         {
@@ -741,7 +824,9 @@ impl Teams {
             l.insert("team".into(), json!(tid));
             l.insert("before".into(), json!(enum_name(&before)));
             Ok(((), l))
-        })
+        })?;
+        let d = self.dir.lock().map_err(|_| broken())?;
+        Ok(self.suspended_by(&d, &tid, &user))
     }
 
     fn project_create(&self, env: &Env, c: &Caller, args: &Value, if_match: Option<u64>) -> Result<Value, HttpError> {
@@ -788,6 +873,9 @@ impl Teams {
                 }
                 self.may_assign(&d, c, &tid, u, *r)?;
             }
+            if let Some(m) = &members {
+                Teams::guest_limit(&d, &tid, &pid, m)?;
+            }
         }
         self.write(c, if_match, |d| {
             let p = d.teams.get_mut(&tid).and_then(|t| t.projects.get_mut(&pid)).ok_or_else(|| missing("project", &pid))?;
@@ -817,6 +905,9 @@ impl Teams {
     fn shares_list(&self, c: &Caller, tid: &str, state: Option<&str>) -> Result<Value, HttpError> {
         let d = self.dir.lock().map_err(|_| broken())?;
         let t = self.visible(&d, c, tid)?;
+        if d.is_guest(tid, &c.id, &c.groups) && !self.is_admin(&d, c) {
+            return Err(forbidden("a project's guests don't see the team's shares"));
+        }
         let all = self.can(&d, c, tid, Ability::SharesApprove) || self.roles(&d, c).contains(&GlobalRole::Auditor);
         let list: Vec<Value> = t
             .shares
@@ -947,8 +1038,15 @@ impl Teams {
             for s in t.shares.iter().filter(|s| s.state == ShareState::Pending) {
                 let mut v = Teams::share_json(s);
                 v["team"] = json!(tid);
+                v["kind"] = json!("share");
                 out.push(v);
             }
+        }
+        let tm = now();
+        for l in self.links.all().iter().filter(|l| l.state == links::State::Pending && self.can(&d, c, &l.team, Ability::SharesApprove)) {
+            let mut v = l.json(tm);
+            v["kind"] = json!("link");
+            out.push(v);
         }
         Ok(json!(out))
     }
@@ -957,6 +1055,9 @@ impl Teams {
         let approver = {
             let d = self.dir.lock().map_err(|_| broken())?;
             self.visible(&d, c, tid)?;
+            if d.is_guest(tid, &c.id, &c.groups) && !self.is_admin(&d, c) {
+                return Err(forbidden("a project's guests don't see the team's activity"));
+            }
             self.can(&d, c, tid, Ability::SharesApprove) || self.roles(&d, c).contains(&GlobalRole::Auditor)
         };
         let lines = self.audit.query(&[("team", tid)], num(args, "since").unwrap_or(0), MAX_AUDIT).map_err(|e| HttpError::new(500, e))?;
@@ -997,6 +1098,9 @@ impl Teams {
         let dst = env.store.resolve_any(&c.scope, to, true, true)?;
         trash::move_item(&src, &dst).map_err(|e| HttpError::new(500, format!("{from}: could not move: {e}")))?;
         self.move_owners(from, Some(to));
+        self.comments.moved(from, to);
+        self.links.moved(from, to);
+        self.act(&c.id, "move", from, Some(to), Value::Null, Vec::new());
         Ok(json!({"path": to}))
     }
 
@@ -1018,6 +1122,7 @@ impl Teams {
         }
         self.trash.put(&abs, path, &c.id, directory::Directory::team_of(path), now())?;
         self.move_owners(path, None);
+        self.act(&c.id, "delete", path, None, json!({"kind": "folder"}), Vec::new());
         Ok(())
     }
 
@@ -1047,6 +1152,7 @@ impl Teams {
         env.store.resolve_any(&c.scope, &m.path, true, true)?;
         let path = self.trash.restore(&m, env.root)?;
         self.set_owner_if_new(&path, &m.by);
+        self.act(&c.id, "restore", &path, None, Value::Null, vec![m.by.clone()]);
         Ok(json!({"path": path}))
     }
 
@@ -1071,7 +1177,7 @@ impl Teams {
 
     /// `GET /item/{path}`: a file or folder's owner and what the caller may do with it, worked out
     /// by the same checks that enforce it. Hidden items are 404.
-    fn item(&self, env: &Env, c: &Caller, rel: &str) -> Result<Value, HttpError> {
+    pub fn item(&self, env: &Env, c: &Caller, rel: &str) -> Result<Value, HttpError> {
         let rel = rel.trim_matches('/');
         let gone = || HttpError::new(404, format!("{rel}: no such file or folder"));
         let list = c.reach.list_scope(env.root, &c.scope);
@@ -1095,7 +1201,15 @@ impl Teams {
                         && (write || owner.as_deref() == Some(c.id.as_str()) || abilities.contains(&Ability::SharesApprove))))
         };
         let needs_approval = !admin && policy == Some(SharePolicy::Approval) && !abilities.contains(&Ability::SharesApprove);
+        let is_file = !abs.is_dir();
+        let here = d.abilities_at(rel, &c.id, &c.groups);
+        let comment = is_file && (admin || team.is_none() || here.contains(&Ability::CommentsWrite));
+        let manage_comments = is_file && (admin || here.contains(&Ability::CommentsManage));
+        // A link is to something inside a team's folder, never the folder itself.
+        let linkable = team.is_some() && rel.split('/').count() > 2 && (admin || abilities.contains(&Ability::LinksCreate));
+        let links = self.links_on(&d, c, rel);
         Ok(json!({
+            "links": links,
             "path": rel,
             "kind": if abs.is_dir() { "folder" } else { "file" },
             "team": team,
@@ -1111,6 +1225,10 @@ impl Teams {
                 "share_write": may_share(Ability::ShareWrite),
                 "share_needs_approval": needs_approval,
                 "transfer_owner": team.is_some() && (admin || abilities.contains(&Ability::OwnerTransfer)),
+                "link_view": linkable && may_share(Ability::ShareView),
+                "link_download": linkable && may_share(Ability::ShareRead),
+                "comment": comment,
+                "manage_comments": manage_comments,
             },
         }))
     }
@@ -1688,6 +1806,63 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
                 _ => return None,
             }
         }
+        ("GET", ["teams", t, "members", "effective"]) => {
+            set("team", t);
+            "members.effective"
+        }
+        (m, ["teams", t, "links"]) => {
+            set("team", t);
+            match m {
+                "GET" => "links.list",
+                "POST" => "links.create",
+                _ => return None,
+            }
+        }
+        (m, ["teams", t, "links", l]) => {
+            set("team", t);
+            match (m, l.split_once(':')) {
+                ("POST", Some((id, "approve"))) => {
+                    set("id", id);
+                    "links.approve"
+                }
+                ("POST", Some((id, "deny"))) => {
+                    set("id", id);
+                    "links.deny"
+                }
+                ("DELETE", None) => {
+                    set("id", l);
+                    "links.revoke"
+                }
+                _ => return None,
+            }
+        }
+        ("GET", ["activity"]) => "activity",
+        ("GET", ["notifications"]) => "notifications",
+        ("POST", ["notifications:read"]) => "notifications.read",
+        (m, ["comments", ..]) => {
+            let all = rest.strip_prefix("comments/")?;
+            // `{path}/{id}` when the last part is a comment's id (`c-…`), else `{path}`.
+            let (path, last) = all.rsplit_once('/').filter(|(_, l)| l.starts_with("c-")).map_or((all, None), |(p, l)| (p, Some(l)));
+            set("path", path);
+            match (m, last.map(|l| l.split_once(':').unwrap_or((l, "")))) {
+                ("GET", None) => "comments.list",
+                ("POST", None) => "comments.add",
+                ("PATCH", Some((id, ""))) => {
+                    set("id", id);
+                    "comments.update"
+                }
+                ("DELETE", Some((id, ""))) => {
+                    set("id", id);
+                    "comments.delete"
+                }
+                ("POST", Some((id, action @ ("resolve" | "reopen")))) => {
+                    set("id", id);
+                    set("resolved", if action == "resolve" { "true" } else { "false" });
+                    "comments.resolve"
+                }
+                _ => return None,
+            }
+        }
         (m, ["teams", t, "members", u]) => {
             set("team", t);
             set("user", u);
@@ -1855,6 +2030,21 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("users_enable", "users.enable", "Enable a disabled user's login {id}."),
     ("users_delete", "users.delete", "Delete a disabled user {id, home: transfer:<id>|archive|trash}."),
     ("audit_query", "audit.query", "Read the audit log {actor?, target?, action?, team?, since?, limit?}."),
+    ("teams_members_effective", "members.effective", "Each person's role in a team and where it comes from {team, project?}."),
+    ("comments_list", "comments.list", "A file's comments {path}."),
+    ("comments_add", "comments.add", "Comment on a file {path, text, pin?: {point, normal?, view?}, parent?}."),
+    ("comments_update", "comments.update", "Edit a comment's text {path, id, text}."),
+    ("comments_resolve", "comments.resolve", "Resolve or reopen a thread {path, id, resolved}."),
+    ("comments_delete", "comments.delete", "Delete a comment and its replies {path, id}."),
+    ("links_list", "links.list", "A team's share links {team, path?, state?}."),
+    ("links_create", "links.create", "Make a share link {team, path, mode: view|download, expires?, password?}; the URL is shown once."),
+    ("links_approve", "links.approve", "Approve a pending share link {team, id}."),
+    ("links_deny", "links.deny", "Deny a pending share link {team, id}."),
+    ("links_revoke", "links.revoke", "Revoke a share link {team, id}."),
+    ("activity", "activity", "Recent activity you can see {team?, path?, since?, limit?}."),
+    ("notifications", "notifications", "Your notifications {all?}."),
+    ("notifications_read", "notifications.read", "Mark your notifications read {seq?}."),
+    ("preview", "preview", "A design's display meshes, never its file {path}."),
 ];
 
 /// The MCP tool definitions (`tools/list`).
@@ -1881,5 +2071,85 @@ mod tests {
         assert_eq!(r("POST", "admin/users/jdoe:explode"), None);
         assert_eq!(r("GET", "files/x.sc"), None, "the files API keeps its own calls");
         assert!(protected("teams/x") && protected("users/ann") && protected("archive/users/x") && !protected("teams/x/sub"));
+    }
+
+    /// Deny unless listed (upstream draft #7684's rule): every operation a route or an MCP tool
+    /// reaches has a row in [`OPS`], and what a Viewer may run is this list exactly. A new
+    /// operation fails here until someone decides what a Viewer gets from it.
+    #[test]
+    fn every_operation_is_classified_and_a_viewer_gets_only_what_is_listed() {
+        for (tool, op, _) in TOOLS {
+            assert!(OPS.iter().any(|o| o.0 == *op), "MCP tool {tool} runs {op}, which has no row in OPS");
+        }
+        let routes = [
+            ("GET", "teams/t/members/effective"),
+            ("POST", "teams/t/links"),
+            ("GET", "teams/t/links"),
+            ("POST", "teams/t/links/l-1:approve"),
+            ("POST", "teams/t/links/l-1:deny"),
+            ("DELETE", "teams/t/links/l-1"),
+            ("GET", "activity"),
+            ("GET", "notifications"),
+            ("POST", "notifications:read"),
+            ("GET", "comments/teams/t/a.sc"),
+            ("POST", "comments/teams/t/a.sc"),
+            ("PATCH", "comments/teams/t/a.sc/c-1"),
+            ("DELETE", "comments/teams/t/a.sc/c-1"),
+            ("POST", "comments/teams/t/a.sc/c-1:resolve"),
+            ("POST", "comments/teams/t/a.sc/c-1:reopen"),
+            ("GET", "me"),
+            ("DELETE", "teams/t/members/u"),
+            ("GET", "admin/audit/verify"),
+        ];
+        for (m, p) in routes {
+            let (op, _) = route(m, p, &[], json!({})).unwrap_or_else(|| panic!("{m} {p}: no route"));
+            assert!(OPS.iter().any(|o| o.0 == op), "{m} {p} runs {op}, which has no row in OPS");
+        }
+        let (op, a) = route("POST", "comments/teams/t/a b/c.sc/c-9:reopen", &[], json!({})).unwrap();
+        assert_eq!(
+            (op, a["path"].as_str(), a["id"].as_str(), a["resolved"].as_str()),
+            ("comments.resolve", Some("teams/t/a b/c.sc"), Some("c-9"), Some("false"))
+        );
+        let viewer = directory::default_abilities(TeamRole::Viewer);
+        let may: Vec<&str> = OPS
+            .iter()
+            .filter(|(_, g, _)| match g {
+                Gate::Any => true,
+                Gate::Team(a) => viewer.contains(a),
+                Gate::Global => false,
+            })
+            .map(|o| o.0)
+            .collect();
+        assert_eq!(
+            may,
+            [
+                "me",
+                "abilities",
+                "teams.list",
+                "teams.get",
+                "members.effective",
+                "shares.list",
+                "shares.pending",
+                "links.list",
+                "team.activity",
+                "activity",
+                "notifications",
+                "notifications.read",
+                "comments.list",
+                "comments.add",
+                "comments.update",
+                "comments.resolve",
+                "comments.delete",
+                "trash.list",
+                "preview",
+                "item",
+                "owners.get",
+            ],
+            "what a Viewer may run changed: decide it here"
+        );
+        let mut names: Vec<&str> = OPS.iter().map(|o| o.0).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), OPS.len(), "one row per operation");
     }
 }
