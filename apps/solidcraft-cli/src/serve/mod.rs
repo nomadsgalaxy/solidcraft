@@ -425,7 +425,7 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
     let mut who = people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
     #[cfg(feature = "teams")]
     if let Some(t) = &config.teams {
-        who.id = t.sign_in(&who.id, &who.groups)?;
+        who.id = t.sign_in(config.store.root(), &who.id, &who.groups)?;
         return Ok(who);
     }
     who.id = people.access.resolve(&who.id);

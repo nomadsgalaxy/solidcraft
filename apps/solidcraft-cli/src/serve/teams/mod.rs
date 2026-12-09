@@ -196,7 +196,8 @@ impl Teams {
 
     /// The person a proxy sign-in `email` is, made on first sign-in by the sign-up rules; refused
     /// while pending, disabled or deleted.
-    pub fn sign_in(&self, email: &str, groups: &[String]) -> Result<String, HttpError> {
+    /// `root` is the data folder: a folder `users/<email>/` from before Teams becomes their home.
+    pub fn sign_in(&self, root: &Path, email: &str, groups: &[String]) -> Result<String, HttpError> {
         let t = now();
         let mut d = self.dir.lock().map_err(|_| broken())?;
         if let Some(id) = d.by_email(email).map(str::to_string) {
@@ -220,14 +221,18 @@ impl Teams {
             return Err(HttpError::new(403, "this server doesn't take new sign-ups; ask an admin to add you").with_code("closed"));
         }
         if d.users.len() >= directory::MAX_ENTRIES {
-            return Err(HttpError::new(507, "this server keeps no more users"));
+            return Err(HttpError::new(409, "this server keeps no more users"));
         }
         let id = d.id_for_email(&email);
         let state = if accepted { UserState::Active } else { UserState::Pending };
         let user = directory::User {
             emails: vec![email.clone()],
             state,
-            home: format!("{}/{id}", access::USERS),
+            home: if root.join(access::USERS).join(&email).is_dir() {
+                format!("{}/{email}", access::USERS)
+            } else {
+                format!("{}/{id}", access::USERS)
+            },
             created: t,
             created_by: "sign-in".into(),
             last_seen: t,
@@ -577,7 +582,7 @@ impl Teams {
                 return Err(conflict(format!("team `{tid}` exists")));
             }
             if d.teams.len() >= directory::MAX_ENTRIES {
-                return Err(HttpError::new(507, "this server keeps no more teams"));
+                return Err(HttpError::new(409, "this server keeps no more teams"));
             }
             std::fs::create_dir_all(&folder).map_err(|e| HttpError::new(500, format!("could not make the team's folder: {e}")))?;
             let t = directory::Team { name, others: others.unwrap_or(d.settings.default_others), ..directory::Team::default() };
@@ -703,7 +708,7 @@ impl Teams {
         self.write(c, if_match, |d| {
             let t = d.teams.get_mut(&tid).ok_or_else(|| missing("team", &tid))?;
             if t.members.len() >= directory::MAX_ENTRIES && !t.members.contains_key(&user) {
-                return Err(HttpError::new(507, "this team has the most members a team may"));
+                return Err(HttpError::new(409, "this team has the most members a team may"));
             }
             let before = t.members.insert(user.clone(), role);
             let mut l = line("team.member.set", &user);
@@ -886,7 +891,7 @@ impl Teams {
         self.write(c, None, |d| {
             let t = d.teams.get_mut(&tid).ok_or_else(|| missing("team", &tid))?;
             if t.shares.len() >= directory::MAX_ENTRIES {
-                return Err(HttpError::new(507, "this team has the most shares a team may"));
+                return Err(HttpError::new(409, "this team has the most shares a team may"));
             }
             let share = Share { id: id.clone(), path, to, can, by: c.id.clone(), time: now(), expires, state, decided_by: None, decided_at: None };
             let mut l = line("share.request", &share.to);
@@ -1272,7 +1277,7 @@ impl Teams {
         };
         self.write(c, if_match, |d| {
             if d.users.len() >= directory::MAX_ENTRIES {
-                return Err(HttpError::new(507, "this server keeps no more users"));
+                return Err(HttpError::new(409, "this server keeps no more users"));
             }
             let u = directory::User {
                 name,
@@ -1352,7 +1357,10 @@ impl Teams {
             let mut u = d.users.remove(&id).ok_or_else(|| missing("user", &id))?;
             u.state = UserState::Active;
             u.roles = roles;
-            u.home = format!("{}/{new_id}", access::USERS);
+            // A home kept from before Teams (`users/<email>`) stays where it is.
+            if u.home == format!("{}/{id}", access::USERS) {
+                u.home = format!("{}/{new_id}", access::USERS);
+            }
             for (t, r) in &teams {
                 if let Some(team) = d.teams.get_mut(t) {
                     team.members.insert(new_id.clone(), *r);

@@ -1156,6 +1156,12 @@ can = "write"
             assert_eq!(put(&before), put(&after), "PUT {path} as {who}");
         }
     }
+    // Someone who signed in before Teams, named nowhere, keeps their folder.
+    std::fs::create_dir_all(after.data.join("users/zoe@prusa3d.com")).unwrap();
+    std::fs::write(after.data.join("users/zoe@prusa3d.com/z.sc"), b"z").unwrap();
+    let zoe = ok(web(&after, "zoe@prusa3d.com", "GET", "/api/v1/me", &Value::Null), 200);
+    assert_eq!((&zoe["id"], &zoe["home"]), (&json!("zoe"), &json!("users/zoe@prusa3d.com")));
+    assert_eq!(web(&after, "zoe@prusa3d.com", "GET", "/api/v1/files/users/zoe@prusa3d.com/z.sc", &Value::Null).body, b"z");
     let me = ok(web(&after, "boss@example.com", "GET", "/api/v1/me", &Value::Null), 200);
     assert_eq!((&me["id"], &me["roles"], &me["home"]), (&json!("boss"), &json!(["admin"]), &json!("users/boss@example.com")));
     assert!(audit_lines(&after).iter().any(|l| l["action"] == "directory.import" && l["via"] == "import"));
