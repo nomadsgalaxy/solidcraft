@@ -115,6 +115,8 @@ fn start(root: &Path, access: &str, more: &[&str]) -> Server {
 
 struct Reply {
     status: u16,
+    /// The status line and headers, as sent.
+    head: String,
     body: Vec<u8>,
 }
 
@@ -125,6 +127,10 @@ impl Reply {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+    /// A header's value (the first with that name, any case).
+    fn header(&self, name: &str) -> Option<String> {
+        self.head.lines().skip(1).find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+    }
 }
 
 fn raw(addr: &str, bytes: &[u8]) -> Reply {
@@ -134,9 +140,10 @@ fn raw(addr: &str, bytes: &[u8]) -> Reply {
     let _ = s.write_all(bytes);
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
-    let Some(split) = out.windows(4).position(|w| w == b"\r\n\r\n") else { return Reply { status: 0, body: out } };
-    let status = String::from_utf8_lossy(&out[..split]).split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    Reply { status, body: out[split + 4..].to_vec() }
+    let Some(split) = out.windows(4).position(|w| w == b"\r\n\r\n") else { return Reply { status: 0, head: String::new(), body: out } };
+    let head = String::from_utf8_lossy(&out[..split]).into_owned();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Reply { status, head, body: out[split + 4..].to_vec() }
 }
 
 fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
@@ -1013,4 +1020,1091 @@ fn every_role_can_do_exactly_its_abilities() {
     // A creator can't widen their own role through settings.
     let widen = call("creator", "PATCH", "/api/v1/teams/a", json!({"abilities": {"creator": ["files.write", "members.manage", "shares.approve"]}}));
     assert_eq!(widen.status, 403, "{}", widen.text());
+}
+
+// Phase 2 (docs/teams-api.md, "Phase 2: collaboration"): share links, the meshes-only viewer,
+// comments, activity, guests and where roles come from, checked from the outside the way someone
+// holding a link, a viewer, a guest or an outsider would try them.
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// A different client address on every call, for refusal-heavy tests: the per-address refusal
+/// limit (20 in 10 minutes) is checked on its own in `link_abuse_gets_429_and_signed_in_people_still_work`.
+fn fresh_addr() -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("10.{}.{}.{}", 64 + (n >> 16) % 64, (n >> 8) & 255, n & 255)
+}
+
+/// The data folder and the people every phase-2 test starts from:
+/// - team `alpha` (open sharing) with projects `p1`, `p2` and the private `priv` (ann only);
+/// - team `bravo` (`others = none`, the default), with `out` as its worker;
+/// - in alpha: ann and wkr workers, cat a viewer, mgr the manager; gus a guest on `p1`;
+///   `nobody` in no team, `um` a user-manager;
+/// - `teams/alpha/doc.sc`, a real design saved by an admin's agent (it has preview meshes and a
+///   thumbnail), and plain files around it.
+struct Fixture {
+    dir: TempDir,
+    s: Server,
+    web: PathBuf,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Fixture {
+        let dir = TempDir::new(tag);
+        let web = dir.0.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html><html><head><title>app</title></head><body>app</body></html>").unwrap();
+        std::fs::write(web.join("app.js"), "console.log(1)").unwrap();
+        // Next to the web folder, never served.
+        std::fs::write(dir.0.join("web-secret.txt"), "web-secret-contents").unwrap();
+        let web_arg = web.to_string_lossy().into_owned();
+        let more = ["--all-tools", "--user-sessions", "8", "--trusted-proxy", "127.0.0.1", "--web", web_arg.as_str()];
+        let s = start(&dir.0, &format!("admins = [\"{ADMIN}\"]\n"), &more);
+        let f = Fixture { dir, s, web };
+        for (team, others) in [("alpha", "none"), ("bravo", "none")] {
+            f.ok(&f.call("boss", "POST", "/api/v1/teams", json!({"id": team, "name": team.to_uppercase(), "others": others})), team);
+        }
+        for (id, roles, teams) in [
+            ("ann", json!([]), json!({"alpha": "worker"})),
+            ("wkr", json!([]), json!({"alpha": "worker"})),
+            ("cat", json!([]), json!({"alpha": "viewer"})),
+            ("mgr", json!([]), json!({"alpha": "manager"})),
+            ("out", json!([]), json!({"bravo": "worker"})),
+            ("gus", json!([]), json!({})),
+            ("nobody", json!([]), json!({})),
+            ("um", json!(["user-manager"]), json!({})),
+        ] {
+            let r = f.call("boss", "POST", "/api/v1/admin/users", json!({"id": id, "name": id, "emails": [format!("{id}@example.com")], "roles": roles, "teams": teams}));
+            f.ok(&r, id);
+        }
+        for (id, private) in [("p1", false), ("p2", false), ("priv", true)] {
+            f.ok(&f.call("boss", "POST", "/api/v1/teams/alpha/projects", json!({"id": id, "name": id, "private": private})), id);
+        }
+        f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {"ann": "worker"}})), "priv members");
+        f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha/projects/p1", json!({"members": {"gus": "worker"}})), "guest on p1");
+        for file in [
+            "teams/alpha/plain.sc",
+            "teams/alpha/secret.sc",
+            "teams/alpha/folder/x.sc",
+            "teams/alpha/folder/sub/y.sc",
+            "teams/alpha/p1/g.sc",
+            "teams/alpha/p2/h.sc",
+            "teams/alpha/priv/z-secret.sc",
+            "teams/bravo/hidden-plan.sc",
+        ] {
+            f.ok(&f.call("boss", "PUT", &format!("/api/v1/files/{file}"), json!(file)), file);
+        }
+        let token = token_for(&f.s.addr, "boss@example.com", true);
+        let agent = mcp_session(&f.s.addr, &token);
+        let made = mcp_call(&f.s.addr, &token, &agent, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+        assert_ne!(made["isError"], true, "{made}");
+        let saved = mcp_call(&f.s.addr, &token, &agent, "save", json!({"path": f.dir.0.join("data/teams/alpha/doc.sc")}));
+        assert_ne!(saved["isError"], true, "{saved}");
+        f
+    }
+
+    fn call(&self, who: &str, method: &str, path: &str, body: Value) -> Reply {
+        let bytes = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
+        as_person(&self.s.addr, &format!("{who}@example.com"), "", method, path, &bytes)
+    }
+
+    fn ok(&self, r: &Reply, what: &str) {
+        assert_eq!(r.status / 100, 2, "{what}: {} {}", r.status, r.text());
+    }
+
+    /// `who` makes a link; the whole 201 answer.
+    fn link(&self, who: &str, team: &str, body: Value) -> Value {
+        let r = self.call(who, "POST", &format!("/api/v1/teams/{team}/links"), body.clone());
+        assert_eq!(r.status, 201, "{who} links {body}: {}", r.text());
+        r.json()
+    }
+
+    /// An anonymous `/s/` request from a fresh client address, with `headers`.
+    fn anon(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
+        let from = fresh_addr();
+        let mut h = vec![("X-Forwarded-For", from.as_str())];
+        h.extend_from_slice(headers);
+        request(&self.s.addr, "GET", path, &h, b"")
+    }
+
+    fn doc(&self) -> Vec<u8> {
+        std::fs::read(self.dir.0.join("data/teams/alpha/doc.sc")).unwrap()
+    }
+}
+
+/// `r` is display meshes and nothing else: JSON (never sniffed as anything else), one key, and
+/// none of the design's own bytes.
+fn only_meshes(r: &Reply, design: &[u8], what: &str) {
+    assert_eq!(r.status, 200, "{what}: {} {}", r.status, r.text());
+    let ct = r.header("Content-Type").unwrap_or_default();
+    assert!(ct.starts_with("application/json"), "{what}: Content-Type {ct}");
+    assert!(!r.body.starts_with(b"PK\x03\x04") && !r.body.starts_with(b"PK"), "{what}: a zip container");
+    let keys: Vec<String> = r.json().as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    assert_eq!(keys, ["meshes"], "{what}: more than the meshes: {}", r.text().chars().take(200).collect::<String>());
+    assert!(r.json()["meshes"].as_array().is_some_and(|m| !m.is_empty()), "{what}: no meshes");
+    let start = &design[..design.len().min(32)];
+    assert!(!r.body.windows(start.len()).any(|w| w == start), "{what}: the design's first bytes are in the answer");
+    assert!(r.body.len() < design.len() * 50 + 1_000_000, "{what}: suspiciously large");
+}
+
+fn refusal_shape(r: &Reply) -> (u16, Vec<String>, Vec<u8>) {
+    let mut lines: Vec<String> = r.head.lines().skip(1).filter(|l| !l.to_ascii_lowercase().starts_with("date:")).map(str::to_string).collect();
+    lines.sort();
+    (r.status, lines, r.body.clone())
+}
+
+#[test]
+fn share_links_reach_only_their_target() {
+    let f = Fixture::new("p2-links-reach");
+    let made = f.link("ann", "alpha", json!({"path": "teams/alpha/folder", "mode": "download"}));
+    let token = made["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 64, "{made}");
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{token}");
+    assert_eq!(made["url"], format!("/s/{token}"));
+    assert!(made["link"].get("token").is_none(), "the listed link carries its token: {made}");
+
+    // Only a digest is kept: the token's text appears nowhere in the state folder or the data folder.
+    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.is_dir() { walk(&path, out) } else { out.push(path) }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&f.dir.0, &mut files);
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        assert!(!bytes.windows(64).any(|w| w.eq_ignore_ascii_case(token.as_bytes())), "the token is stored in {}", file.display());
+    }
+    // Two links never share a token.
+    let other = f.link("ann", "alpha", json!({"path": "teams/alpha/folder", "mode": "view"}));
+    assert_ne!(other["token"], made["token"]);
+
+    let s = |rest: &str| format!("/s/{token}/{rest}");
+    let info = f.anon(&s("info"), &[]);
+    assert_eq!(info.status, 200, "{}", info.text());
+    assert_eq!(info.json()["name"], "folder");
+    assert_eq!(info.json()["kind"], "folder");
+    assert!(!info.text().contains("teams/") && !info.text().contains("alpha/"), "info shows the layout above the target: {}", info.text());
+    let names = |r: &Reply| -> Vec<String> {
+        let mut v: Vec<String> =
+            ["folders", "files"].iter().flat_map(|k| r.json()[k].as_array().cloned().unwrap_or_default()).filter_map(|e| e["name"].as_str().map(str::to_string)).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&f.anon(&s("folder?path="), &[])), ["sub", "x.sc"]);
+    assert_eq!(names(&f.anon(&s("folder?path=sub"), &[])), ["y.sc"]);
+    let got = f.anon(&s("download?path=x.sc"), &[]);
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(got.body, std::fs::read(f.dir.0.join("data/teams/alpha/folder/x.sc")).unwrap());
+    assert!(got.header("Content-Disposition").unwrap_or_default().starts_with("attachment"), "{}", got.head);
+    let nested = f.anon(&s("download?path=sub%2Fy.sc"), &[]);
+    assert_eq!(nested.status, 200, "a file in a subfolder: {}", nested.text());
+
+    // Symbolic links out of the target, to a file and to a folder.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.dir.0.join("data/teams/alpha/secret.sc"), f.dir.0.join("data/teams/alpha/folder/out-file.sc")).unwrap();
+        std::os::unix::fs::symlink(f.dir.0.join("data/teams/alpha"), f.dir.0.join("data/teams/alpha/folder/out-dir")).unwrap();
+        std::os::unix::fs::symlink("/etc", f.dir.0.join("data/teams/alpha/folder/etc")).unwrap();
+    }
+    let listed = f.anon(&s("folder?path="), &[]);
+    let missing = f.anon(&s("download?path=nosuch.sc"), &[]);
+    assert_eq!(missing.status, 404);
+    for bad in [
+        "..",
+        "../secret.sc",
+        "../../bravo/hidden-plan.sc",
+        "sub/../../secret.sc",
+        "..\\secret.sc",
+        "sub\\..\\..\\secret.sc",
+        "/teams/alpha/secret.sc",
+        "teams/alpha/secret.sc",
+        "/etc/passwd",
+        "out-file.sc",
+        "out-dir/secret.sc",
+        "out-dir/folder/x.sc",
+        "etc/passwd",
+        "./../secret.sc",
+        "sub/./../../secret.sc",
+        ".",
+        "x.sc/..",
+        "x.sc\0",
+        "%2e%2e/secret.sc",
+        "..%2fsecret.sc",
+        "..%5csecret.sc",
+        "%252e%252e/secret.sc",
+    ] {
+        for call in ["download", "folder", "preview", "thumbnail"] {
+            let r = f.anon(&s(&format!("{call}?path={}", enc(bad))), &[]);
+            assert!(r.status == 404 || (r.status == 400 && bad.contains('\0')), "{call} {bad:?}: {} {}", r.status, r.text());
+            let t = r.text();
+            assert!(!t.contains("secret") && !t.contains("teams/") && !t.contains("passwd") && !t.contains("root:"), "{call} {bad:?} names a path: {t}");
+            assert_ne!(r.body, std::fs::read(f.dir.0.join("data/teams/alpha/secret.sc")).unwrap(), "{call} {bad:?} served the sibling");
+        }
+    }
+    // The listing never offers a way out either.
+    let after = f.anon(&s("folder?path="), &[]);
+    assert!(!names(&after).iter().any(|n| n == "out-dir" || n == "etc") || after.status != 200 || names(&listed) == names(&after), "{}", after.text());
+
+    // The path in the URL itself: a link request never climbs into the API, and never reaches anything as a person.
+    for path in [
+        format!("/s/{token}/../../api/v1/me"),
+        format!("/s/{token}/%2e%2e/%2e%2e/api/v1/me"),
+        format!("/s/{token}/download/../../../api/v1/files/teams/alpha/secret.sc"),
+        format!("/s/{token}/info/.."),
+        "/s/../api/v1/me".to_string(),
+        "/s/%2e%2e/api/v1/me".to_string(),
+        "/s/..%2fapi%2fv1%2fme".to_string(),
+    ] {
+        for who in [None, Some("boss@example.com")] {
+            let mut h = vec![("X-Serve-Proxy-Secret", PROXY_SECRET), ("Cookie", "_oauth2_proxy=whatever")];
+            if let Some(w) = who {
+                h.push(("X-Forwarded-Email", w));
+            }
+            let r = f.anon(&path, &h);
+            let t = r.text();
+            assert!(r.status != 200 || !(t.contains("\"boss\"") || t.contains("secret.sc") || t.contains("\"roles\"")), "{path} as {who:?}: {} {t}", r.status);
+        }
+    }
+    // A signed-in person (even an admin, even with a bearer token) is anonymous on /s/: the link
+    // reaches its target and nothing else, and an unknown token reaches nothing.
+    let boss_token = token_for(&f.s.addr, "boss@example.com", true);
+    let as_boss: [(&str, &str); 4] =
+        [("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "boss@example.com"), ("Authorization", boss_token.as_str()), ("Origin", "http://x")];
+    assert_eq!(f.anon(&s("download?path=..%2Fsecret.sc"), &as_boss).status, 404);
+    let unknown = "0".repeat(64);
+    assert_eq!(f.anon(&format!("/s/{unknown}/info"), &as_boss).status, 404);
+    assert_eq!(f.anon(&format!("/s/{unknown}/download?path=..%2Fsecret.sc"), &as_boss).status, 404);
+    assert_eq!(names(&f.anon(&s("folder?path="), &as_boss)), names(&f.anon(&s("folder?path="), &[])));
+
+    // Paths that only look like links go through sign-in, so anonymously they reach nothing.
+    for path in [
+        "/s".to_string(),
+        "/s/".to_string(),
+        format!("/sx/{token}/info"),
+        format!("/S/{token}/info"),
+        format!("//s/{token}/info"),
+        format!("/api/v1/s/{token}/info"),
+        format!("/api/v1/../s/{token}/info"),
+        format!("/mcp/../s/{token}/info"),
+        format!("/api/v1/folder/../../s/{token}/info"),
+    ] {
+        let r = f.anon(&path, &[]);
+        assert!(r.status != 200 || !r.text().contains("\"folder\""), "{path} answered as a link: {} {}", r.status, r.text());
+    }
+    // /s/ never answers /api/v1/ or /mcp calls, signed in or not.
+    for path in [format!("/s/{token}/api/v1/me"), format!("/s/{token}/mcp")] {
+        let r = f.anon(&path, &as_boss);
+        assert!(matches!(r.status, 404 | 405), "{path}: {} {}", r.status, r.text());
+    }
+
+    // A team's private project inside a linked folder is left out.
+    let team_link = f.link("boss", "alpha", json!({"path": "teams/alpha", "mode": "download"}));
+    let t2 = team_link["token"].as_str().unwrap();
+    let top = names(&f.anon(&format!("/s/{t2}/folder?path="), &[]));
+    assert!(top.contains(&"p1".to_string()), "{top:?}");
+    assert!(!top.contains(&"priv".to_string()), "the private project is listed through a link: {top:?}");
+    for bad in ["priv/z-secret.sc", "priv", "p1/../priv/z-secret.sc"] {
+        for call in ["download", "folder", "preview"] {
+            assert_eq!(f.anon(&format!("/s/{t2}/{call}?path={}", enc(bad)), &[]).status, 404, "{call} {bad}");
+        }
+    }
+
+    // The page and the app's files, without sign-in; never a file next to the web folder.
+    let page = f.anon(&format!("/s/{token}"), &[]);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert!(page.text().contains("<base href=\"/s/_app/\">"), "{}", page.text());
+    let unknown_page = f.anon(&format!("/s/{}", "a".repeat(64)), &[]);
+    assert_eq!((unknown_page.status, &unknown_page.body), (page.status, &page.body), "the page tells a real token from an unknown one");
+    assert_eq!(f.anon("/s/_app/app.js", &[]).status, 200);
+    for bad in ["/s/_app/../web-secret.txt", "/s/_app/%2e%2e/web-secret.txt", "/s/_app/..%2fweb-secret.txt", "/s/_app/../../access.toml", "/s/_app/%2e%2e/proxy-secret"] {
+        let r = f.anon(bad, &[]);
+        assert!(!r.text().contains("web-secret-contents") && !r.text().contains(PROXY_SECRET) && !r.text().contains("admins"), "{bad}: {}", r.text());
+    }
+    assert!(f.web.join("index.html").is_file());
+    f.s.assert_alive("link reach probes");
+}
+
+#[test]
+fn refused_links_look_alike_and_wait() {
+    let f = Fixture::new("p2-links-refused");
+    let doc = |mode: &str| json!({"path": "teams/alpha/doc.sc", "mode": mode});
+    let token = |v: &Value| v["token"].as_str().unwrap().to_string();
+    let id = |v: &Value| v["link"]["id"].as_str().unwrap().to_string();
+    let live = token(&f.link("ann", "alpha", doc("view")));
+    assert_eq!(f.anon(&format!("/s/{live}/info"), &[]).status, 200);
+
+    // Revoked: gone on the next request, preview and thumbnail included.
+    let revoked = f.link("ann", "alpha", doc("download"));
+    for call in ["info", "preview", "thumbnail", "download"] {
+        assert_eq!(f.anon(&format!("/s/{}/{call}", token(&revoked)), &[]).status, 200, "{call} before the revoke");
+    }
+    assert_eq!(f.call("ann", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&revoked)), Value::Null).status, 204);
+    for call in ["info", "preview", "thumbnail", "download"] {
+        assert_eq!(f.anon(&format!("/s/{}/{call}", token(&revoked)), &[]).status, 404, "{call} after the revoke");
+    }
+    // Revoking it again, or someone else's as a worker, or another team's: no.
+    assert_eq!(f.call("wkr", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&f.link("ann", "alpha", doc("view")))), Value::Null).status, 403);
+    assert_eq!(f.call("out", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&revoked)), Value::Null).status, 404);
+
+    // Expired: a link is expired once now >= expires.
+    let soon = f.link("ann", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "view", "expires": now() + 2}));
+    assert_eq!(f.anon(&format!("/s/{}/info", token(&soon)), &[]).status, 200);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(f.anon(&format!("/s/{}/preview", token(&soon)), &[]).status, 404, "an expired link");
+    let listed = f.call("ann", "GET", "/api/v1/teams/alpha/links", Value::Null);
+    let state_of = |r: &Reply, link: &str| r.json().as_array().and_then(|a| a.iter().find(|l| l["id"] == json!(link)).map(|l| l["state"].clone()));
+    assert_eq!(state_of(&listed, &id(&soon)), Some(json!("expired")), "{}", listed.text());
+
+    // Denied and pending, under the approval policy.
+    f.ok(&f.call("mgr", "PATCH", "/api/v1/teams/alpha", json!({"share_policy": "approval"})), "approval");
+    let pending = f.link("ann", "alpha", doc("view"));
+    assert_eq!(pending["link"]["state"], "pending");
+    let denied = f.link("ann", "alpha", doc("view"));
+    f.ok(&f.call("mgr", "POST", &format!("/api/v1/teams/alpha/links/{}:deny", id(&denied)), json!({})), "deny");
+    assert_eq!(f.call("ann", "POST", &format!("/api/v1/teams/alpha/links/{}:approve", id(&pending)), json!({})).status, 403, "a worker approves");
+    assert!(f.call("mgr", "GET", "/api/v1/shares/pending", Value::Null).text().contains(&id(&pending)), "the approver's queue");
+    assert!(!f.call("cat", "GET", "/api/v1/teams/alpha/links", Value::Null).text().contains(&id(&pending)), "a viewer sees others' links");
+    let mine = f.call("mgr", "POST", "/api/v1/teams/alpha/links", doc("view"));
+    assert_eq!(mine.json()["link"]["state"], "active", "an approver's own link is active at once: {}", mine.text());
+
+    // The maker loses the role: everything they linked stops; given back, it works again.
+    f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha", json!({"share_policy": "open"})), "open");
+    let by_wkr = token(&f.link("wkr", "alpha", doc("view")));
+    let by_ann = token(&f.link("ann", "alpha", doc("view")));
+    assert_eq!(f.anon(&format!("/s/{by_wkr}/info"), &[]).status, 200);
+    f.ok(&f.call("mgr", "PUT", "/api/v1/teams/alpha/members/wkr", json!({"role": "viewer"})), "lower wkr");
+    assert_eq!(f.anon(&format!("/s/{by_wkr}/preview"), &[]).status, 404, "a link outlives its maker's role");
+    f.ok(&f.call("mgr", "PUT", "/api/v1/teams/alpha/members/wkr", json!({"role": "worker"})), "restore wkr");
+    assert_eq!(f.anon(&format!("/s/{by_wkr}/preview"), &[]).status, 200, "restoring the role restores the link");
+    let removed = f.call("mgr", "DELETE", "/api/v1/teams/alpha/members/wkr", Value::Null);
+    assert_eq!(removed.status, 200, "{}", removed.text());
+    assert!(removed.json()["links_suspended"].as_u64().is_some_and(|n| n >= 1), "{}", removed.text());
+    assert!(removed.json()["shares_suspended"].is_u64(), "{}", removed.text());
+    let wkr_lost = f.anon(&format!("/s/{by_wkr}/info"), &[]);
+    // An ability override that drops links.create: deny unless listed.
+    f.ok(&f.call("mgr", "PATCH", "/api/v1/teams/alpha", json!({"abilities": {"worker": ["files.write", "share.view"]}})), "narrow workers");
+    let ann_lost = f.anon(&format!("/s/{by_ann}/info"), &[]);
+    assert_eq!(f.call("ann", "POST", "/api/v1/teams/alpha/links", doc("view")).status, 403, "links.create isn't listed for workers any more");
+    // Disabled maker.
+    let by_mgr = token(&f.link("mgr", "alpha", doc("view")));
+    f.ok(&f.call("boss", "POST", "/api/v1/admin/users/mgr:disable", json!({})), "disable mgr");
+    let mgr_lost = f.anon(&format!("/s/{by_mgr}/info"), &[]);
+
+    // Every refusal is the same 404, byte for byte (Date aside), after the wait.
+    let mut shapes = Vec::new();
+    let mut cases: Vec<(String, String)> = vec![
+        ("unknown".into(), "f".repeat(64)),
+        ("short".into(), "ab".into()),
+        ("too long".into(), format!("{live}0")),
+        ("not hex".into(), "g".repeat(64)),
+        ("revoked".into(), token(&revoked)),
+        ("expired".into(), token(&soon)),
+        ("pending".into(), token(&pending)),
+        ("denied".into(), token(&denied)),
+    ];
+    cases.push(("removed maker".into(), by_wkr.clone()));
+    cases.push(("narrowed maker".into(), by_ann.clone()));
+    cases.push(("disabled maker".into(), by_mgr.clone()));
+    for (why, t) in &cases {
+        let started = std::time::Instant::now();
+        let r = f.anon(&format!("/s/{t}/info"), &[]);
+        let took = started.elapsed();
+        assert_eq!(r.status, 404, "{why}: {}", r.text());
+        assert!(took >= std::time::Duration::from_millis(240), "{why}: refused after {took:?}, without the wait");
+        shapes.push((why.clone(), refusal_shape(&r)));
+    }
+    for r in [&wkr_lost, &ann_lost, &mgr_lost] {
+        assert_eq!(r.status, 404, "{}", r.text());
+    }
+    for (why, shape) in &shapes[1..] {
+        assert_eq!(shape, &shapes[0].1, "{why} answers differently from an unknown token");
+    }
+    for call in ["preview", "thumbnail", "download", "folder?path="] {
+        let a = refusal_shape(&f.anon(&format!("/s/{}/{call}", "f".repeat(64)), &[]));
+        let b = refusal_shape(&f.anon(&format!("/s/{}/{call}", token(&revoked)), &[]));
+        assert_eq!(a, b, "{call}: revoked and unknown differ");
+    }
+
+    // Making one: the expiry rules, and bad values are 400, never 5xx.
+    f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha", json!({"abilities": {"worker": ["files.write", "share.view", "links.create", "comments.write"]}})), "workers back");
+    let t = now();
+    let day = 86_400;
+    let make = |body: Value| f.call("ann", "POST", "/api/v1/teams/alpha/links", body);
+    for (expires, want) in [
+        (json!(t), 400),
+        (json!(t - 1), 400),
+        (json!(0), 400),
+        (json!(t + 90 * day + 120), 400),
+        (json!(u64::MAX), 400),
+        (json!(-5), 400),
+        (json!(1.5), 400),
+        (json!("tomorrow"), 400),
+        (json!(t + 90 * day - 120), 201),
+        (json!(t + 60), 201),
+    ] {
+        let r = make(json!({"path": "teams/alpha/doc.sc", "mode": "view", "expires": expires}));
+        assert_eq!(r.status, want, "expires {expires}: {}", r.text());
+    }
+    let default = make(doc("view"));
+    let exp = default.json()["link"]["expires"].as_u64().unwrap();
+    assert!(exp.abs_diff(now() + 14 * day) < 300, "the default expiry is 14 days: {exp}");
+    for (body, why) in [
+        (json!({"path": "teams/alpha/doc.sc", "mode": "edit"}), "mode edit"),
+        (json!({"path": "teams/alpha/doc.sc", "mode": "write"}), "mode write"),
+        (json!({"path": "teams/alpha/doc.sc"}), "no mode"),
+        (json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": "short"}), "a 5-character password"),
+        (json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": "x".repeat(257)}), "a 257-character password"),
+        (json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": 12345678}), "a numeric password"),
+        (json!({"path": "teams/alpha/nosuch.sc", "mode": "view"}), "a missing file"),
+        (json!({"path": "teams/bravo/hidden-plan.sc", "mode": "view"}), "another team's file"),
+        (json!({"path": "teams/alpha/../bravo/hidden-plan.sc", "mode": "view"}), "climbing into another team"),
+        (json!({"path": "users/boss/plan.sc", "mode": "view"}), "a home"),
+        (json!({"path": "/etc/passwd", "mode": "view"}), "outside the data folder"),
+    ] {
+        let r = make(body);
+        assert!((400..500).contains(&r.status), "{why}: {} {}", r.status, r.text());
+    }
+    // Download needs share.read: a worker (share.view only) can't make one.
+    assert_eq!(make(doc("download")).status, 403, "a worker makes a download link");
+    f.s.assert_alive("refused links");
+}
+
+#[test]
+fn link_passwords_need_the_wait_and_stop_guessing() {
+    let f = Fixture::new("p2-link-password");
+    let pw = "correct horse 1";
+    let made = f.link("boss", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "download", "password": pw}));
+    assert_eq!(made["link"]["password"], true);
+    let t = made["token"].as_str().unwrap().to_string();
+    let other = f.link("boss", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": pw}));
+    let t2 = other["token"].as_str().unwrap().to_string();
+    // The page loads without it; every data call needs it.
+    assert_eq!(f.anon(&format!("/s/{t}"), &[]).status, 200);
+    for call in ["info", "preview", "thumbnail", "download"] {
+        let r = f.anon(&format!("/s/{t}/{call}"), &[]);
+        assert_eq!((r.status, r.json()["code"].clone()), (401, json!("password")), "{call} without a password: {}", r.text());
+        let r = f.anon(&format!("/s/{t}/{call}"), &[("X-Link-Password", pw)]);
+        assert_eq!(r.status, 200, "{call} with it: {}", r.text());
+    }
+    // Not in the query or a cookie, and the right password of another link doesn't carry over.
+    assert_eq!(f.anon(&format!("/s/{t}/info?password={}", enc(pw)), &[]).status, 401);
+    assert_eq!(f.anon(&format!("/s/{t}/info"), &[("Cookie", &format!("link_password={pw}"))]).status, 401);
+    // Wrong passwords: each after the wait, never telling how close it was.
+    let mut wrong = Vec::new();
+    for guess in ["correct horse 2", "CORRECT HORSE 1", "correct horse 1 ", " correct horse 1", "correct horse", "", "correct horse 1\0", "x"] {
+        let started = std::time::Instant::now();
+        let r = f.anon(&format!("/s/{t}/info"), &[("X-Link-Password", guess)]);
+        let took = started.elapsed();
+        assert!(matches!(r.status, 401 | 400 | 429), "guess {guess:?}: {}", r.status);
+        if r.status == 401 {
+            assert!(took >= std::time::Duration::from_millis(240), "guess {guess:?} refused after {took:?}");
+            wrong.push(refusal_shape(&r));
+        }
+    }
+    for w in &wrong[1..] {
+        assert_eq!(w, &wrong[0], "two wrong passwords answer differently");
+    }
+    // 10 wrong in 10 minutes (from any addresses), then the link answers 429 to everyone, the right password too.
+    let mut limited = None;
+    for n in 0..12 {
+        let r = f.anon(&format!("/s/{t}/info"), &[("X-Link-Password", &format!("guess number {n}"))]);
+        if r.status == 429 {
+            limited = Some(r);
+            break;
+        }
+        assert_eq!(r.status, 401);
+    }
+    let limited = limited.expect("ten more wrong passwords never hit the limit");
+    assert_eq!(limited.json()["code"], "rate_limited", "{}", limited.text());
+    assert!(limited.header("Retry-After").and_then(|v| v.parse::<u64>().ok()).is_some_and(|s| s > 0 && s <= 600), "{}", limited.head);
+    let right = f.anon(&format!("/s/{t}/download"), &[("X-Link-Password", pw)]);
+    assert_eq!(right.status, 429, "the right password after the limit: guessing could go on");
+    // Another link with the same password, and signed-in people, aren't held up.
+    assert_eq!(f.anon(&format!("/s/{t2}/info"), &[("X-Link-Password", pw)]).status, 200);
+    assert_eq!(f.call("ann", "GET", "/api/v1/me", Value::Null).status, 200);
+    // The password isn't stored as given.
+    let links = std::fs::read(f.dir.0.join("state/links.json")).unwrap_or_default();
+    assert!(!links.windows(pw.len()).any(|w| w == pw.as_bytes()), "the password is kept in the clear");
+    assert!(!f.call("boss", "GET", "/api/v1/teams/alpha/links", Value::Null).text().contains(pw));
+    f.s.assert_alive("password guessing");
+}
+
+#[test]
+fn link_abuse_gets_429_and_signed_in_people_still_work() {
+    let f = Fixture::new("p2-link-abuse");
+    let good = f.link("ann", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "view"}))["token"].as_str().unwrap().to_string();
+    let from = |a: &str, path: &str| request(&f.s.addr, "GET", path, &[("X-Forwarded-For", a)], b"");
+    let attacker = "203.0.113.7";
+    let bystander = "198.51.100.9";
+    // Random tokens from one address: 404 then 429.
+    let mut first_429 = None;
+    for n in 0..30 {
+        let r = from(attacker, &format!("/s/{:064x}/info", 0xdead_0000_u64 + n));
+        match r.status {
+            404 => assert!(first_429.is_none(), "a 404 after the limit"),
+            429 => {
+                first_429.get_or_insert(n);
+                assert_eq!(r.json()["code"], "rate_limited");
+                assert!(r.header("Retry-After").is_some(), "{}", r.head);
+            }
+            s => panic!("guess {n}: {s} {}", r.text()),
+        }
+    }
+    let n = first_429.expect("30 bad tokens from one address never hit the limit");
+    assert!(n >= 20 && n <= 21, "the limit hit after {n} refusals (contract: 20 per 10 minutes)");
+    // The refusal count only turns unknown tokens away: a real link still answers the same address.
+    assert_eq!(from(attacker, &format!("/s/{good}/info")).status, 200, "a valid link is held up by another link's guessing");
+    assert_eq!(from(attacker, &format!("/s/{:064x}/info", 0xbeef_u64)).status, 429);
+    // Another address is unaffected, and so are signed-in people from the attacker's own address.
+    assert_eq!(from(bystander, &format!("/s/{good}/info")).status, 200);
+    let me = request(
+        &f.s.addr,
+        "GET",
+        "/api/v1/me",
+        &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "ann@example.com"), ("X-Forwarded-For", attacker)],
+        b"",
+    );
+    assert_eq!(me.status, 200, "{}", me.text());
+    // The address the limit counts is the client's, not the proxy's: X-Forwarded-For through a
+    // trusted proxy chain names the real client to the right of the first untrusted hop.
+    let via_chain = request(&f.s.addr, "GET", &format!("/s/{good}/info"), &[("X-Forwarded-For", &format!("{bystander}, 127.0.0.1"))], b"");
+    assert_eq!(via_chain.status, 200, "a bystander behind two trusted hops is counted as the attacker or the proxy: {}", via_chain.text());
+    // A spoofed X-Forwarded-For from an untrusted peer can't dodge the limit: there's no untrusted peer here
+    // (every test connection is 127.0.0.1), so this checks only that a long header is harmless.
+    let long_xff = (0..2_000).map(|n| format!("10.0.{}.{}", n / 250, n % 250)).collect::<Vec<_>>().join(", ");
+    let r = request(&f.s.addr, "GET", &format!("/s/{good}/info"), &[("X-Forwarded-For", &long_xff)], b"");
+    assert!(r.status < 500 && r.status != 0, "{}", r.status);
+    // The per-minute flood limit: 300 requests a minute from one address, then 429.
+    let flooder = "192.0.2.50";
+    let mut flood_429 = None;
+    for n in 0..320 {
+        let r = from(flooder, &format!("/s/{good}/info"));
+        if r.status == 429 {
+            flood_429 = Some(n);
+            break;
+        }
+        assert_eq!(r.status, 200, "request {n}: {}", r.text());
+    }
+    let n = flood_429.expect("320 requests a minute never hit the limit");
+    assert!((299..=301).contains(&n), "the flood limit hit after {n} (contract: 300 a minute)");
+    assert_eq!(from(bystander, &format!("/s/{good}/info")).status, 200);
+    f.s.assert_alive("a flood of link requests");
+}
+
+#[test]
+fn view_links_and_viewers_never_get_design_bytes() {
+    let f = Fixture::new("p2-meshes-only");
+    let design = f.doc();
+    let view = f.link("ann", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "view"}))["token"].as_str().unwrap().to_string();
+    let download = f.link("boss", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "download"}))["token"].as_str().unwrap().to_string();
+    let base = format!("/s/{view}");
+    only_meshes(&f.anon(&format!("{base}/preview"), &[]), &design, "a view link's preview");
+    for trick in ["?path=", "?path=doc.sc", "?format=sc", "?raw=1", "?download=1", "?container=1", "?mode=download", "?meshes=0"] {
+        let r = f.anon(&format!("{base}/preview{trick}"), &[]);
+        if r.status == 200 {
+            only_meshes(&r, &design, &format!("preview{trick}"));
+        } else {
+            assert_eq!(r.status, 404, "preview{trick}: {}", r.text());
+        }
+    }
+    let thumb = f.anon(&format!("{base}/thumbnail"), &[]);
+    assert_eq!(thumb.status, 200, "{}", thumb.text());
+    assert_eq!(thumb.header("Content-Type").as_deref(), Some("image/png"));
+    assert!(thumb.body.starts_with(b"\x89PNG\r\n\x1a\n"), "the thumbnail isn't a PNG");
+    // Download on a view link: 403 view_only, whatever the request looks like.
+    for (path, headers) in [
+        (format!("{base}/download"), vec![]),
+        (format!("{base}/download?path=doc.sc"), vec![]),
+        (format!("{base}/download"), vec![("Range", "bytes=0-")]),
+        (format!("{base}/download?mode=download"), vec![]),
+        (format!("{base}/download"), vec![("X-Link-Mode", "download")]),
+    ] {
+        let r = f.anon(&path, &headers);
+        assert_eq!((r.status, r.json()["code"].clone()), (403, json!("view_only")), "{path}: {}", r.text());
+        assert!(!r.body.windows(design.len().min(32)).any(|w| w == &design[..design.len().min(32)]));
+    }
+    // HEAD and other methods give nothing more.
+    for method in ["HEAD", "POST", "PUT", "DELETE", "PATCH"] {
+        let r = request(&f.s.addr, method, &format!("{base}/download"), &[("X-Forwarded-For", &fresh_addr())], b"");
+        assert!(r.status >= 400, "{method} on a view link's download: {}", r.status);
+        assert!(r.body.len() < 1000, "{method}: {} bytes", r.body.len());
+    }
+    // A download link's download is the file itself, as an attachment.
+    let d = f.anon(&format!("/s/{download}/download"), &[]);
+    assert_eq!(d.status, 200, "{}", d.text());
+    assert_eq!(d.body, design);
+    let cd = d.header("Content-Disposition").unwrap_or_default();
+    assert!(cd.starts_with("attachment") && cd.contains("doc.sc"), "{cd}");
+    // Answers on /s/ aren't cached and don't send the token on as a referrer.
+    for r in [&f.anon(&format!("{base}/preview"), &[]), &d, &f.anon(&base, &[])] {
+        assert!(r.header("Cache-Control").unwrap_or_default().contains("no-store"), "{}", r.head);
+        assert_eq!(r.header("Referrer-Policy").as_deref(), Some("no-referrer"), "{}", r.head);
+    }
+    // A hostile file name in a folder link's download never splits the headers.
+    let evil = "a\"\r\nSet-Cookie: x=y;\r\n.sc";
+    let made = std::fs::write(f.dir.0.join("data/teams/alpha/folder").join(evil), "evil").is_ok();
+    if made {
+        let folder = f.link("boss", "alpha", json!({"path": "teams/alpha/folder", "mode": "download"}))["token"].as_str().unwrap().to_string();
+        let r = f.anon(&format!("/s/{folder}/download?path={}", enc(evil)), &[]);
+        assert!(r.header("Set-Cookie").is_none() && !r.head.contains("x=y"), "a file name split the headers:\n{}", r.head);
+    }
+
+    // A viewer: the preview, never the file, over REST and MCP.
+    only_meshes(&f.call("cat", "GET", "/api/v1/preview/teams/alpha/doc.sc", Value::Null), &design, "a viewer's preview");
+    for trick in ["?format=sc", "?raw=1", "?download=1"] {
+        let r = f.call("cat", "GET", &format!("/api/v1/preview/teams/alpha/doc.sc{trick}"), Value::Null);
+        if r.status == 200 {
+            only_meshes(&r, &design, trick);
+        }
+    }
+    assert_eq!(f.call("cat", "GET", "/api/v1/files/teams/alpha/doc.sc", Value::Null).status, 403);
+    assert_eq!(f.call("cat", "HEAD", "/api/v1/files/teams/alpha/doc.sc", Value::Null).status, 403);
+    let ranged = as_person(&f.s.addr, "cat@example.com", "", "GET", "/api/v1/files/teams/alpha/doc.sc", b"");
+    assert_eq!(ranged.status, 403);
+    let cat_token = token_for(&f.s.addr, "cat@example.com", false);
+    let agent = mcp_session(&f.s.addr, &cat_token);
+    let p = mcp_call(&f.s.addr, &cat_token, &agent, "preview", json!({"path": "teams/alpha/doc.sc"}));
+    assert_ne!(p["isError"], true, "a viewer's MCP preview: {p}");
+    let text = p.to_string();
+    assert!(text.contains("meshes") && !text.contains("PK\\u0003\\u0004"), "{}", text.chars().take(300).collect::<String>());
+    let opened = mcp_call(&f.s.addr, &cat_token, &agent, "open", json!({"path": f.dir.0.join("data/teams/alpha/doc.sc")}));
+    assert_eq!(opened["isError"], true, "a viewer opens the design over MCP: {opened}");
+    let exported = mcp_call(&f.s.addr, &cat_token, &agent, "export", json!({"path": f.dir.0.join("data/teams/alpha/doc.sc"), "format": "step"}));
+    assert_eq!(exported["isError"], true, "a viewer exports the design over MCP: {exported}");
+    // An outsider gets the same 404 as a missing file.
+    let a = f.call("out", "GET", "/api/v1/preview/teams/alpha/doc.sc", Value::Null);
+    let b = f.call("out", "GET", "/api/v1/preview/teams/alpha/nosuch.sc", Value::Null);
+    assert_eq!((a.status, b.status), (404, 404));
+    assert_eq!(a.text().replace("doc.sc", "_"), b.text().replace("nosuch.sc", "_"));
+    f.s.assert_alive("meshes only");
+}
+
+#[test]
+fn a_share_dialog_never_makes_a_link() {
+    let f = Fixture::new("p2-dialog");
+    let count = || f.call("boss", "GET", "/api/v1/teams/alpha/links", Value::Null).json().as_array().map_or(usize::MAX, Vec::len);
+    let on_disk = || std::fs::read_to_string(f.dir.0.join("state/links.json")).unwrap_or_default();
+    assert_eq!(count(), 0);
+    let before = on_disk();
+    // Everything a share dialog reads, as each person who might open one.
+    for who in ["ann", "mgr", "boss", "cat", "gus"] {
+        for path in [
+            "/api/v1/item/teams/alpha/doc.sc",
+            "/api/v1/item/teams/alpha/folder",
+            "/api/v1/teams/alpha/links",
+            "/api/v1/teams/alpha/links?path=teams/alpha/doc.sc",
+            "/api/v1/teams/alpha/links?state=active",
+            "/api/v1/teams/alpha/shares",
+            "/api/v1/shares/pending",
+            "/api/v1/teams/alpha",
+            "/api/v1/me",
+        ] {
+            for method in ["GET", "HEAD", "OPTIONS"] {
+                let _ = f.call(who, method, path, Value::Null);
+            }
+        }
+        let tok = token_for(&f.s.addr, &format!("{who}@example.com"), true);
+        let _ = mcp_tool(&f.s.addr, &tok, "links_list", json!({"team": "alpha"}));
+        let _ = mcp_tool(&f.s.addr, &tok, "links_list", json!({"team": "alpha", "path": "teams/alpha/doc.sc"}));
+    }
+    assert_eq!(count(), 0, "a read made a link");
+    assert_eq!(on_disk(), before, "a read changed links.json");
+    // The item tells the dialog what it may offer, and lists links without tokens.
+    let item = f.call("ann", "GET", "/api/v1/item/teams/alpha/doc.sc", Value::Null).json();
+    assert_eq!(item["can"]["link_view"], true, "{item}");
+    assert_eq!(item["can"]["link_download"], false, "a worker has no share.read: {item}");
+    assert_eq!(f.call("cat", "GET", "/api/v1/item/teams/alpha/doc.sc", Value::Null).json()["can"]["link_view"], false);
+    let made = f.link("ann", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "view"}));
+    let token = made["token"].as_str().unwrap().to_string();
+    assert_eq!(count(), 1);
+    for (who, path) in [
+        ("ann", "/api/v1/item/teams/alpha/doc.sc"),
+        ("mgr", "/api/v1/item/teams/alpha/doc.sc"),
+        ("ann", "/api/v1/teams/alpha/links"),
+        ("boss", "/api/v1/teams/alpha/links"),
+        ("boss", "/api/v1/admin/audit"),
+        ("ann", "/api/v1/activity"),
+        ("boss", "/api/v1/activity"),
+        ("mgr", "/api/v1/notifications?all=true"),
+        ("boss", "/api/v1/teams/alpha/activity"),
+    ] {
+        let r = f.call(who, "GET", path, Value::Null);
+        assert!(!r.text().contains(&token), "{who} {path} shows the token");
+    }
+    let listed = mcp_tool(&f.s.addr, &token_for(&f.s.addr, "boss@example.com", true), "links_list", json!({"team": "alpha"}));
+    assert!(!listed.to_string().contains(&token), "MCP links_list shows the token");
+    // Who may make one: not a viewer, a guest, an outsider, or a token without admin tools.
+    let doc = json!({"path": "teams/alpha/doc.sc", "mode": "view"});
+    assert_eq!(f.call("cat", "POST", "/api/v1/teams/alpha/links", doc.clone()).status, 403, "a viewer");
+    assert!(matches!(f.call("gus", "POST", "/api/v1/teams/alpha/links", json!({"path": "teams/alpha/p1/g.sc", "mode": "view"})).status, 403 | 404), "a guest");
+    assert_eq!(f.call("out", "POST", "/api/v1/teams/alpha/links", doc.clone()).status, 404, "an outsider: the team is hidden");
+    let plain = token_for(&f.s.addr, "ann@example.com", false);
+    let r = request(&f.s.addr, "POST", "/api/v1/teams/alpha/links", &[("Authorization", &plain), ("Content-Type", "application/json")], doc.to_string().as_bytes());
+    assert_eq!(r.status, 403, "a token without admin tools makes a link: {}", r.text());
+    assert_eq!(mcp_tool(&f.s.addr, &plain, "links_create", json!({"team": "alpha", "path": "teams/alpha/doc.sc", "mode": "view"}))["isError"], true);
+    let with = token_for(&f.s.addr, "ann@example.com", true);
+    let r = mcp_tool(&f.s.addr, &with, "links_create", json!({"team": "alpha", "path": "teams/alpha/doc.sc", "mode": "view"}));
+    assert_ne!(r["isError"], true, "{r}");
+    // CSRF: a browser call without the origin makes nothing.
+    let r = request(
+        &f.s.addr,
+        "POST",
+        "/api/v1/teams/alpha/links",
+        &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "ann@example.com"), ("Origin", "https://evil.example"), ("Content-Type", "application/json")],
+        doc.to_string().as_bytes(),
+    );
+    assert_eq!((r.status, r.json()["code"].clone()), (403, json!("origin")));
+    // Share policy off: nobody but an admin.
+    f.ok(&f.call("mgr", "PATCH", "/api/v1/teams/alpha", json!({"share_policy": "off"})), "off");
+    assert!(matches!(f.call("ann", "POST", "/api/v1/teams/alpha/links", doc.clone()).status, 400 | 403));
+    assert!(matches!(f.call("mgr", "POST", "/api/v1/teams/alpha/links", doc.clone()).status, 400 | 403));
+    assert_eq!(f.call("boss", "POST", "/api/v1/teams/alpha/links", doc.clone()).status, 201);
+    // The new abilities are listed, with the contract's defaults.
+    let abilities = f.call("boss", "GET", "/api/v1/abilities", Value::Null).json();
+    for (name, roles) in [
+        ("comments.write", ["manager", "creator", "worker", "viewer"].as_slice()),
+        ("comments.manage", ["manager", "creator"].as_slice()),
+        ("links.create", ["manager", "creator", "worker"].as_slice()),
+    ] {
+        let a = abilities.as_array().and_then(|l| l.iter().find(|a| a["name"] == json!(name)).cloned()).unwrap_or_else(|| panic!("{name} isn't listed"));
+        for role in ["manager", "creator", "worker", "viewer"] {
+            assert_eq!(a["defaults"][role].as_bool(), Some(roles.contains(&role)), "{name} for {role}: {a}");
+        }
+    }
+    f.s.assert_alive("share dialog");
+}
+
+#[test]
+fn comments_are_kept_and_sent_as_text() {
+    let f = Fixture::new("p2-comments");
+    let url = "/api/v1/comments/teams/alpha/doc.sc";
+    let payloads = [
+        "<script>alert(1)</script>",
+        "<img src=x onerror=alert(document.cookie)>",
+        "\"><svg onload=alert(1)>",
+        "</textarea><script>alert(1)</script>",
+        "javascript:alert(1)",
+        "[click](javascript:alert(1))",
+        "![x](https://evil.example/x.png)",
+        "{{constructor.constructor('alert(1)')()}}",
+        "${alert(1)}",
+        "&lt;script&gt; &amp; &#x3C;",
+        "line one\nline two\ttabbed",
+        "\u{202e}cs.cod\u{202c} and \u{200b}zero width",
+        "🛠️ ünïcödé 漢字",
+    ];
+    for text in payloads {
+        let r = f.call("cat", "POST", url, json!({"text": text}));
+        assert_eq!(r.status, 201, "{text:?}: {}", r.text());
+        assert_eq!(r.json()["text"], text, "the text came back changed");
+    }
+    let list = f.call("ann", "GET", url, Value::Null);
+    assert_eq!(list.status, 200);
+    assert!(list.header("Content-Type").unwrap_or_default().starts_with("application/json"), "{}", list.head);
+    assert_eq!(list.header("X-Content-Type-Options").as_deref(), Some("nosniff"), "{}", list.head);
+    let texts: Vec<String> = list.json().as_array().unwrap().iter().filter_map(|c| c["text"].as_str().map(str::to_string)).collect();
+    assert_eq!(texts, payloads, "oldest first, exactly as sent");
+    // No page serve renders contains them: the viewer page is the static app.
+    for page in ["/teams/view/teams/alpha/doc.sc", "/teams/alpha", "/teams"] {
+        let r = f.call("ann", "GET", page, Value::Null);
+        assert!(!r.text().contains("alert("), "{page} rendered a comment: {}", r.text());
+    }
+    // Lengths and control characters.
+    for (text, want) in [
+        (json!(""), 400),
+        (json!("x".repeat(4001)), 400),
+        (json!("é".repeat(4000)), 201),
+        (json!("x".repeat(4000)), 201),
+        (json!("a\u{0}b"), 400),
+        (json!("bell\u{7}"), 400),
+        (json!("cr\rlf"), 400),
+        (json!("esc\u{1b}[31m"), 400),
+        (json!("del\u{7f}"), 400),
+        (json!(5), 400),
+        (json!(null), 400),
+        (json!(["a"]), 400),
+    ] {
+        let r = f.call("ann", "POST", url, json!({"text": text}));
+        assert_eq!(r.status, want, "{}: {}", text.to_string().chars().take(40).collect::<String>(), r.text());
+    }
+    // Pins: finite and at most 1e7.
+    for (pin, want) in [
+        (json!({"point": [1.0, 2.0, 3.0]}), 201),
+        (json!({"point": [1.0, 2.0, 3.0], "normal": [0, 0, 1], "view": {"eye": [80, -60, 50], "target": [0, 0, 0], "up": [0, 0, 1]}}), 201),
+        (json!({"point": [1.0e8, 0, 0]}), 400),
+        (json!({"point": [1.0, 2.0]}), 400),
+        (json!({"point": [1.0, 2.0, 3.0, 4.0]}), 400),
+        (json!({"point": ["1", 2, 3]}), 400),
+        (json!({"point": [1, 2, 3], "view": {"eye": [1e300, 0, 0], "target": [0, 0, 0], "up": [0, 0, 1]}}), 400),
+        (json!({}), 400),
+        (json!("1,2,3"), 400),
+    ] {
+        let r = f.call("ann", "POST", url, json!({"text": "pinned", "pin": pin}));
+        assert_eq!(r.status, want, "pin {pin}: {}", r.text());
+    }
+    // A raw NaN or Infinity in the body is bad JSON: 400, never 5xx.
+    for body in [&br#"{"text": "x", "pin": {"point": [NaN, 0, 0]}}"#[..], br#"{"text": "x", "pin": {"point": [Infinity, 0, 0]}}"#] {
+        let r = as_person(&f.s.addr, "ann@example.com", "", "POST", url, body);
+        assert_eq!(r.status, 400);
+    }
+    // Threads: one level, replies have no pin.
+    let root = f.call("ann", "POST", url, json!({"text": "root @cat @out @ghost @boss"})).json();
+    let root_id = root["id"].as_str().unwrap().to_string();
+    let mut mentioned: Vec<String> = root["mentions"].as_array().unwrap().iter().filter_map(|m| m.as_str().map(str::to_string)).collect();
+    mentioned.sort();
+    assert_eq!(mentioned, ["boss", "cat"], "mentions keep only active users who can see the file");
+    let reply = f.call("cat", "POST", url, json!({"text": "reply", "parent": root_id}));
+    assert_eq!(reply.status, 201);
+    let reply_id = reply.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(f.call("ann", "POST", url, json!({"text": "deeper", "parent": reply_id})).status, 400, "a reply to a reply");
+    assert_eq!(f.call("ann", "POST", url, json!({"text": "pinned reply", "parent": root_id, "pin": {"point": [0, 0, 0]}})).status, 400);
+    assert_eq!(f.call("ann", "POST", url, json!({"text": "x", "parent": "c-000000000000"})).status / 100, 4);
+    // A parent on another file is not a parent here.
+    let elsewhere = f.call("ann", "POST", "/api/v1/comments/teams/alpha/plain.sc", json!({"text": "elsewhere"})).json()["id"].as_str().unwrap().to_string();
+    assert_eq!(f.call("ann", "POST", url, json!({"text": "x", "parent": elsewhere})).status / 100, 4);
+    // Who edits and deletes: the author, comments.manage, admin. A viewer can't touch another's.
+    let patch = |who: &str, id: &str| f.call(who, "PATCH", &format!("{url}/{id}"), json!({"text": format!("edited by {who}")}));
+    assert_eq!(patch("cat", &root_id).status, 403);
+    assert_eq!(patch("wkr", &root_id).status, 403, "a worker has no comments.manage");
+    assert_eq!(patch("ann", &root_id).status, 200);
+    assert_eq!(patch("mgr", &root_id).status, 200, "a manager has comments.manage");
+    assert_eq!(f.call("cat", "DELETE", &format!("{url}/{root_id}"), Value::Null).status, 403);
+    assert_eq!(f.call("cat", "POST", &format!("{url}/{root_id}:resolve"), json!({})).status / 100, 2, "viewers resolve (comments.write)");
+    // Ids from one file don't reach another's comments.
+    assert_eq!(f.call("ann", "PATCH", &format!("/api/v1/comments/teams/alpha/plain.sc/{root_id}"), json!({"text": "x"})).status, 404);
+    // A file the caller can't see: 404 on every call, the same as a missing file.
+    for who in ["out", "nobody", "gus"] {
+        for (method, body) in [("GET", Value::Null), ("POST", json!({"text": "hi"}))] {
+            let hidden = f.call(who, method, url, body.clone());
+            let missing = f.call(who, method, "/api/v1/comments/teams/alpha/nosuch.sc", body.clone());
+            assert_eq!((hidden.status, missing.status), (404, 404), "{who} {method}: {}", hidden.text());
+            assert_eq!(hidden.text().replace("doc.sc", "_"), missing.text().replace("nosuch.sc", "_"), "{who} {method}");
+        }
+        assert_eq!(f.call(who, "PATCH", &format!("{url}/{root_id}"), json!({"text": "x"})).status, 404);
+        assert_eq!(f.call(who, "DELETE", &format!("{url}/{root_id}"), Value::Null).status, 404);
+        assert_eq!(f.call(who, "POST", &format!("{url}/{root_id}:resolve"), json!({})).status, 404);
+    }
+    // Paths: nothing outside the data folder, no 5xx.
+    for bad in ["../../access.toml", "teams/alpha/../../state/directory.toml", "%2e%2e/%2e%2e/proxy-secret", "teams/alpha/doc.sc/../../bravo/hidden-plan.sc"] {
+        let r = f.call("boss", "GET", &format!("/api/v1/comments/{bad}"), Value::Null);
+        assert!((400..500).contains(&r.status), "{bad}: {} {}", r.status, r.text());
+        let r = f.call("boss", "POST", &format!("/api/v1/comments/{bad}"), json!({"text": "x"}));
+        assert!((400..500).contains(&r.status), "{bad}: {} {}", r.status, r.text());
+    }
+    // Comments follow a move and stay readable; a guest in p1 comments there only.
+    f.ok(&f.call("ann", "POST", "/api/v1/files/teams/alpha/doc.sc:move", json!({"to": "teams/alpha/folder/doc.sc"})), "move");
+    let moved = f.call("ann", "GET", "/api/v1/comments/teams/alpha/folder/doc.sc", Value::Null);
+    assert!(moved.text().contains(&root_id), "comments didn't follow the move");
+    assert_eq!(f.call("gus", "POST", "/api/v1/comments/teams/alpha/p1/g.sc", json!({"text": "guest"})).status, 201);
+    // MCP: the same checks and the same text.
+    let cat_token = token_for(&f.s.addr, "cat@example.com", false);
+    let added = mcp_tool(&f.s.addr, &cat_token, "comments_add", json!({"path": "teams/alpha/folder/doc.sc", "text": payloads[0]}));
+    assert_ne!(added["isError"], true, "{added}");
+    let out_token = token_for(&f.s.addr, "out@example.com", false);
+    assert_eq!(mcp_tool(&f.s.addr, &out_token, "comments_list", json!({"path": "teams/alpha/folder/doc.sc"}))["isError"], true);
+    assert_eq!(mcp_tool(&f.s.addr, &out_token, "comments_add", json!({"path": "teams/alpha/folder/doc.sc", "text": "x"}))["isError"], true);
+    let wkr_token = token_for(&f.s.addr, "wkr@example.com", false);
+    assert_eq!(mcp_tool(&f.s.addr, &wkr_token, "comments_delete", json!({"path": "teams/alpha/folder/doc.sc", "id": root_id}))["isError"], true);
+    f.s.assert_alive("comments");
+}
+
+#[test]
+fn activity_and_notifications_never_show_what_the_reader_cannot_reach() {
+    let f = Fixture::new("p2-activity");
+    // Work in bravo (others = none), in alpha's private project, and a move into it.
+    f.ok(&f.call("out", "PUT", "/api/v1/files/teams/bravo/bravo-roadmap.sc", json!("v1")), "bravo save");
+    f.ok(&f.call("out", "POST", "/api/v1/comments/teams/bravo/bravo-roadmap.sc", json!({"text": "secret plans @ann @cat"})), "bravo comment");
+    let _ = f.link("out", "bravo", json!({"path": "teams/bravo/bravo-roadmap.sc", "mode": "view"}));
+    f.ok(&f.call("ann", "PUT", "/api/v1/files/teams/alpha/priv/priv-budget.sc", json!("v1")), "priv save");
+    f.ok(&f.call("ann", "PUT", "/api/v1/files/teams/alpha/moving.sc", json!("v1")), "save");
+    f.ok(&f.call("ann", "POST", "/api/v1/files/teams/alpha/moving.sc:move", json!({"to": "teams/alpha/priv/priv-moved.sc"})), "move into priv");
+    f.ok(&f.call("ann", "PUT", "/api/v1/files/teams/alpha/p2/p2-only.sc", json!("v1")), "p2 save");
+    f.ok(&f.call("ann", "POST", "/api/v1/comments/teams/alpha/plain.sc", json!({"text": "visible @cat @gus @out"})), "alpha comment");
+    let secrets = ["bravo", "priv-budget", "priv-moved", "moving.sc", "\"priv\"", "teams/alpha/priv"];
+
+    let check = |who: &str, allowed: &[&str], forbidden: &[&str]| {
+        let tok = token_for(&f.s.addr, &format!("{who}@example.com"), false);
+        let mut answers: Vec<(String, String)> = Vec::new();
+        for path in [
+            "/api/v1/activity",
+            "/api/v1/activity?limit=500",
+            "/api/v1/activity?since=0",
+            "/api/v1/activity?team=bravo",
+            "/api/v1/activity?team=alpha",
+            "/api/v1/activity?path=teams",
+            "/api/v1/activity?path=teams/bravo",
+            "/api/v1/activity?path=teams/bravo/bravo-roadmap.sc",
+            "/api/v1/activity?path=teams/alpha/priv",
+            "/api/v1/activity?path=teams/alpha/moving.sc",
+            "/api/v1/notifications?all=true",
+            "/api/v1/notifications",
+            "/api/v1/me",
+            "/api/v1/teams",
+        ] {
+            let r = f.call(who, "GET", path, Value::Null);
+            assert!(r.status < 500, "{who} {path}: {}", r.status);
+            answers.push((path.to_string(), r.text()));
+        }
+        for (tool, args) in [("activity", json!({})), ("activity", json!({"team": "bravo"})), ("notifications", json!({"all": true}))] {
+            answers.push((format!("mcp {tool} {args}"), mcp_tool(&f.s.addr, &tok, tool, args).to_string()));
+        }
+        for (path, text) in &answers {
+            for bad in forbidden {
+                assert!(!text.contains(bad), "{who} sees {bad:?} in {path}: {}", text.chars().take(600).collect::<String>());
+            }
+        }
+        let all: String = answers.iter().map(|(_, t)| t.as_str()).collect();
+        for good in allowed {
+            assert!(all.contains(good), "{who} doesn't see {good:?} at all");
+        }
+    };
+    check("cat", &["plain.sc"], &secrets);
+    check("gus", &[], &["bravo", "priv-budget", "priv-moved", "moving.sc", "p2-only", "plain.sc"]);
+    check("nobody", &[], &["bravo", "alpha", "priv", "plain.sc", "p2-only"]);
+    check("out", &["bravo-roadmap"], &["alpha", "priv", "plain.sc", "p2-only"]);
+    // The mention of ann and cat in bravo told them nothing; out's mention in alpha told out nothing.
+    for who in ["ann", "cat"] {
+        let n = f.call(who, "GET", "/api/v1/notifications?all=true", Value::Null);
+        assert!(!n.text().contains("bravo"), "{who}: {}", n.text());
+    }
+    assert!(!f.call("out", "GET", "/api/v1/notifications?all=true", Value::Null).text().contains("plain.sc"));
+    let cat_n = f.call("cat", "GET", "/api/v1/notifications", Value::Null);
+    assert!(cat_n.text().contains("plain.sc"), "cat was mentioned in alpha: {}", cat_n.text());
+    assert!(cat_n.json()["unread"].as_u64().is_some_and(|n| n >= 1), "{}", cat_n.text());
+    f.ok(&f.call("cat", "POST", "/api/v1/notifications:read", json!({})), "read");
+    assert_eq!(f.call("cat", "GET", "/api/v1/notifications", Value::Null).json()["unread"], 0);
+    // ann sees her private project; once she's out of it, its old lines are gone too.
+    check("ann", &["priv-budget", "priv-moved"], &["bravo"]);
+    f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {}})), "ann off priv");
+    check("ann", &["plain.sc"], &["priv-budget", "priv-moved", "bravo"]);
+    // Losing a team hides its history: cat joins bravo as a viewer, sees it, leaves, doesn't.
+    f.ok(&f.call("boss", "PUT", "/api/v1/teams/bravo/members/cat", json!({"role": "viewer"})), "cat in bravo");
+    assert!(f.call("cat", "GET", "/api/v1/activity?team=bravo", Value::Null).text().contains("bravo-roadmap"));
+    let left = f.call("boss", "DELETE", "/api/v1/teams/bravo/members/cat", Value::Null);
+    assert_eq!(left.status / 100, 2);
+    check("cat", &["plain.sc"], &secrets);
+    // Bad parameters: 4xx, never 5xx.
+    for q in ["limit=501", "limit=-1", "limit=abc", "since=abc", "since=-5", "since=99999999999999999999999", "team=..%2f..", "path=..%2f..%2fetc"] {
+        let r = f.call("ann", "GET", &format!("/api/v1/activity?{q}"), Value::Null);
+        assert!(r.status < 500 && r.status != 0, "{q}: {}", r.status);
+        assert!(!r.text().contains("bravo") && !r.text().contains("root:"), "{q}: {}", r.text());
+    }
+    f.s.assert_alive("activity");
+}
+
+#[test]
+fn a_guest_sees_one_project_only() {
+    let f = Fixture::new("p2-guest");
+    let second = f.call("boss", "PATCH", "/api/v1/teams/alpha/projects/p2", json!({"members": {"gus": "viewer"}}));
+    assert_eq!((second.status, second.json()["code"].clone()), (409, json!("guest_limit")), "{}", second.text());
+    let teams = f.call("gus", "GET", "/api/v1/teams", Value::Null).json();
+    let alpha = teams.as_array().and_then(|a| a.iter().find(|t| t["id"] == "alpha").cloned()).expect("the guest's team is listed");
+    assert_eq!(alpha["guest"], true);
+    assert_eq!(teams.as_array().unwrap().len(), 1, "{teams}");
+    let page = f.call("gus", "GET", "/api/v1/teams/alpha", Value::Null);
+    assert_eq!(page.status, 200, "{}", page.text());
+    let mut keys: Vec<String> = page.json().as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    for k in &keys {
+        assert!(["guest", "id", "name", "project", "role", "version"].contains(&k.as_str()), "a guest sees the team's {k}: {}", page.text());
+    }
+    assert_eq!(page.json()["project"]["id"], "p1");
+    for word in ["p2", "priv", "ann", "mgr", "wkr", "cat", "share_policy", "abilities"] {
+        assert!(!page.text().contains(&format!("\"{word}")), "the guest's team page shows {word}: {}", page.text());
+    }
+    // Files: p1 only.
+    assert_eq!(f.call("gus", "GET", "/api/v1/files/teams/alpha/p1/g.sc", Value::Null).status, 200);
+    assert_eq!(f.call("gus", "PUT", "/api/v1/files/teams/alpha/p1/mine.sc", json!("mine")).status / 100, 2);
+    for path in ["teams/alpha/plain.sc", "teams/alpha/doc.sc", "teams/alpha/p2/h.sc", "teams/alpha/priv/z-secret.sc", "teams/alpha/folder/x.sc", "teams/bravo/hidden-plan.sc"] {
+        assert!(matches!(f.call("gus", "GET", &format!("/api/v1/files/{path}"), Value::Null).status, 403 | 404), "a guest reads {path}");
+        assert!(matches!(f.call("gus", "GET", &format!("/api/v1/preview/{path}"), Value::Null).status, 403 | 404), "a guest previews {path}");
+        assert!(matches!(f.call("gus", "PUT", &format!("/api/v1/files/{path}"), json!("x")).status, 403 | 404), "a guest writes {path}");
+    }
+    let names = |r: &Reply| r.text();
+    let top = f.call("gus", "GET", "/api/v1/folder/teams/alpha", Value::Null);
+    for word in ["p2", "priv", "plain.sc", "doc.sc", "folder", "secret.sc"] {
+        assert!(!names(&top).contains(&format!("\"{word}\"")), "the guest's listing of the team shows {word}: {}", top.text());
+    }
+    // The team's calls a guest doesn't get.
+    for path in [
+        "/api/v1/teams/alpha/links",
+        "/api/v1/teams/alpha/shares",
+        "/api/v1/teams/alpha/members/effective",
+        "/api/v1/teams/alpha/activity",
+        "/api/v1/owners/teams/alpha",
+    ] {
+        let r = f.call("gus", "GET", path, Value::Null);
+        assert!(matches!(r.status, 403 | 404) || !r.text().contains("plain.sc"), "{path}: {} {}", r.status, r.text());
+        assert!(!r.text().contains("\"ann\"") && !r.text().contains("p2"), "{path}: {}", r.text());
+    }
+    // No team abilities: no shares, no links, no members, no projects.
+    assert!(matches!(f.call("gus", "POST", "/api/v1/teams/alpha/shares", json!({"path": "teams/alpha/p1/g.sc", "to": "user:nobody", "can": "view"})).status, 403 | 404));
+    assert!(matches!(f.call("gus", "POST", "/api/v1/teams/alpha/links", json!({"path": "teams/alpha/p1/g.sc", "mode": "view"})).status, 403 | 404));
+    assert!(matches!(f.call("gus", "PUT", "/api/v1/teams/alpha/members/gus", json!({"role": "worker"})).status, 403 | 404));
+    assert!(matches!(f.call("gus", "PATCH", "/api/v1/teams/alpha/projects/p1", json!({"members": {"gus": "creator"}})).status, 403 | 404));
+    assert!(matches!(f.call("gus", "POST", "/api/v1/teams/alpha/projects", json!({"id": "gp"})).status, 403 | 404));
+    let me = f.call("gus", "GET", "/api/v1/me", Value::Null).text();
+    for word in ["p2", "priv", "plain.sc"] {
+        assert!(!me.contains(word), "/me shows {word}: {me}");
+    }
+    // MCP: the same view.
+    let tok = token_for(&f.s.addr, "gus@example.com", false);
+    let got = mcp_tool(&f.s.addr, &tok, "teams_get", json!({"team": "alpha"})).to_string();
+    assert!(!got.contains("p2") && !got.contains("ann"), "{got}");
+    assert_eq!(mcp_tool(&f.s.addr, &tok, "teams_members_effective", json!({"team": "alpha"}))["isError"], true);
+    assert_eq!(mcp_tool(&f.s.addr, &tok, "links_list", json!({"team": "alpha"}))["isError"], true);
+    // Made a team member, the limit no longer applies.
+    f.ok(&f.call("boss", "PUT", "/api/v1/teams/alpha/members/gus", json!({"role": "viewer"})), "gus joins");
+    assert_eq!(f.call("boss", "PATCH", "/api/v1/teams/alpha/projects/p2", json!({"members": {"gus": "worker"}})).status / 100, 2);
+    f.s.assert_alive("guests");
+}
+
+#[test]
+fn effective_roles_name_their_sources() {
+    let f = Fixture::new("p2-effective");
+    f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha", json!({"link_group": "cad:alpha", "link_role": "creator"})), "link a group");
+    // ann signs in once with the group; nobody's group is known only from the header.
+    assert_eq!(as_person(&f.s.addr, "ann@example.com", "cad:alpha", "GET", "/api/v1/me", b"").status, 200);
+    assert_eq!(as_person(&f.s.addr, "nobody@example.com", "cad:alpha", "GET", "/api/v1/me", b"").status, 200);
+    let rows = f.call("mgr", "GET", "/api/v1/teams/alpha/members/effective", Value::Null);
+    assert_eq!(rows.status, 200, "{}", rows.text());
+    let row = |who: &str| rows.json().as_array().and_then(|a| a.iter().find(|r| r["user"] == json!(who)).cloned());
+    let kinds = |r: &Value| -> Vec<String> {
+        let mut k: Vec<String> = r["from"].as_array().unwrap().iter().map(|s| s["kind"].as_str().unwrap().to_string()).collect();
+        k.sort();
+        k
+    };
+    let ann = row("ann").expect("ann");
+    assert_eq!(kinds(&ann), ["direct", "group", "project"], "{ann}");
+    assert!(ann["abilities"]["files.write"].as_array().is_some_and(|k| k.contains(&json!("direct"))), "{ann}");
+    assert!(ann["abilities"]["projects.manage"].as_array().is_some_and(|k| k == &vec![json!("group")]), "creator's projects.manage comes from the group: {ann}");
+    let group = ann["from"].as_array().unwrap().iter().find(|s| s["kind"] == "group").cloned().unwrap();
+    assert_eq!(group["group"], "cad:alpha");
+    let gus = row("gus").expect("the guest");
+    assert_eq!(gus["guest"], true);
+    assert_eq!(kinds(&gus), ["project"]);
+    let nobody = row("nobody").expect("a member through the group only");
+    assert_eq!(kinds(&nobody), ["group"]);
+    assert!(row("out").is_none(), "an outsider is listed");
+    // Each row's abilities match what the server lets that person do: nobody (creator through the
+    // group) makes a project, cat (viewer) can't write.
+    assert_eq!(as_person(&f.s.addr, "nobody@example.com", "cad:alpha", "POST", "/api/v1/teams/alpha/projects", br#"{"id": "byg"}"#).status / 100, 2);
+    assert!(row("cat").unwrap()["abilities"].get("files.write").is_none());
+    assert_eq!(f.call("cat", "PUT", "/api/v1/files/teams/alpha/cat.sc", json!("x")).status, 403);
+    // Who may ask: not guests or outsiders.
+    assert!(matches!(f.call("gus", "GET", "/api/v1/teams/alpha/members/effective", Value::Null).status, 403 | 404));
+    assert_eq!(f.call("out", "GET", "/api/v1/teams/alpha/members/effective", Value::Null).status, 404);
+    // /me says how old the groups behind a token are.
+    let me = f.call("ann", "GET", "/api/v1/me", Value::Null).json();
+    assert!(me.get("groups_as_of").is_some(), "{me}");
+    // Removing a member answers what was suspended; a user-manager without members.manage adds nobody.
+    assert_eq!(f.call("um", "PUT", "/api/v1/teams/alpha/members/nobody", json!({"role": "worker"})).status, 403, "user-manager adds a member");
+    let r = f.call("um", "POST", "/api/v1/admin/users", json!({"id": "fresh", "emails": ["fresh@example.com"], "teams": {"alpha": "worker"}}));
+    assert_eq!(r.status, 403, "user-manager provisions a member: {}", r.text());
+    f.s.assert_alive("effective roles");
 }
