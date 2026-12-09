@@ -35,6 +35,11 @@ pub struct SessionConfig {
 struct Live {
     owner: String,
     tx: Sender<Job>,
+    /// When it last got a message.
+    used: std::time::Instant,
+    /// The person's reach when it started: a session whose person's reach changed since ends,
+    /// so a revoked share or a lowered role stops an agent on its next call.
+    scope: PathScope,
 }
 
 /// The live sessions, by id.
@@ -58,6 +63,11 @@ impl Sessions {
             self.start(owner, scope)?
         } else {
             let id = id.ok_or_else(|| HttpError::new(400, "send the Mcp-Session-Id header from the initialize reply"))?;
+            let changed = self.live.lock().ok().and_then(|l| l.get(id).filter(|l| l.owner == owner).map(|l| &l.scope != scope)).unwrap_or(false);
+            if changed {
+                self.end(id);
+                return Err(HttpError::new(404, "your access changed, so this session ended; initialize again"));
+            }
             let tx =
                 self.lookup(owner, id).ok_or_else(|| HttpError::new(404, "no such session (it ended or the server restarted); initialize again"))?;
             (id.to_string(), tx)
@@ -85,7 +95,37 @@ impl Sessions {
 
     /// `owner`'s session `id`: another person's is no session at all to them.
     fn lookup(&self, owner: &str, id: &str) -> Option<Sender<Job>> {
-        self.live.lock().ok()?.get(id).filter(|l| l.owner == owner).map(|l| l.tx.clone())
+        let mut live = self.live.lock().ok()?;
+        let l = live.get_mut(id).filter(|l| l.owner == owner)?;
+        l.used = std::time::Instant::now();
+        Some(l.tx.clone())
+    }
+
+    /// Whether `owner` has session `id`.
+    pub fn has(&self, owner: &str, id: &str) -> bool {
+        self.lookup(owner, id).is_some()
+    }
+
+    /// Every live session: id, owner, seconds since its last message.
+    pub fn list(&self) -> Vec<(String, String, u64)> {
+        self.live.lock().map(|l| l.iter().map(|(id, s)| (id.clone(), s.owner.clone(), s.used.elapsed().as_secs())).collect()).unwrap_or_default()
+    }
+
+    /// End every session of `owner` now; answers how many. Their unsaved work is gone.
+    pub fn end_user(&self, owner: &str) -> usize {
+        self.live
+            .lock()
+            .map(|mut l| {
+                let before = l.len();
+                l.retain(|_, s| s.owner != owner);
+                before - l.len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// End session `id`, whoever's it is; answers its owner.
+    pub fn end_id(&self, id: &str) -> Option<String> {
+        self.live.lock().ok()?.remove(id).map(|s| s.owner)
     }
 
     fn end(&self, id: &str) -> bool {
@@ -105,7 +145,7 @@ impl Sessions {
             if mine >= self.config.per_user {
                 return Err(HttpError::new(503, format!("you have {mine} MCP sessions open, the most one person may; end one first")));
             }
-            live.insert(id.clone(), Live { owner: owner.to_string(), tx: tx.clone() });
+            live.insert(id.clone(), Live { owner: owner.to_string(), tx: tx.clone(), used: std::time::Instant::now(), scope: scope.clone() });
         }
         let mut config = self.config.clone();
         config.scope = scope.clone();

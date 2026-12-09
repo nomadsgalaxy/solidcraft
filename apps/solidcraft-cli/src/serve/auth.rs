@@ -151,6 +151,9 @@ struct Pat {
     /// team reaches its tokens when they are made again.
     #[serde(default)]
     groups: Vec<String>,
+    /// Made with admin tools ticked: may change access (Teams).
+    #[serde(default)]
+    admin_tools: bool,
 }
 
 /// The personal access tokens, kept in `--state DIR/tokens.json` (digests only).
@@ -219,19 +222,46 @@ impl Tokens {
         found.filter(|p| p.expires > now()).map(|p| Identity { id: p.user.clone(), email: None, source: Source::Pat, groups: p.groups.clone() })
     }
 
+    /// Whether `token` was made with admin tools.
+    pub fn has_admin_tools(&self, token: &str) -> bool {
+        let given = digest(token);
+        self.list.lock().is_ok_and(|l| l.iter().any(|p| p.admin_tools && unhex(&p.digest).is_some_and(|d| same(&d, &given))))
+    }
+
+    /// Delete every token of `user`; answers how many.
+    pub fn revoke_user(&self, user: &str) -> Result<usize, HttpError> {
+        let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
+        let before = list.len();
+        list.retain(|p| p.user != user);
+        let n = before - list.len();
+        if n > 0 {
+            self.save(&list)?;
+        }
+        Ok(n)
+    }
+
+    /// Revoke token `id`, whoever's it is; answers its user.
+    pub fn revoke_any(&self, id: &str) -> Result<String, HttpError> {
+        let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
+        let user = list.iter().find(|p| p.id == id).map(|p| p.user.clone()).ok_or_else(|| HttpError::new(404, "no such token"))?;
+        list.retain(|p| p.id != id);
+        self.save(&list)?;
+        Ok(user)
+    }
+
     /// `user`'s tokens, without the secrets.
     pub fn list(&self, user: &str) -> Value {
         let list = self.list.lock().map(|l| {
             l.iter()
                 .filter(|p| p.user == user)
-                .map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "expires": p.expires}))
+                .map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "expires": p.expires, "admin_tools": p.admin_tools}))
                 .collect::<Vec<_>>()
         });
         json!({"tokens": list.unwrap_or_default()})
     }
 
     /// A new token for `who`, named `name`: the only time its secret is shown.
-    pub fn create(&self, who: &Identity, name: &str) -> Result<Value, HttpError> {
+    pub fn create(&self, who: &Identity, name: &str, admin_tools: bool) -> Result<Value, HttpError> {
         let user = who.id.as_str();
         let name = name.trim();
         if name.is_empty() || name.chars().count() > MAX_TOKEN_NAME || name.chars().any(char::is_control) {
@@ -250,6 +280,7 @@ impl Tokens {
             created,
             expires,
             groups: who.groups.clone(),
+            admin_tools,
         };
         let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
         if list.iter().filter(|p| p.user == user).count() >= MAX_TOKENS_PER_USER {
@@ -263,7 +294,7 @@ impl Tokens {
         list.retain(|p| p.expires > t);
         list.push(pat);
         self.save(&list)?;
-        Ok(json!({"id": id, "name": name, "created": created, "expires": expires, "token": secret}))
+        Ok(json!({"id": id, "name": name, "created": created, "expires": expires, "admin_tools": admin_tools, "token": secret}))
     }
 
     /// Revoke `user`'s token `id`.
@@ -297,7 +328,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let tokens = Tokens::open(&dir).unwrap();
         let ann = Identity { id: "ann@example.com".into(), email: None, source: Source::Proxy, groups: vec!["sop:shop".into()] };
-        let made = tokens.create(&ann, "laptop agent").unwrap();
+        let made = tokens.create(&ann, "laptop agent", false).unwrap();
         let secret = made["token"].as_str().unwrap().to_string();
         let found = tokens.find(&secret).unwrap();
         assert_eq!((found.id.as_str(), found.source, found.groups.as_slice()), ("ann@example.com", Source::Pat, ["sop:shop".to_string()].as_slice()));
@@ -311,7 +342,7 @@ mod tests {
         assert!(again.revoke("bob@example.com", id).is_err());
         again.revoke("ann@example.com", id).unwrap();
         assert_eq!(again.find(&secret), None);
-        assert!(tokens.create(&ann, "").is_err());
+        assert!(tokens.create(&ann, "", false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

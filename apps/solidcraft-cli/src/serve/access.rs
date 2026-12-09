@@ -41,7 +41,7 @@ const MAX_FILE: usize = 1 << 20;
 /// At most this many grants, groups and names in each list.
 const MAX_ENTRIES: usize = 4096;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Can {
     Read,
@@ -82,16 +82,37 @@ pub struct Access {
 }
 
 /// What one person may reach, as folders relative to the data folder (`""`: all of it).
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reach {
     pub write: Vec<String>,
     pub read: Vec<String>,
+    /// Folders and files seen through listings and previews only, never read (Teams' viewers).
+    pub view: Vec<String>,
+    /// Folders out of reach inside the others (private projects), unless listed inside them.
+    pub deny: Vec<String>,
     pub admin: bool,
     /// Their own folder.
     pub home: String,
 }
 
 impl Access {
+    /// Each `[users.ID]`: its id, name and emails (for the Teams import).
+    pub fn users(&self) -> impl Iterator<Item = (&str, Option<&str>, &[String])> {
+        self.users.iter().map(|(id, u)| (id.as_str(), u.name.as_deref(), u.emails.as_slice()))
+    }
+    /// The `[groups]`, their members as ids or emails.
+    pub fn groups(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.groups.iter().map(|(g, m)| (g.as_str(), m.as_slice()))
+    }
+    /// `admins`: ids, emails, `group:NAME` or `*`.
+    pub fn admins(&self) -> &[String] {
+        &self.admins
+    }
+    /// The grants: path, who, can.
+    pub fn grants(&self) -> impl Iterator<Item = (&str, &[String], Can)> {
+        self.grants.iter().map(|g| (g.path.as_str(), g.who.as_slice(), g.can))
+    }
+
     /// The access file at `path`, checked.
     pub fn load(path: &str) -> Result<Access, String> {
         let bytes = solidcraft_engine::io::vfs::read(path, MAX_FILE).map_err(|e| format!("--access {path}: {e}"))?;
@@ -189,7 +210,7 @@ impl Access {
                     .is_some_and(|g| groups.iter().any(|mine| mine == g) || self.groups.get(g).is_some_and(|members| members.iter().any(|m| m == id)))
         };
         if self.admins.iter().any(named) {
-            return Reach { write: vec![String::new()], read: Vec::new(), admin: true, home };
+            return Reach { write: vec![String::new()], admin: true, home, ..Reach::default() };
         }
         let mut reach = Reach { write: vec![home.clone()], home, ..Reach::default() };
         for g in self.grants.iter().filter(|g| g.who.iter().any(named)) {
@@ -229,10 +250,16 @@ impl Reach {
             let _ = std::fs::create_dir(root.join(&self.home));
         }
         let abs = |list: &[String]| list.iter().map(|r| if r.is_empty() { root.to_path_buf() } else { root.join(r) }).collect::<Vec<PathBuf>>();
-        let (write, read) = (abs(&self.write), abs(&self.read));
-        let http = PathScope::new(write.clone()).with_read_only(read.clone());
-        let mcp = solidcraft_mcp::agent_scope_with(None, write).with_read_only(read);
+        let (write, read, deny) = (abs(&self.write), abs(&self.read), abs(&self.deny));
+        let http = PathScope::new(write.clone()).with_read_only(read.clone()).with_denied(deny.clone());
+        let mcp = solidcraft_mcp::agent_scope_with(None, write).with_read_only(read).with_denied(deny);
         (http, mcp)
+    }
+
+    /// The scope folder listings and previews use: the file API's, with the `view` folders read too.
+    pub fn list_scope(&self, root: &Path, http: &PathScope) -> PathScope {
+        let abs = |list: &[String]| list.iter().map(|r| if r.is_empty() { root.to_path_buf() } else { root.join(r) }).collect::<Vec<PathBuf>>();
+        http.clone().with_read_only(abs(&self.view))
     }
 }
 
