@@ -29,7 +29,7 @@ Global roles (a user can hold several):
 | Role | Can |
 |---|---|
 | (none) | their home, their teams, what's shared with them, their own tokens |
-| `user-manager` | approve and reject sign-ins; create, edit, disable and delete users; add and remove team members; revoke anyone's tokens and sessions. Can't give or take `admin`, can't change grants or settings, gets no file access from the role. |
+| `user-manager` | approve and reject sign-ins; create, edit, disable and delete users; add and remove team members; revoke anyone's tokens and sessions. Can't give or take `admin` or `auditor`, can't change grants or settings, gets no file access from the role. |
 | `auditor` | read the audit log, read every file (read-only reach on all of `--dir`), see every team. No writes. |
 | `admin` | everything |
 
@@ -184,7 +184,7 @@ Retention is `[settings] trash_days` (30).
 | `GET /teams` | `[{id, name, role, others, members: n}]`, only teams you can see | everyone |
 | `POST /teams` `{id, name, others?}` | makes the team and `teams/<id>/` | admin |
 | `GET /teams/{team}` | `{id, name, others, share_policy, default_role, abilities, link_group, link_role, members: {user: role}, projects: {id: {name, private, members}}, role, effective_abilities, version}`. `role` is your highest stored or group-linked role; `effective_abilities` is everything you may do in the team (the union of your roles; admins get all). | who can see it |
-| `PATCH /teams/{team}` `{name?, others?, share_policy?, default_role?, abilities?, link_group?, link_role?}` | edit the team's settings | admin, `members.manage` |
+| `PATCH /teams/{team}` `{name?, others?, share_policy?, default_role?, abilities?, link_group?, link_role?}` | edit the team's settings | admin, `settings.manage` |
 | `DELETE /teams/{team}` | only when `teams/<id>/` is empty; 409 otherwise | admin |
 | `PUT /teams/{team}/members/{user}` `{"role"?: "manager\|creator\|worker\|viewer"}` | add (the team's `default_role` when none is named) or change | admin, user-manager, `members.manage` |
 | `DELETE /teams/{team}/members/{user}` | remove | same |
@@ -208,17 +208,19 @@ listed to anyone but its maker, the team's approvers and admins. Requests, appro
 revocations are audit lines (`share.request`, `share.approve`, `share.deny`, `share.revoke`) with the
 team, so they show in the team's activity too.
 
+Send `null` for `link_group` or `link_role` to clear that part of a sign-in group link.
+
 Team and project ids follow the user-id rules: lower case, one folder name, no `@`, at most 64.
 
 ### Admin: users
 
 | Call | Does | Who |
 |---|---|---|
-| `GET /admin/users?state=&role=&q=` | `[{id, name, emails, roles, state, home, last_seen, created, created_by}]` | admin, user-manager |
+| `GET /admin/users?state=&role=&q=` | `{users: [{id, name, emails, roles, state, home, last_seen, created, created_by}], version}` | admin, user-manager |
 | `POST /admin/users` `{id, name?, emails, roles?, teams?: {team: role}}` | pre-provision; their first sign-in with any email lands them active | same |
 | `GET /admin/users/{id}` | one user, plus `tokens` (count) and `sessions` (count) | same |
 | `PATCH /admin/users/{id}` `{name?, emails?, roles?}` | edit. An email another user has is 409. Only an admin changes `admin`. | same |
-| `POST /admin/users/{id}:approve` `{id?, roles?, teams?}` | pending → active (optionally under a new id) | same |
+| `POST /admin/users/{id}:approve` `{new_id?, roles?, teams?}` | pending → active (optionally under a new id) | same |
 | `POST /admin/users/{id}:reject` | pending → deleted | same |
 | `POST /admin/users/{id}:disable` | offboard: state `disabled`, every token deleted, every MCP session ended, every share they made revoked. Answers `{"pats_revoked", "sessions_ended", "shares_revoked"}`. | same |
 | `POST /admin/users/{id}:enable` | the login only; tokens and shares stay gone | same |
@@ -226,18 +228,23 @@ Team and project ids follow the user-id rules: lower case, one folder name, no `
 | `GET /admin/users/{id}/tokens` / `DELETE /admin/tokens/{id}` | list, revoke anyone's token | same |
 | `GET /admin/sessions` / `DELETE /admin/sessions/{id}` | live MCP sessions `[{id, user, idle}]`, end one | same |
 
+A user's `name` may be `null`; clients show the stable `id` when no display name is set.
+
 Safety rails: the last active admin can't be disabled, deleted or lose `admin` (409); an admin can't
-take their own `admin` role (409); a user-manager can't give or take `admin` (403).
+take their own `admin` role (409); a user-manager can't give or take `admin` or `auditor` (403).
 
 ### Admin: settings, grants, audit, storage
 
 | Call | Does | Who |
 |---|---|---|
 | `GET /admin/settings` / `PATCH /admin/settings` | `{signup: {auto_accept_domains, mode: approve\|closed}, group_roles: {group: role}, default_others, trash_days, version}` | admin (GET: user-manager too) |
-| `GET /admin/grants` / `PUT /admin/grants` | the folder grants, `[{path, who, can}]` as in `access.toml` | admin |
+| `GET /admin/grants` / `PUT /admin/grants` | GET: `{grants: [{path, who: [subject, ...], can}], version}`. PUT: `{grants: [...]}`. Subjects are user ids, `group:<name>` or `*`, as in `access.toml` | admin |
 | `GET /admin/audit?actor=&target=&action=&since=` | audit lines, newest last | admin, auditor |
 | `GET /admin/audit/verify` | `{"ok": true, "lines": n}` or `{"ok": false, "broken_at": seq}` | admin, auditor |
 | `GET /admin/storage` | `{teams: {id: bytes}, users: {id: bytes}, trash: bytes}` | admin |
+
+Each `group_roles` value is one global role name. Supplying that map replaces the full map, so
+clients preserve unchanged groups and send `If-Match` when saving an edit.
 
 ### Sign-in
 

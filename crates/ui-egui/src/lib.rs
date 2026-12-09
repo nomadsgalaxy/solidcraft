@@ -372,6 +372,7 @@ pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;
 pub(crate) mod quick_menu;
+mod read_only;
 pub mod recovery_ui;
 pub mod ref_images;
 pub(crate) mod refused_part;

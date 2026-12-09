@@ -126,12 +126,13 @@ async fn probe(window: web_sys::Window, choices: Rc<RefCell<Vec<Candidate>>>, tx
             if name == "pagehide" || window.document().is_none_or(|d| d.hidden()) {
                 active.set(false);
                 for (index, (device, _)) in devices.iter().enumerate() {
-                    if owned.get(index).is_some_and(Cell::get) && get(device, "opened").ok().and_then(|v| v.as_bool()) == Some(true) {
-                        if let Ok(promise) = call(device, "close") {
-                            wasm_bindgen_futures::spawn_local(async move {
-                                let _ = JsFuture::from(promise).await;
-                            });
-                        }
+                    if owned.get(index).is_some_and(Cell::get)
+                        && get(device, "opened").ok().and_then(|v| v.as_bool()) == Some(true)
+                        && let Ok(promise) = call(device, "close")
+                    {
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let _ = JsFuture::from(promise).await;
+                        });
                     }
                 }
             }
