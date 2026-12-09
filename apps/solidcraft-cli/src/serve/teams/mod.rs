@@ -1072,7 +1072,9 @@ impl Teams {
         let abs = env.store.resolve_any(&list, rel, false, false).map_err(|e| if e.status == 400 { e } else { gone() })?;
         let text = abs.to_string_lossy();
         let read = c.scope.check_read(&text).is_ok();
-        let write = c.scope.check_new(&text).is_ok() && !protected(rel);
+        let write = c.scope.check_new(&text).is_ok();
+        // Team, home and project folders take new content but are moved and removed by admins only.
+        let fixed = protected(rel) || self.is_project(rel);
         let owner = self.owners.lock().ok().and_then(|o| o.get(rel).cloned());
         let team = Directory::team_of(rel).map(str::to_string);
         let d = self.dir.lock().map_err(|_| broken())?;
@@ -1096,8 +1098,8 @@ impl Teams {
                 "view": true,
                 "download": read,
                 "edit": write,
-                "move": write,
-                "delete": write,
+                "move": write && !fixed,
+                "delete": write && !fixed,
                 "share_view": may_share(Ability::ShareView),
                 "share_read": may_share(Ability::ShareRead),
                 "share_write": may_share(Ability::ShareWrite),

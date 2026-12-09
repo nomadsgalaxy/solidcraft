@@ -1251,6 +1251,11 @@ fn teams_trash_restore_and_purge() {
     assert_eq!(web(&s, "ann@prusa3d.com", "POST", "/api/v1/files/teams/fixtures/renamed:move", &json!({"to": "users/bob/x"})).status, 403);
     ok(web(&s, "matt@printedsolid.com", "POST", "/api/v1/teams/fixtures/projects", &json!({"id": "proj"})), 201);
     assert_eq!(web(&s, "ann@prusa3d.com", "DELETE", "/api/v1/folder/teams/fixtures/proj", &Value::Null).status, 403, "a project's folder stays");
+    // A writer adds to a team root, a home and a project folder, but doesn't move or remove them.
+    for path in ["teams/fixtures", "users/ann", "teams/fixtures/proj"] {
+        let can = ok(web(&s, "ann@prusa3d.com", "GET", &format!("/api/v1/item/{path}"), &Value::Null), 200)["can"].clone();
+        assert_eq!((&can["edit"], &can["move"], &can["delete"]), (&json!(true), &json!(false), &json!(false)), "{path}: {can}");
+    }
     ok(web(&s, "ann@prusa3d.com", "DELETE", "/api/v1/folder/teams/fixtures/renamed", &Value::Null), 204);
     assert_eq!(web(&s, "ann@prusa3d.com", "DELETE", "/api/v1/folder/teams/fixtures", &Value::Null).status, 403, "the team's folder stays");
     let id = ok(web(&s, "matt@printedsolid.com", "GET", "/api/v1/trash", &Value::Null), 200)
