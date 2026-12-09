@@ -2,7 +2,8 @@
 //! over the streamable-HTTP transport (`/mcp`), the data folder over a small HTTP API
 //! (`/api/v1/files`) and, with `--web DIR`, the browser app from the same origin. Every request
 //! but the app's files and `/api/v1/health` needs the token; every file call is confined to the
-//! data folder. Plain HTTP on loopback by default: TLS is the reverse proxy's.
+//! data folder. Plain HTTP on loopback by default: TLS is the reverse proxy's, or serve's own with
+//! `--tls-cert`/`--acme-domain` (SolidCraft Server, docs/solidcraft-server.md).
 
 // Without Teams, the helpers only it calls (token and session revocation, query strings) sit unused.
 #![cfg_attr(not(feature = "teams"), allow(dead_code))]
@@ -11,13 +12,25 @@ mod access;
 mod auth;
 mod files;
 mod http;
+mod jobs;
 mod mcp;
+#[cfg(feature = "server")]
+mod oidc;
+mod settings;
 #[cfg(feature = "teams")]
 mod teams;
+#[cfg(feature = "server")]
+mod tls;
 mod web;
 
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+
+#[cfg(feature = "server")]
+use tls::Stream;
+/// A connection (plain HTTP only in a build without the `server` feature).
+#[cfg(not(feature = "server"))]
+type Stream = TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -45,7 +58,7 @@ const DEFAULT_MAX_UPLOAD: u64 = 256 << 20;
 /// The largest JSON body of a token call.
 const MAX_SMALL_BODY: u64 = 4096;
 
-pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] ...\n      (several people: they sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
+pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] ...\n      (several people: they sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n  solidcraft-cli serve --auth oidc --dir FOLDER --state DIR --oidc-issuer URL --oidc-client-id ID [--oidc-client-secret-file FILE]\n                      --oidc-redirect-url https://HOST/auth/callback... --oidc-email-domain DOMAIN|*... [--oidc-groups-claim groups]\n                      [--oidc-scope S]... [--oidc-session-hours 12] [--signup-domain DOMAIN]... ...\n      (SolidCraft Server, docs/solidcraft-server.md: several people sign in here through an OpenID Connect provider,\n       no proxy needed; the rest as with --auth proxy)\n  ... [--tls-cert FILE --tls-key FILE | --acme-domain HOST... [--acme-directory URL] [--acme-contact EMAIL]... [--acme-ca-file FILE]]\n      (serve's own TLS: a certificate from files (read again when renewed), or from an ACME CA through TLS-ALPN-01 on\n       this port; --acme-domain keeps its account and certificates in --state)\n  ... [--history-every MINUTES [--history-author \"NAME <EMAIL>\"]] [--import-command PROGRAM [--import-arg ARG]... --import-ext EXT...\n       [--import-from DIR] [--import-to DIR] [--import-every 30] [--import-timeout 900]] [--jobs-lock FILE]\n      (background jobs: commit every change when --dir is a git checkout; convert other formats with an external program,\n       `{in}` and `{out}` in its arguments)\n  solidcraft-cli serve --config FILE [flags]   the settings in TOML (apps/solidcraft-cli/server/server.toml); flags override it\n  solidcraft-cli serve install                 this program, a systemd unit and /etc/solidcraft/server.toml (as root)\n  solidcraft-cli serve health [URL]            whether a server answers /api/v1/health (a container's health check)\n";
 
 const OPTIONS: &[&str] = &[
     "--dir",
@@ -66,6 +79,32 @@ const OPTIONS: &[&str] = &[
     "--groups-header",
     "--trusted-proxy",
     "--user-sessions",
+    "--config",
+    "--oidc-issuer",
+    "--oidc-client-id",
+    "--oidc-client-secret-file",
+    "--oidc-redirect-url",
+    "--oidc-email-domain",
+    "--oidc-groups-claim",
+    "--oidc-scope",
+    "--oidc-session-hours",
+    "--tls-cert",
+    "--tls-key",
+    "--acme-domain",
+    "--acme-directory",
+    "--acme-contact",
+    "--acme-ca-file",
+    "--history-every",
+    "--history-author",
+    "--jobs-lock",
+    "--import-command",
+    "--import-arg",
+    "--import-from",
+    "--import-to",
+    "--import-ext",
+    "--import-every",
+    "--import-timeout",
+    "--signup-domain",
 ];
 const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no-token", "--teams", "--no-teams"];
 /// The largest JSON body of a Teams call.
@@ -73,8 +112,17 @@ const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no
 const MAX_TEAMS_BODY: u64 = 1 << 20;
 
 /// Several people (`--auth proxy`).
+/// How people sign in.
+enum SignIn {
+    /// At a reverse proxy, which names them in a header (`--auth proxy`).
+    Proxy(auth::Proxy),
+    /// Here, through an OpenID Connect provider (`--auth oidc`).
+    #[cfg(feature = "server")]
+    Oidc(Box<oidc::Oidc>),
+}
+
 struct People {
-    proxy: auth::Proxy,
+    sign_in: SignIn,
     access: access::Access,
     tokens: auth::Tokens,
     /// `--state DIR/audit.log`: one JSON line per change anyone makes.
@@ -103,9 +151,21 @@ struct Config {
     /// SolidCraft Teams (`--auth proxy`, unless `--no-teams`).
     #[cfg(feature = "teams")]
     teams: Option<teams::Teams>,
+    /// Serve's own TLS (`--tls-cert` or `--acme-domain`).
+    #[cfg(feature = "server")]
+    tls: Option<tls::Tls>,
 }
 
 impl Config {
+    /// People sign in here (`--auth oidc`).
+    #[cfg(feature = "server")]
+    fn oidc(&self) -> Option<&oidc::Oidc> {
+        match &self.people.as_ref()?.sign_in {
+            SignIn::Oidc(o) => Some(o),
+            SignIn::Proxy(_) => None,
+        }
+    }
+
     fn teams_on(&self) -> bool {
         #[cfg(feature = "teams")]
         return self.teams.is_some();
@@ -118,6 +178,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("admin") {
         return admin(args.get(1..).unwrap_or(&[]));
     }
+    if args.first().map(String::as_str) == Some("install") {
+        return settings::install(args.get(1..).unwrap_or(&[]));
+    }
+    #[cfg(feature = "server")]
+    if args.first().map(String::as_str) == Some("health") {
+        return match args.get(1) {
+            Some(url) => health(url),
+            // The container's port, whether it speaks TLS or not. Plain HTTP first: a TLS server
+            // refuses it at once, while a plain one would wait for a request a TLS hello never ends.
+            None => health("http://127.0.0.1:8443").or_else(|_| health("https://127.0.0.1:8443")),
+        };
+    }
+    let merged = settings::with_config_file(args, OPTIONS, SWITCHES)?;
+    let args = merged.as_slice();
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if OPTIONS.contains(&a.as_str()) {
@@ -149,11 +223,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .unwrap_or(DEFAULT_LISTEN)
         .parse()
         .map_err(|_| "serve: --listen wants ADDRESS:PORT, such as 127.0.0.1:8787 or 100.101.102.103:8787".to_string())?;
-    let proxy_mode = match one("--auth")? {
-        None | Some("token") => false,
-        Some("proxy") => true,
-        Some(other) => return Err(format!("serve: --auth {other}: `token` (one token, the default) or `proxy` (several people)")),
+    let (proxy_mode, oidc_mode) = match one("--auth")? {
+        None | Some("token") => (false, false),
+        Some("proxy") => (true, false),
+        Some("oidc") if cfg!(feature = "server") => (true, true),
+        Some("oidc") => return Err("serve: --auth oidc: this build has no SolidCraft Server (the `server` cargo feature)".into()),
+        Some(other) => {
+            return Err(format!(
+                "serve: --auth {other}: `token` (one token, the default), `proxy` (several people, signed in at a proxy) or `oidc` (several people, signed in here)"
+            ));
+        }
     };
+    let only = |flags: &[&str], wanted: bool, mode: &str| -> Result<(), String> {
+        match flags.iter().find(|f| !wanted && args.iter().any(|a| a == **f)) {
+            Some(f) => Err(format!("serve: {f} is for --auth {mode}")),
+            None => Ok(()),
+        }
+    };
+    only(&["--proxy-secret-file", "--user-header", "--groups-header", "--trusted-proxy"], proxy_mode && !oidc_mode, "proxy")?;
+    let oidc_flags = OPTIONS.iter().copied().filter(|o| o.starts_with("--oidc-")).collect::<Vec<_>>();
+    only(&oidc_flags, oidc_mode, "oidc")?;
     if args.iter().any(|a| a == "--teams") && !proxy_mode {
         return Err("serve: --teams is for several people: add --auth proxy".into());
     }
@@ -164,7 +253,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--teams") && !cfg!(feature = "teams") {
         return Err("serve: this build has no Teams (the `teams` cargo feature)".into());
     }
-    let people_flags = ["--access", "--state", "--proxy-secret-file", "--user-header", "--groups-header", "--trusted-proxy"];
+    if !teams_on && args.iter().any(|a| a == "--signup-domain") {
+        return Err("serve: --signup-domain is for Teams (--auth proxy or oidc, without --no-teams)".into());
+    }
+    let people_flags = ["--access"];
     if !proxy_mode && let Some(f) = people_flags.iter().find(|f| args.iter().any(|a| a == *f)) {
         return Err(format!("serve: {f} is for several people: add --auth proxy"));
     }
@@ -212,18 +304,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let max_sessions = number("--max-sessions", 4, 256)? as usize;
     let per_user = if proxy_mode { number("--user-sessions", 2, 256)? as usize } else { max_sessions };
     let people = if proxy_mode {
-        let need = |name: &str| one(name)?.ok_or_else(|| format!("serve: --auth proxy needs {name}"));
-        let secret = read_secret(need("--proxy-secret-file")?)?;
-        let trusted = match crate::flags(args, "--trusted-proxy") {
-            t if t.is_empty() => vec![std::net::Ipv4Addr::LOCALHOST.into(), std::net::Ipv6Addr::LOCALHOST.into()],
-            t => t.iter().map(|ip| ip.parse().map_err(|_| format!("serve: --trusted-proxy {ip}: an IP address"))).collect::<Result<_, String>>()?,
-        };
-        let header = |name: &str, default: &str| -> Result<String, String> {
-            let h = one(name)?.unwrap_or(default).to_ascii_lowercase();
-            if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || h == "authorization" || h == auth::SECRET_HEADER {
-                return Err(format!("serve: {name} {h}: a header name"));
-            }
-            Ok(h)
+        let mode = if oidc_mode { "oidc" } else { "proxy" };
+        let need = |name: &str| one(name)?.ok_or_else(|| format!("serve: --auth {mode} needs {name}"));
+        let sign_in = if oidc_mode {
+            oidc_sign_in(args, std::path::Path::new(need("--state")?))?
+        } else {
+            let secret = read_secret(need("--proxy-secret-file")?)?;
+            let trusted = match crate::flags(args, "--trusted-proxy") {
+                t if t.is_empty() => vec![std::net::Ipv4Addr::LOCALHOST.into(), std::net::Ipv6Addr::LOCALHOST.into()],
+                t => {
+                    t.iter().map(|ip| ip.parse().map_err(|_| format!("serve: --trusted-proxy {ip}: an IP address"))).collect::<Result<_, String>>()?
+                }
+            };
+            let header = |name: &str, default: &str| -> Result<String, String> {
+                let h = one(name)?.unwrap_or(default).to_ascii_lowercase();
+                if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || h == "authorization" || h == auth::SECRET_HEADER {
+                    return Err(format!("serve: {name} {h}: a header name"));
+                }
+                Ok(h)
+            };
+            SignIn::Proxy(auth::Proxy {
+                secret: digest(&secret),
+                user_header: header("--user-header", auth::DEFAULT_USER_HEADER)?,
+                groups_header: header("--groups-header", auth::DEFAULT_GROUPS_HEADER)?,
+                trusted,
+            })
         };
         let state = std::path::PathBuf::from(need("--state")?);
         let access_file = if teams_on { one("--access")? } else { Some(need("--access")?) };
@@ -233,18 +338,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         };
         let tokens = auth::Tokens::open(&state).map_err(|e| format!("serve: {e}"))?;
         tokens.resolve_users(|user| access.resolve(user));
-        Some(People {
-            proxy: auth::Proxy {
-                secret: digest(&secret),
-                user_header: header("--user-header", auth::DEFAULT_USER_HEADER)?,
-                groups_header: header("--groups-header", auth::DEFAULT_GROUPS_HEADER)?,
-                trusted,
-            },
-            access,
-            tokens,
-            audit: state.join(AUDIT_FILE),
-            access_file: access_file.map(str::to_string),
-        })
+        Some(People { sign_in, access, tokens, audit: state.join(AUDIT_FILE), access_file: access_file.map(str::to_string) })
     } else {
         None
     };
@@ -289,12 +383,29 @@ pub fn run(args: &[String]) -> Result<(), String> {
             };
             let t = teams::Teams::open(p.tokens.dir(), digest.map(|d| (&p.access, d))).map_err(|e| format!("serve: {e}"))?;
             t.make_folders(store.root());
+            let domains: Vec<String> = crate::flags(args, "--signup-domain").iter().map(|d| d.to_string()).collect();
+            if !domains.is_empty() {
+                t.set_signup_domains(&domains).map_err(|e| format!("serve: {e}"))?;
+            }
             Some(t)
         }
         _ => None,
     };
     let _ = teams_on;
+    #[cfg(feature = "server")]
+    let tls = server_tls(args)?;
+    #[cfg(not(feature = "server"))]
+    if let Some(f) = ["--tls-cert", "--tls-key", "--acme-domain"].iter().find(|f| args.iter().any(|a| a == **f)) {
+        return Err(format!("serve: {f} needs the `server` cargo feature"));
+    }
+    start_jobs(args, store.root())?;
+    let site = match site {
+        Some(s) => Some(s),
+        None => web::Site::embedded(),
+    };
     let config = Arc::new(Config {
+        #[cfg(feature = "server")]
+        tls,
         #[cfg(feature = "teams")]
         teams,
         token_digest: token.as_deref().map(digest),
@@ -309,19 +420,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
     });
     let listener = TcpListener::bind(listen).map_err(|e| format!("serve: could not listen on {listen}: {e}"))?;
     let local = listener.local_addr().map_err(|e| format!("serve: {e}"))?;
-    if !local.ip().is_loopback() {
+    #[cfg(feature = "server")]
+    let scheme = if config.tls.is_some() { "https" } else { "http" };
+    #[cfg(not(feature = "server"))]
+    let scheme = "http";
+    if !local.ip().is_loopback() && scheme == "http" {
         solidcraft_engine::note!(
             "solidcraft serve: listening beyond this computer; the server speaks plain HTTP, so reach it through a TLS reverse proxy"
         );
     }
     // Tests and scripts read this line for the port (`--listen 127.0.0.1:0`).
     solidcraft_engine::note!(
-        "solidcraft serve: listening on http://{local} (folder {}{}{}{}{})",
+        "solidcraft serve: listening on {scheme}://{local} (folder {}{}{}{}{})",
         config.store.root().display(),
         config.open.as_deref().map(|n| format!(", opening {n}")).unwrap_or_default(),
         match (&config.people, config.token_digest) {
-            (Some(_), _) if config.teams_on() => ", several people (--auth proxy), Teams at /teams",
-            (Some(_), _) => ", several people (--auth proxy)",
+            (Some(p), _) if config.teams_on() && matches!(p.sign_in, SignIn::Proxy(_)) => ", several people (--auth proxy), Teams at /teams",
+            (Some(p), _) if matches!(p.sign_in, SignIn::Proxy(_)) => ", several people (--auth proxy)",
+            (Some(_), _) if config.teams_on() => ", several people (--auth oidc), Teams at /teams",
+            (Some(_), _) => ", several people (--auth oidc)",
             (None, None) => ", no token: this computer only",
             (None, Some(_)) => "",
         },
@@ -378,13 +495,50 @@ fn read_token(file: Option<&str>) -> Result<String, String> {
 
 /// The proxy's shared secret from `path`: its first line, at least [`MIN_TOKEN`] characters.
 fn read_secret(path: &str) -> Result<String, String> {
-    let bytes = solidcraft_engine::io::vfs::read(path, 64 << 10).map_err(|e| format!("serve: --proxy-secret-file {path}: {e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("serve: --proxy-secret-file {path}: not text"))?;
+    read_secret_file("--proxy-secret-file", path, MIN_TOKEN)
+}
+
+/// A secret from the file `flag` names: its first line, at least `min` visible characters.
+fn read_secret_file(flag: &str, path: &str, min: usize) -> Result<String, String> {
+    let bytes = solidcraft_engine::io::vfs::read(path, 64 << 10).map_err(|e| format!("serve: {flag} {path}: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("serve: {flag} {path}: not text"))?;
     let secret = text.lines().next().unwrap_or("").trim().to_string();
-    if secret.chars().count() < MIN_TOKEN || secret.len() > MAX_TOKEN || secret.chars().any(|c| c.is_control() || c == ' ') {
-        return Err(format!("serve: --proxy-secret-file {path}: at least {MIN_TOKEN} visible characters, such as `openssl rand -hex 32`"));
+    if secret.chars().count() < min || secret.len() > MAX_TOKEN || secret.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(format!("serve: {flag} {path}: at least {min} visible characters, such as `openssl rand -hex 32`"));
     }
     Ok(secret)
+}
+
+/// `--auth oidc`: the provider's settings, checked.
+#[cfg(feature = "server")]
+fn oidc_sign_in(args: &[String], state: &std::path::Path) -> Result<SignIn, String> {
+    let all = |name: &str| crate::flags(args, name).iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let one = |name: &str| all(name).into_iter().next();
+    let need = |name: &str| one(name).ok_or_else(|| format!("serve: --auth oidc needs {name}"));
+    let hours = match one("--oidc-session-hours") {
+        None => 12,
+        Some(h) => h.parse::<u64>().ok().filter(|h| (1..=24 * 90).contains(h)).ok_or("serve: --oidc-session-hours wants 1 to 2160")?,
+    };
+    let scopes = match all("--oidc-scope") {
+        s if s.is_empty() => vec!["email".to_string(), "profile".to_string(), "groups".to_string()],
+        s => s,
+    };
+    let settings = oidc::Settings {
+        issuer: need("--oidc-issuer")?,
+        client_id: need("--oidc-client-id")?,
+        client_secret: one("--oidc-client-secret-file").map(|f| read_secret_file("--oidc-client-secret-file", &f, 1)).transpose()?,
+        redirect_urls: all("--oidc-redirect-url"),
+        email_domains: all("--oidc-email-domain"),
+        groups_claim: one("--oidc-groups-claim").unwrap_or_else(|| "groups".into()),
+        scopes,
+        session_hours: hours,
+    };
+    Ok(SignIn::Oidc(Box::new(oidc::Oidc::new(settings, state).map_err(|e| format!("serve: {e}"))?)))
+}
+
+#[cfg(not(feature = "server"))]
+fn oidc_sign_in(_: &[String], _: &std::path::Path) -> Result<SignIn, String> {
+    Err("serve: --auth oidc needs the `server` cargo feature".into())
 }
 
 /// Who `head` is from (`peer` the address it came from), or why it is refused. `mcp`: a call to
@@ -422,7 +576,12 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
             "agents send a personal access token as `Authorization: Bearer TOKEN` (make one in the app's Files on this server)",
         ));
     }
-    let mut who = people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
+    let found = match &people.sign_in {
+        SignIn::Proxy(p) => p.person(head, peer)?,
+        #[cfg(feature = "server")]
+        SignIn::Oidc(o) => o.person(head),
+    };
+    let mut who = found.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
     #[cfg(feature = "teams")]
     if let Some(t) = &config.teams {
         who.id = t.sign_in(config.store.root(), &who.id, &who.groups)?;
@@ -476,9 +635,21 @@ fn origin_allowed(config: &Config, head: &Head) -> bool {
     origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")).is_some_and(|o| o == host)
 }
 
-fn connection(config: &Config, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+fn connection(config: &Config, tcp: TcpStream) {
+    let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
+    let Ok(peer) = tcp.peer_addr().map(|a| a.ip()) else { return };
+    #[cfg(feature = "server")]
+    let mut stream = match &config.tls {
+        None => Stream::Plain(tcp),
+        Some(t) => match t.accept(tcp) {
+            Ok(Some(s)) => s,
+            // The CA's challenge was answered, or the handshake failed: nothing more to say.
+            Ok(None) | Err(_) => return,
+        },
+    };
+    #[cfg(not(feature = "server"))]
+    let mut stream = tcp;
     let head = match http::read_head(&mut stream) {
         Ok(Some(head)) => head,
         Ok(None) => return,
@@ -488,17 +659,143 @@ fn connection(config: &Config, mut stream: TcpStream) {
         }
     };
     let head_only = head.method == "HEAD";
-    let Ok(peer) = stream.peer_addr().map(|a| a.ip()) else { return };
     let response = route(config, &head, peer, &mut stream).unwrap_or_else(|e| Response::error(&e));
     let _ = response.write_to(&mut stream, head_only);
+    #[cfg(feature = "server")]
+    stream.finish();
+    #[cfg(not(feature = "server"))]
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Result<Response, HttpError> {
+/// `serve health [URL]`: whether the server at URL answers `/api/v1/health` (a container's health
+/// check, with no curl in the image). The certificate isn't checked: it's this machine asking itself.
+#[cfg(feature = "server")]
+fn health(base: &str) -> Result<(), String> {
+    let tls = ureq::tls::TlsConfig::builder()
+        .disable_verification(true)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .build();
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().tls_config(tls).http_status_as_error(false).timeout_global(Some(Duration::from_secs(2))).build().into();
+    let url = format!("{}/api/v1/health", base.trim_end_matches('/'));
+    match agent.get(&url).call() {
+        Ok(r) if r.status() == 200 => Ok(()),
+        Ok(r) => Err(format!("serve health: {url} answered {}", r.status())),
+        Err(e) => Err(format!("serve health: {url}: {e}")),
+    }
+}
+
+/// `--tls-cert`/`--tls-key` or `--acme-domain`: serve's own TLS.
+#[cfg(feature = "server")]
+fn server_tls(args: &[String]) -> Result<Option<tls::Tls>, String> {
+    let one = |name: &str| crate::flags(args, name).first().copied();
+    let acme_domains: Vec<String> = crate::flags(args, "--acme-domain").iter().map(|d| d.to_ascii_lowercase()).collect();
+    match (one("--tls-cert"), one("--tls-key"), acme_domains.is_empty()) {
+        (None, None, true) => {
+            if let Some(f) = ["--acme-directory", "--acme-contact", "--acme-ca-file"].iter().find(|f| one(f).is_some()) {
+                return Err(format!("serve: {f} is for --acme-domain"));
+            }
+            Ok(None)
+        }
+        (Some(c), Some(k), true) => tls::Tls::files(std::path::Path::new(c), std::path::Path::new(k)).map(Some).map_err(|e| format!("serve: {e}")),
+        (None, None, false) => {
+            let state = one("--state").ok_or("serve: --acme-domain needs --state DIR, where the account key and certificates are kept")?;
+            let contact = crate::flags(args, "--acme-contact")
+                .iter()
+                .map(|c| if c.starts_with("mailto:") { c.to_string() } else { format!("mailto:{c}") })
+                .collect();
+            tls::Tls::acme(tls::Acme {
+                domains: acme_domains,
+                directory: one("--acme-directory").map(str::to_string),
+                contact,
+                ca_file: one("--acme-ca-file").map(str::to_string),
+                cache: std::path::Path::new(state).join("acme"),
+            })
+            .map(Some)
+            .map_err(|e| format!("serve: {e}"))
+        }
+        (_, _, false) => Err("serve: give --tls-cert and --tls-key, or --acme-domain, not both".into()),
+        _ => Err("serve: --tls-cert and --tls-key go together".into()),
+    }
+}
+
+/// The background jobs asked for (`--history-every`, `--import-command`).
+fn start_jobs(args: &[String], root: &std::path::Path) -> Result<(), String> {
+    let one = |name: &str| crate::flags(args, name).first().copied();
+    let minutes = |name: &str, default: u64| -> Result<Duration, String> {
+        let m = match one(name) {
+            None => default,
+            Some(v) => {
+                v.parse::<u64>().ok().filter(|m| (1..=7 * 24 * 60).contains(m)).ok_or_else(|| format!("serve: {name} wants minutes, 1 to 10080"))?
+            }
+        };
+        Ok(Duration::from_secs(m * 60))
+    };
+    let lock = one("--jobs-lock").map(std::path::PathBuf::from);
+    if one("--history-every").is_some() {
+        jobs::History {
+            dir: root.to_path_buf(),
+            every: minutes("--history-every", 5)?,
+            author: one("--history-author").unwrap_or("SolidCraft server <solidcraft@localhost>").to_string(),
+            lock: lock.clone(),
+        }
+        .start()
+        .map_err(|e| format!("serve: {e}"))?;
+    } else if one("--history-author").is_some() {
+        return Err("serve: --history-author is for --history-every".into());
+    }
+    match one("--import-command") {
+        Some(program) => {
+            let state = one("--state").ok_or("serve: --import-command needs --state DIR, where what was converted is kept")?;
+            let mut command = vec![program.to_string()];
+            command.extend(crate::flags(args, "--import-arg").iter().map(|a| a.to_string()));
+            if command.len() == 1 {
+                command.extend(["{in}".to_string(), "{out}".to_string()]);
+            }
+            let from = one("--import-from").unwrap_or("").to_string();
+            let timeout = match one("--import-timeout") {
+                None => Duration::from_secs(900),
+                Some(v) => Duration::from_secs(
+                    v.parse::<u64>().ok().filter(|s| (1..=24 * 3600).contains(s)).ok_or("serve: --import-timeout wants seconds, 1 to 86400")?,
+                ),
+            };
+            jobs::Import {
+                root: root.to_path_buf(),
+                to: one("--import-to").map_or_else(|| from.clone(), str::to_string),
+                from,
+                exts: crate::flags(args, "--import-ext").iter().map(|e| e.trim_start_matches('.').to_ascii_lowercase()).collect(),
+                command,
+                every: minutes("--import-every", 30)?,
+                timeout,
+                ledger: std::path::Path::new(state).join(jobs::LEDGER),
+                lock,
+            }
+            .start()
+            .map_err(|e| format!("serve: {e}"))
+        }
+        None => match ["--import-arg", "--import-from", "--import-to", "--import-ext", "--import-every", "--import-timeout"]
+            .iter()
+            .find(|f| one(f).is_some())
+        {
+            Some(f) => Err(format!("serve: {f} is for --import-command")),
+            None => Ok(()),
+        },
+    }
+}
+
+fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut Stream) -> Result<Response, HttpError> {
     let path = head.path.as_str();
     let method = head.method.as_str();
     if path == "/api/v1/health" {
         // Says nothing else with one token; with several people, the app needs to know not to ask.
+        // `proxy` tells the app people sign in in front of it (no token to ask for), whichever way.
+        #[cfg(feature = "server")]
+        let health = match (&config.people, config.oidc()) {
+            (Some(_), Some(_)) => json!({"ok": true, "auth": "proxy", "sign_in": "oidc"}),
+            (Some(_), None) => json!({"ok": true, "auth": "proxy"}),
+            (None, _) => json!({"ok": true}),
+        };
+        #[cfg(not(feature = "server"))]
         let health = if config.people.is_some() { json!({"ok": true, "auth": "proxy"}) } else { json!({"ok": true}) };
         return match method {
             "GET" | "HEAD" => Ok(Response::json(200, &health)),
@@ -506,6 +803,37 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
         };
     }
     let api = path == "/mcp" || path.starts_with("/mcp/") || path == "/api" || path.starts_with("/api/");
+    #[cfg(feature = "server")]
+    if let Some(o) = config.oidc() {
+        // The app's own sign-out link (oauth2-proxy's address) ends a session here too.
+        if path == "/auth/logout" || path == "/oauth2/sign_out" {
+            return o.logout(head);
+        }
+        if path == "/auth/login" || path == "/auth/callback" {
+            if method != "GET" {
+                return Err(HttpError::new(405, "GET only"));
+            }
+            let answer = if path == "/auth/login" { o.login(head) } else { o.callback(head) };
+            if let (Err(e), Some(people)) = (&answer, &config.people) {
+                let who = Identity { id: "-".into(), email: None, source: Source::Proxy, groups: Vec::new() };
+                audit(&people.audit, &who, method, path, e.status);
+            }
+            return answer;
+        }
+        // The app's pages need a sign-in, as they do behind a sign-in proxy.
+        if !api && o.person(head).is_none() {
+            if method != "GET" && method != "HEAD" {
+                return Err(HttpError::new(401, "sign in first"));
+            }
+            let mut back = percent_encode(&oidc::local_path(&head.path));
+            if !head.query.is_empty() {
+                let q: Vec<String> = head.query.iter().map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v))).collect();
+                back = format!("{back}?{}", q.join("&"));
+            }
+            let to = format!("/auth/login?rd={}", percent_encode(&back));
+            return Ok(Response::empty(302).with("Location", to).with("Cache-Control", "no-store"));
+        }
+    }
     if !api {
         if config.teams_on() && (path == "/teams" || path.starts_with("/teams/")) {
             return match (method, &config.site) {
@@ -533,7 +861,11 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     };
     // With Teams, a browser's state-changing call must say where it came from: the proxy's cookie
     // is sent by the browser on its own, so a page elsewhere could otherwise post here.
-    if config.teams_on() && who.source == Source::Proxy && method != "GET" && method != "HEAD" {
+    #[cfg(feature = "server")]
+    let cookie_session = config.oidc().is_some();
+    #[cfg(not(feature = "server"))]
+    let cookie_session = false;
+    if (config.teams_on() || cookie_session) && who.source == Source::Proxy && method != "GET" && method != "HEAD" {
         let same_site = head.header("sec-fetch-site") == Some("same-origin");
         if !(same_site || (head.header("origin").is_some() && origin_allowed(config, head))) {
             return Err(HttpError::new(403, "a change from a browser must come from this server's own pages (Origin)").with_code("origin"));
@@ -583,6 +915,12 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     answer
 }
 
+/// `s` with everything but unreserved characters and `/` percent-encoded, for a query value.
+#[cfg(feature = "server")]
+fn percent_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 /// Appends who changed what to the audit log; a log that can't be written doesn't stop the change.
 fn audit(file: &std::path::Path, who: &Identity, method: &str, path: &str, status: u16) {
     use std::io::Write;
@@ -598,7 +936,7 @@ fn audit(file: &std::path::Path, who: &Identity, method: &str, path: &str, statu
 fn answer(
     config: &Config,
     head: &Head,
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     who: &Identity,
     scope: &PathScope,
     mcp_scope: &PathScope,
@@ -653,7 +991,7 @@ fn answer(
 /// `/api/v1/tokens`: a signed-in person's personal access tokens for their agents. `GET` lists
 /// them, `POST {"name"}` makes one (its secret shown this once), `DELETE /api/v1/tokens/{id}`
 /// revokes one. Only someone signed in at the proxy manages them: a token can't make another.
-fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) -> Result<Response, HttpError> {
+fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut Stream) -> Result<Response, HttpError> {
     let Some(people) = &config.people else {
         return Err(HttpError::new(404, "personal access tokens are for several people (serve --auth proxy)"));
     };
@@ -722,7 +1060,7 @@ fn teams_answer(
     config: &Config,
     t: &teams::Teams,
     head: &Head,
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     c: &teams::Caller,
     mcp_scope: &PathScope,
     session: Option<&str>,
@@ -791,7 +1129,7 @@ fn teams_mcp(
     t: &teams::Teams,
     env: &teams::Env,
     head: &Head,
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     c: &teams::Caller,
     mcp_scope: &PathScope,
     session: Option<&str>,

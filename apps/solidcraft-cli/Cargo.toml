@@ -28,10 +28,16 @@ name = "solidcraft-cli-bundle"
 path = "src/bundle_stub.rs"
 
 [features]
-default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore", "teams"]
+default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore", "teams", "server"]
 # SolidCraft Teams in `serve --auth proxy` (docs/teams-api.md): users, teams, shares, the trash and
 # the audit log. Off: serve keeps the access file only.
 teams = []
+# SolidCraft Server (docs/solidcraft-server.md): `serve --auth oidc` (its own sign-in), built-in
+# TLS with a certificate file or ACME, and the config file. Off: serve stays HTTP behind a proxy.
+server = ["dep:openidconnect", "dep:ureq", "dep:rustls", "dep:rustls-acme", "dep:futures-lite", "dep:base64"]
+# The browser app built into the binary, so one file serves everything: build the web app first
+# (`trunk build --release` in apps/solidcraft-web) and point SOLIDCRAFT_WEB_DIST at its dist/web.
+embed-web = ["dep:include_dir"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-engine/solidcore"]
@@ -78,6 +84,19 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+# `serve --auth oidc`: the OpenID Connect client (MIT), without its own HTTP client: calls go
+# through ureq, already in the tree through the engine, which follows no redirects here.
+openidconnect = { version = "4.1", default-features = false, optional = true }
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"], optional = true }
+# `serve --tls-cert` / `--acme-domain`: TLS in serve itself (already in the tree, with ring).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+# ACME certificates through TLS-ALPN-01 on serve's own port (Apache-2.0 OR MIT), driven on a
+# thread of its own.
+rustls-acme = { version = "0.15", default-features = false, features = ["ring", "tls12", "webpki-roots"], optional = true }
+futures-lite = { version = "2", optional = true }
+# The groups claim, read from an ID token whose signature was checked.
+base64 = { version = "0.22", optional = true }
+include_dir = { version = "0.7", optional = true }
 
 # The Windows launcher (src/bundle_stub.rs) leaves Ctrl+C to the app through a safe API (already in
 # the tree through the app).
@@ -90,6 +109,9 @@ image = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
 wat = "1"
+# serve --auth oidc's tests: the mock provider makes RSA keys and signs ID tokens with expiry times.
+rsa = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
 # a module: every test binary links this crate and everything below it, which took minutes and about

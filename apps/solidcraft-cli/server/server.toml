@@ -1,0 +1,50 @@
+# SolidCraft Server settings (docs/solidcraft-server.md). Each key is a `serve` flag without its
+# dashes; a [table] puts its name in front (`[oidc] issuer` is `--oidc-issuer`); a list repeats the
+# flag. A flag on the command line overrides what's here. Secrets stay in files, never in here.
+
+dir = "/srv/designs"              # the designs folder (a git checkout works too)
+state = "/var/lib/solidcraft"     # tokens, sessions, Teams, the audit log, ACME certificates
+listen = "0.0.0.0:443"            # 127.0.0.1:8787 behind your own reverse proxy
+# web = "/opt/solidcraft/web"     # only for a build without the app built in
+auth = "oidc"                     # token (one token), proxy (a sign-in proxy in front) or oidc
+# token-file = "/etc/solidcraft/token"   # an admin token for your own agents (optional with oidc)
+
+# Teams: the email domains that may sign up without an admin's approval.
+[signup]
+domain = ["example.com"]
+
+[oidc]
+issuer = "https://git.example.com"                   # the provider's issuer URL
+client-id = "solidcraft-server"
+client-secret-file = "/etc/solidcraft/oidc-secret"
+redirect-url = ["https://cad.example.com/auth/callback"]
+email-domain = ["example.com"]                       # or ["*"] for any address the provider vouches for
+# groups-claim = "groups"
+# session-hours = 12
+
+# Standalone TLS: certificates from an ACME CA (Let's Encrypt, or step-ca with its directory),
+# answered on this port (TLS-ALPN-01), so the name must reach it on 443.
+[acme]
+domain = ["cad.example.com"]
+contact = ["admin@example.com"]
+# directory = "https://ca.internal:9000/acme/acme/directory"
+# ca-file = "/etc/solidcraft/root_ca.crt"
+
+# Or a certificate you renew yourself (read again when the file changes):
+# [tls]
+# cert = "/etc/solidcraft/tls.crt"
+# key = "/etc/solidcraft/tls.key"
+
+# Every change in a git checkout committed, every 5 minutes:
+# [history]
+# every = 5
+# author = "SolidCraft server <solidcraft@example.com>"
+
+# Sources of other formats converted by an external program (Dutchman, for one):
+# [import]
+# command = "/usr/local/bin/dutchman"
+# arg = ["convert", "{in}", "--out", "{out}"]   # your converter's own arguments; {in} and {out} are filled in
+# from = "fusion-originals"
+# to = "solidcraft"
+# ext = ["f3d", "f3z", "step"]
+# every = 30

@@ -1,0 +1,34 @@
+# SolidCraft Server standalone (docs/solidcraft-server.md): one container, its own sign-in (OIDC)
+# and its own TLS (certificates from an ACME CA through TLS-ALPN-01 on port 443). Nothing else.
+#
+#   cp apps/solidcraft-cli/server/server.toml my-server.toml     then edit it: [oidc], [acme], [signup]
+#   printf '%s' 'CLIENT-SECRET' > packaging/server/oidc-secret && chmod 600 packaging/server/oidc-secret
+#   SOLIDCRAFT_CONFIG=$PWD/my-server.toml docker compose -f packaging/server/compose.yaml up -d --build
+#
+# The name in [acme] domain must reach this host on port 443 for the CA's check.
+name: solidcraft-server
+services:
+  solidcraft:
+    image: solidcraft-server:latest
+    build:
+      context: ../..
+      dockerfile: packaging/server/Dockerfile
+    command: ["--config", "/etc/solidcraft/server.toml", "--dir", "/data", "--state", "/state", "--listen", "0.0.0.0:8443"]
+    ports:
+      - "443:8443"
+    volumes:
+      - designs:/data
+      - state:/state
+      - ${SOLIDCRAFT_CONFIG:-../../apps/solidcraft-cli/server/server.toml}:/etc/solidcraft/server.toml:ro
+      - ./oidc-secret:/etc/solidcraft/oidc-secret:ro
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  designs:
+  state:

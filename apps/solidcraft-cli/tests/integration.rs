@@ -39,6 +39,8 @@ mod mcp_param_check;
 mod mcp_render_host;
 #[path = "model_cache.rs"]
 mod model_cache;
+#[path = "no_site_values.rs"]
+mod no_site_values;
 #[path = "oracle_cases.rs"]
 mod oracle_cases;
 #[path = "plugin_tools.rs"]
@@ -53,6 +55,9 @@ mod run_strict;
 mod script_roundtrip;
 #[path = "serve.rs"]
 mod serve;
+#[cfg(feature = "server")]
+#[path = "serve_oidc.rs"]
+mod serve_oidc;
 #[path = "snapshot_appearance.rs"]
 mod snapshot_appearance;
 #[path = "snapshot_camera.rs"]

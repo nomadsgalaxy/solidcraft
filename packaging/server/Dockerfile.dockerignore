@@ -1,0 +1,6 @@
+# Build context for packaging/server/Dockerfile (the repository root): sources only.
+.git
+**/target*
+dist
+plan
+docs/screenshots

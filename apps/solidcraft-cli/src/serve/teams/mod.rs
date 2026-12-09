@@ -354,6 +354,36 @@ impl Teams {
         Ok(out)
     }
 
+    /// The sign-up domains a deployment's config names (`serve --signup-domain`, `[signup] domain`
+    /// in the config file): set at start when they differ, so an install needs no PATCH. The config
+    /// owns the list then; a change through the API lasts until the next start.
+    pub fn set_signup_domains(&self, domains: &[String]) -> Result<(), String> {
+        let mut want: Vec<String> = domains.iter().map(|d| d.trim().to_ascii_lowercase()).collect();
+        if let Some(d) = want.iter().find(|d| d.is_empty() || !d.contains('.') || d.contains(['@', '/', ' ']) || d.len() > 253) {
+            return Err(format!("--signup-domain `{d}` is not a domain"));
+        }
+        want.sort();
+        want.dedup();
+        let mut d = self.dir.lock().map_err(|_| "the directory is broken".to_string())?;
+        if d.settings.signup.auto_accept_domains == want {
+            return Ok(());
+        }
+        let mut next = d.clone();
+        let before = serde_json::to_value(&next.settings).unwrap_or_default();
+        next.settings.signup.auto_accept_domains = want;
+        next.version += 1;
+        next.check()?;
+        save(&self.state, &next).map_err(|e| e.message)?;
+        let mut l = line("settings.update", "settings");
+        l.insert("before".into(), before);
+        l.insert("after".into(), serde_json::to_value(&next.settings).unwrap_or_default());
+        l.insert("actor".into(), json!("config"));
+        l.insert("via".into(), json!("config"));
+        self.audit.append(l, now())?;
+        *d = next;
+        Ok(())
+    }
+
     /// One operation (docs/teams-api.md) for `c`, with `args`; answers a status and JSON.
     pub fn call(&self, env: &Env, c: &Caller, op: &str, args: &Value) -> Result<(u16, Value), HttpError> {
         if ACCESS_OPS.contains(&op) && !c.admin_tools {

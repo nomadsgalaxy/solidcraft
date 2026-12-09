@@ -1332,7 +1332,8 @@ mod web {
                             act = Some(("go", String::new()));
                         }
                         for (name, path) in crate::server::crumbs(&dir) {
-                            ui.weak("›");
+                            // A path separator, not a disclosure: the ui-kit guard keeps chevrons to ui_kit.
+                            ui.weak("/");
                             if ui_kit::button(ui, &name, ui_kit::Button::Small).clicked() {
                                 act = Some(("go", path));
                             }

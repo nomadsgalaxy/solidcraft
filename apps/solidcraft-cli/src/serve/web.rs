@@ -9,7 +9,13 @@ use super::http::{Body, HttpError, Response};
 
 pub struct Site {
     root: PathBuf,
+    /// The app built into this binary (the `embed-web` feature) instead of a folder.
+    embedded: bool,
 }
+
+/// The browser app, built in (`SOLIDCRAFT_WEB_DIST` names its `dist/web` when this is built).
+#[cfg(feature = "embed-web")]
+static WEB: include_dir::Dir<'static> = include_dir::include_dir!("$SOLIDCRAFT_WEB_DIST");
 
 impl Site {
     pub fn new(root: &Path) -> Result<Site, String> {
@@ -17,13 +23,42 @@ impl Site {
         if !root.join("index.html").is_file() {
             return Err(format!("--web {}: no index.html there (give the folder of the web build, dist/web)", root.display()));
         }
-        Ok(Site { root })
+        Ok(Site { root, embedded: false })
+    }
+
+    /// The app built into this binary, if this build has one.
+    pub fn embedded() -> Option<Site> {
+        #[cfg(feature = "embed-web")]
+        if WEB.get_file("index.html").is_some() {
+            return Some(Site { root: PathBuf::new(), embedded: true });
+        }
+        None
+    }
+
+    /// A built-in file's bytes.
+    fn built_in(&self, rel: &str) -> Option<&'static [u8]> {
+        #[cfg(feature = "embed-web")]
+        if self.embedded {
+            let rel = if rel.is_empty() || rel.ends_with('/') { format!("{rel}index.html") } else { rel.to_string() };
+            return WEB.get_file(&rel).map(include_dir::File::contents);
+        }
+        let _ = rel;
+        None
     }
 
     /// The file for the URL path `path`.
     pub fn get(&self, path: &str) -> Result<Response, HttpError> {
         let not_found = || HttpError::new(404, "no such file");
         let rel = path.trim_start_matches('/');
+        if self.embedded {
+            if rel.split('/').any(|s| s == "." || s == ".." || s.starts_with('.')) {
+                return Err(not_found());
+            }
+            let bytes = self.built_in(rel).ok_or_else(not_found)?;
+            let name = if rel.is_empty() || rel.ends_with('/') { "index.html" } else { rel.rsplit('/').next().unwrap_or(rel) };
+            return Ok(Response::new(200, content_type(name), bytes.to_vec())
+                .with("Cache-Control", if hashed(name) { "public, max-age=31536000, immutable" } else { "no-cache" }));
+        }
         let mut file = self.root.clone();
         for s in rel.split('/').filter(|s| !s.is_empty()) {
             if s == "." || s == ".." || s.starts_with('.') || s.contains(['\\', ':']) {
@@ -55,7 +90,10 @@ impl Site {
     /// and starts the Teams pages. A `<base href="/">` goes in after `<head>` when the page has
     /// none, so the bundle's relative names load from `/` on nested routes.
     pub fn teams_index(&self) -> Result<Response, HttpError> {
-        let page = std::fs::read_to_string(self.root.join("index.html")).map_err(|_| HttpError::new(404, "no such file"))?;
+        let page = match self.built_in("index.html") {
+            Some(b) => String::from_utf8_lossy(b).into_owned(),
+            None => std::fs::read_to_string(self.root.join("index.html")).map_err(|_| HttpError::new(404, "no such file"))?,
+        };
         let page = if page.contains("<base") {
             page
         } else {

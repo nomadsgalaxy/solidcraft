@@ -1,0 +1,35 @@
+# SolidCraft Server behind your own reverse proxy (docs/solidcraft-server.md): plain HTTP on a
+# port only the proxy reaches; the proxy does TLS. Sign-in is serve's own (OIDC) here; with a
+# sign-in proxy of your own, use `auth = "proxy"` and its settings instead.
+#
+#   docker compose -f packaging/server/compose.proxy.yaml up -d --build
+#
+# Point the proxy at 127.0.0.1:8787 and pass the Host header through (Caddy: `reverse_proxy
+# 127.0.0.1:8787`). The redirect URL in server.toml is the proxy's https:// address, and
+# server.toml has no [acme] or [tls] here: the proxy does TLS.
+name: solidcraft-server
+services:
+  solidcraft:
+    image: solidcraft-server:latest
+    build:
+      context: ../..
+      dockerfile: packaging/server/Dockerfile
+    command: ["--config", "/etc/solidcraft/server.toml", "--dir", "/data", "--state", "/state", "--listen", "0.0.0.0:8443"]
+    ports:
+      - "127.0.0.1:8787:8443"
+    volumes:
+      - designs:/data
+      - state:/state
+      - ${SOLIDCRAFT_CONFIG:-../../apps/solidcraft-cli/server/server.toml}:/etc/solidcraft/server.toml:ro
+      - ./oidc-secret:/etc/solidcraft/oidc-secret:ro
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  designs:
+  state:
