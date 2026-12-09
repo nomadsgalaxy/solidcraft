@@ -33,21 +33,37 @@ Global roles (a user can hold several):
 | `auditor` | read the audit log, read every file (read-only reach on all of `--dir`), see every team. No writes. |
 | `admin` | everything |
 
-Team roles (a person can hold a different one in each team; Fusion's project Administrator, Editor
-and Viewer line up roughly as manager, creator/worker and viewer):
+Team roles (a person can hold a different one in each team). The full rule-by-rule comparison with
+Fusion's roles is in [teams-permissions.md](teams-permissions.md).
 
-| Role | Default abilities in the team |
+| Role | Default abilities in a new team |
 |---|---|
-| `manager` | `files.read`, `members.manage`, `projects.manage`, `shares.create`, `shares.approve`. Sees the team without being a working member. |
-| `creator` | `files.write`, `members.manage`, `projects.manage`, `shares.create`, `shares.approve`, `trash.purge` |
-| `worker` | `files.write`, `shares.create` |
-| `viewer` | `files.view`: the team's listings and `preview/`, never `files/` |
+| `manager` | `files.read`, `trash.purge`, `members.manage`, `projects.manage`, `settings.manage`, `owner.transfer`, `share.view`, `share.read`, `share.write`, `shares.approve`. Sees the team without being a working member. |
+| `creator` | `files.write`, `trash.purge`, `projects.manage`, `share.view` |
+| `worker` | `files.write`, `share.view` |
+| `viewer` | `files.view`: the team's listings, `thumbnail/` and `preview/`, never `files/`. Can't share. |
+
+The abilities, all of them (an unknown one is 400):
+
+| Ability | Lets the role |
+|---|---|
+| `files.view` | list the team's folders and see thumbnails and previews |
+| `files.read` | also open and download files |
+| `files.write` | also save, upload, rename, move and delete into the trash |
+| `trash.purge` | restore anyone's deletes from the team, and purge them |
+| `members.manage` | add, remove and change members (and give roles that manage) |
+| `projects.manage` | make projects and change their members and privacy |
+| `settings.manage` | change the team's settings, abilities and share policy |
+| `owner.transfer` | give an item to another owner |
+| `share.view`, `share.read`, `share.write` | share an item with people outside the team at most at that level |
+| `shares.approve` | see every share of the team, and approve, deny or revoke them |
 
 Each team keeps its own defaults (`GET/PATCH /teams/{team}`):
 - `default_role`: the role a new member gets when none is named (`worker`);
-- `abilities`: `{role: [ability, ...]}`, overriding the table above for that team. The abilities are
-  exactly the ones listed; an unknown one is 400. Files abilities: `files.write` > `files.read` >
-  `files.view`.
+- `abilities`: `{role: [ability, ...]}`, overriding the table above for that team.
+
+Only an item's owner (who first saved it, `owners`) or someone who can edit it may share it, and
+only up to their role's `share.*` level.
 
 A team can link a sign-in group (`link_group`, `link_role`): members of that group get that role,
 checked live on every request. When a stored role and a linked one both apply, each ability either
@@ -58,7 +74,7 @@ Reach for a request is built in this order, and write beats read beats view on o
 2. grants matching them or their groups;
 3. each team they're in, by their role's `files.*` ability in that team, minus the team's private
    projects for anyone not in that project;
-4. active explicit shares to them or to a team they're in (`read` or `view`); a pending, denied,
+4. active explicit shares to them or to a team they're in (`view`, `read` or `write`); a pending, denied,
    revoked or expired share gives nothing;
 5. global roles: `admin` writes everything, `auditor` reads everything.
 
@@ -133,7 +149,8 @@ JSON in and out. The same auth as the rest of serve. `{path}` is a path inside `
 
 | Call | Does |
 |---|---|
-| `GET /me` | `{id, name, emails, roles, state, home, teams: [{id, name, role}], reach: {write, read, view}, version}` |
+| `GET /me` | `{id, name, emails, roles, state, home, teams: [{id, name, role, can}], shared: [{team, path, can, by}], reach: {write, read, view}, version}` |
+| `GET /abilities` | every ability a team setting accepts: `[{name, meaning, defaults: {manager, creator, worker, viewer}}]` (the `defaults` are booleans), so a settings page never hard-codes the list |
 
 ### Files (existing calls, changed)
 
@@ -144,7 +161,11 @@ JSON in and out. The same auth as the rest of serve. `{path}` is a path inside `
 | `DELETE /files/{path}` | moves the file to the trash (was: unlink). 204. |
 | `DELETE /folder/{path}` | moves a folder to the trash. 204. |
 | `POST /files/{path}:move` `{"to": "new/path"}` | rename or move a file or folder. Both ends need write. 409 if `to` exists. Answers `{"path": to}`. |
-| `GET /preview/{path}` | the design's stored preview meshes (`{"meshes": [...]}`) for view, read or write reach; 404 when the design has none |
+| `GET /preview/{path}` | the design's stored preview meshes (`{"meshes": [...]}`) for view, read or write reach; 404 when the design has none, or the caller can't see it |
+| `GET /thumbnail/{path}` | the PNG picture stored in the design (`image/png`), for view, read or write reach; 404 the same way. Read from the file each time (it's a small entry in the container), so there's no cache to go stale. |
+| `GET /item/{path}` | `{path, kind, team, owner, can: {view, download, edit, move, delete, share_view, share_read, share_write, share_needs_approval, transfer_owner}}`: what the caller may do with this file or folder, from the same checks that enforce it. 404 for anything hidden. |
+| `GET /owners/{folder}` | `{path: owner}` for the items under a folder that the caller can see |
+| `PUT /owners/{path}` `{"user": "<id>"}` | transfer an item in a team to another active user. Answers `{path, owner}`. Who: `owner.transfer` in the item's team, or an admin. Errors: 400 for a path outside `teams/`, 403 without the ability (or a token without admin tools), 404 for a hidden team or an unknown or inactive user. Audited as `owner.transfer`. |
 
 ### Trash
 
@@ -162,7 +183,7 @@ Retention is `[settings] trash_days` (30).
 |---|---|---|
 | `GET /teams` | `[{id, name, role, others, members: n}]`, only teams you can see | everyone |
 | `POST /teams` `{id, name, others?}` | makes the team and `teams/<id>/` | admin |
-| `GET /teams/{team}` | `{id, name, others, share_policy, default_role, abilities, link_group, link_role, members: {user: role}, projects: {id: {name, private, members}}, role, version}` (`role`: yours) | who can see it |
+| `GET /teams/{team}` | `{id, name, others, share_policy, default_role, abilities, link_group, link_role, members: {user: role}, projects: {id: {name, private, members}}, role, effective_abilities, version}`. `role` is your highest stored or group-linked role; `effective_abilities` is everything you may do in the team (the union of your roles; admins get all). | who can see it |
 | `PATCH /teams/{team}` `{name?, others?, share_policy?, default_role?, abilities?, link_group?, link_role?}` | edit the team's settings | admin, `members.manage` |
 | `DELETE /teams/{team}` | only when `teams/<id>/` is empty; 409 otherwise | admin |
 | `PUT /teams/{team}/members/{user}` `{"role"?: "manager\|creator\|worker\|viewer"}` | add (the team's `default_role` when none is named) or change | admin, user-manager, `members.manage` |
@@ -170,15 +191,15 @@ Retention is `[settings] trash_days` (30).
 | `POST /teams/{team}/projects` `{id, name?, private?}` | makes `teams/<team>/<id>/` | `projects.manage`, admin |
 | `PATCH /teams/{team}/projects/{project}` `{name?, private?, members?}` | edit; `members` is `{user: role}` for people on this project only | same |
 | `GET /teams/{team}/shares?state=` | the Shares view: `[{id, path, to, can, by, time, expires, state, decided_by, decided_at}]`. Managers, creators and admins see all; anyone else only their own. | who can see the team |
-| `POST /teams/{team}/shares` `{"path", "to": "user:<id>\|team:<id>", "can": "read\|view", "expires"?}` | share a folder or file in the team. Answers `{id, state}`: `active`, or `pending` under the `approval` policy. | `shares.create` |
+| `POST /teams/{team}/shares` `{"path", "to": "user:<id>\|team:<id>", "can": "view\|read\|write", "expires"?}` | share a folder or file in the team. Answers `{id, state}`: `active`, or `pending` under the `approval` policy. A path outside `teams/<team>/` (as text or through a link) is 400; a hidden team in `to` is 404 like a missing one. | `share.<can>`, and the item's owner or an editor of it |
 | `POST /teams/{team}/shares/{id}:approve` / `:deny` | decide a pending share | `shares.approve`, admin |
 | `DELETE /teams/{team}/shares/{id}` | revoke; takes effect on the next request | `shares.approve`, admin, the share's maker |
 | `GET /shares/pending` | the approval queue: pending shares in every team where you have `shares.approve` (admins: all) | everyone (empty for most) |
 | `GET /teams/{team}/activity?since=` | the team's audit lines (shares, members, projects, trash) | who can see the team |
 
 Share policy is a team setting, `share_policy`:
-- `open`: a share by anyone with `shares.create` is active at once;
-- `approval` (the default): it's `pending` until someone with `shares.approve` approves it; their own
+- `open` (the default for a new team): a share by anyone allowed to make it is active at once;
+- `approval`: it's `pending` until someone with `shares.approve` approves it; their own
   shares are active at once;
 - `off`: no new shares (admins still can).
 
@@ -229,11 +250,21 @@ The first request from an unknown email:
 A disabled user's next request is 403 `disabled`, even with a valid proxy cookie; their tokens are
 already gone (401), and their MCP sessions answer 404.
 
+Rules that keep a user-manager from reaching files or admins:
+- nobody but an admin changes their own team role or global roles;
+- a role whose abilities include `members.manage`, `shares.approve` or `settings.manage` is given
+  only by someone with `members.manage` in that team (or an admin), also when creating or
+  approving a user with `teams`;
+- only an admin gives or takes `admin` or `auditor` (`auditor` reads every file);
+- only an admin edits, approves, disables or deletes a user who holds `admin`.
+
 ### Personal access tokens
 
 `POST /api/v1/tokens` takes `{"name", "admin_tools": false}`. A token resolves its user's roles live
 on every request. For team links to sign-in groups it uses the groups from the user's last browser
-sign-in. Only a token made with `admin_tools: true` can run the admin MCP tools below.
+sign-in. A token made without `admin_tools` is refused (403) on every call that changes or reads
+access, over REST and MCP alike: `/admin/*`, team create, update and delete, members, project
+members, share approval and denial, and owner transfer.
 
 ## MCP tools
 
@@ -244,9 +275,9 @@ both call the same function, and audit lines say `via: "mcp"`.
 |---|---|
 | `teams_whoami` | `GET /me` |
 | `teams_list`, `teams_get`, `teams_create`, `teams_update` | `GET /teams`, `GET /teams/{team}`, `POST /teams`, `PATCH /teams/{team}` |
-| `teams_set_member` `{team, user, role}`, `teams_remove_member` `{team, user}` | members (admin tools) |
-| `shares_list` `{team}`, `shares_create` `{team, path, to, can}`, `shares_approve`, `shares_deny`, `shares_revoke` `{team, id}`, `shares_pending` | shares (approve, deny: admin tools) |
+| `teams_set_member` `{team, user, role?}`, `teams_remove_member` `{team, user}` | members |
 | `files_move` `{from, to}` | `POST /files/{from}:move` |
+| `shares_list` `{team, state?}`, `shares_create` `{team, path, to, can, expires?}`, `shares_approve`, `shares_deny`, `shares_revoke` `{team, id}`, `shares_pending` | shares |
 | `trash_list`, `trash_restore` `{id}` | trash |
 | `users_list`, `users_get`, `users_create`, `users_update`, `users_approve`, `users_disable`, `users_enable`, `users_delete` | admin users (admin tools) |
 | `audit_query` `{actor?, target?, action?, since?}` | `GET /admin/audit` |
@@ -259,12 +290,13 @@ when there is one (`pending: ...`).
 `--state/audit.jsonl`, one line per change:
 
 ```json
-{"seq":1042,"time":"2026-12-08T11:05:12Z","actor":"anthony","via":"web","action":"user.disable",
+{"seq":1042,"time":1796731512,"actor":"anthony","via":"web","action":"user.disable",
  "target":"jdoe","before":{"state":"active"},"after":{"state":"disabled"},
  "effects":{"pats_revoked":2,"sessions_ended":1,"shares_revoked":0},"prev":"<sha256 of line 1041>"}
 ```
 
-`via` is `web`, `api`, `mcp`, `import` or `token`. `prev` is the SHA-256 of the previous line's
+`time` is seconds since 1970. `via` is `web`, `api`, `mcp`, `import` or `token`. Team changes carry
+`team`, which is how a team's activity is read. `prev` is the SHA-256 of the previous line's
 bytes (64 zeros for the first). `solidcraft-cli serve admin verify-audit --state DIR` and
 `GET /admin/audit/verify` walk the chain.
 
@@ -278,3 +310,14 @@ is only logged as a warning at start.
 
 Defaults written on import: auto-accept `prusa3d.com`, `prusa3d.cz`, `printedsolid.com`; mode
 `approve`; `default_others = "none"`; `trash_days = 30`.
+
+## Decided for phase 1
+
+- Fusion files (`.f3d`, `.f3z`) stay hidden: serve lists and serves only design and model files.
+- No email at all: no email notifications and no "we'll email you a link" exports. People download
+  from the page.
+- Sign-up: `prusa3d.com`, `prusa3d.cz` and `printedsolid.com` are active at once; everyone else waits
+  for approval.
+- At launch Anthony and Matt are both `admin` and `auditor` (set in the deployment's `access.toml`
+  seed, which isn't in this repo).
+- Visibility between teams is `none` by default; explicit shares are the only cross-team path.
