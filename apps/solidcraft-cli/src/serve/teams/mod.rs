@@ -253,12 +253,13 @@ impl Teams {
         Ok(id)
     }
 
-    /// A personal token's person: active, with the groups of their last browser sign-in.
+    /// A personal token's person: active, with the groups of their last browser sign-in (for
+    /// [`directory::GROUPS_TTL`] after it; then none, so a removed group can't linger).
     pub fn token_user(&self, id: &str) -> Result<Vec<String>, HttpError> {
         let d = self.dir.lock().map_err(|_| broken())?;
         let u = d.users.get(id).ok_or_else(|| HttpError::new(401, "that token's user no longer exists"))?;
         state_ok(u.state)?;
-        Ok(u.last_groups.clone())
+        Ok(d.groups_of(id, now()))
     }
 
     pub fn reach(&self, id: &str, groups: &[String]) -> Reach {
