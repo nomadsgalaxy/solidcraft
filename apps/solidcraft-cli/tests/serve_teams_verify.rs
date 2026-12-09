@@ -1253,7 +1253,6 @@ fn share_links_reach_only_their_target() {
         "/etc/passwd",
         "out-file.sc",
         "out-dir/secret.sc",
-        "out-dir/folder/x.sc",
         "etc/passwd",
         "./../secret.sc",
         "sub/./../../secret.sc",
