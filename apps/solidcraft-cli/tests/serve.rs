@@ -606,6 +606,29 @@ fn people_reach_their_own_folder_and_what_they_are_granted() {
     assert_eq!(std::fs::read(s.data.join("library/part.sc")).unwrap(), b"part");
     assert!(!s.data.join("library/new.sc").exists() && !s.data.join("mine.sc").exists());
 
+    // Groups sent as the header repeated, one line each, count as well as a comma list.
+    let repeated = request(
+        &s.addr,
+        "PUT",
+        "/api/v1/files/projects/shop/jig.sc",
+        &[
+            ("X-Serve-Proxy-Secret", PROXY_SECRET),
+            ("X-Forwarded-Email", "yan@example.com"),
+            ("X-Forwarded-Groups", "sop:all"),
+            ("X-Forwarded-Groups", "sop:shop"),
+        ],
+        b"jig 1",
+    );
+    assert_eq!(repeated.status, 200, "{}", String::from_utf8_lossy(&repeated.body));
+    // Two names: refused rather than guessed.
+    let two = request(
+        &s.addr,
+        "GET",
+        "/api/v1/info",
+        &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "ann@example.com"), ("X-Forwarded-Email", "boss@example.com")],
+        b"",
+    );
+    assert_eq!(two.status, 403);
     // A team from the provider's groups claim opens its project.
     let shop = |method: &str, path: &str, body: &[u8]| as_person(&s.addr, "zoe@example.com", "sop:shop, sop:all", method, path, body);
     assert_eq!(names(&shop("GET", "/api/v1/folder", b""), "folders"), ["library", "projects", "users"]);

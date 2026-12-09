@@ -114,11 +114,21 @@ impl Proxy {
             return Err(HttpError::new(403, "an identity header that didn't come from this server's proxy"));
         }
         let Some(named) = named else { return Ok(None) };
+        // One name only: two would leave it to chance which one is believed.
+        if head.headers.iter().filter(|(n, _)| *n == self.user_header).count() > 1 {
+            return Err(HttpError::new(403, "the proxy named more than one person"));
+        }
         let id = super::access::user_id(named).ok_or_else(|| HttpError::new(403, "the proxy named nobody this server can use as a user"))?;
+        // A proxy sends a list either comma-separated or as the header repeated (oauth2-proxy
+        // injects one line per group): every line counts.
         let groups = head
-            .header(&self.groups_header)
-            .map(|g| g.split(',').filter_map(super::access::group_name).take(MAX_GROUPS).collect())
-            .unwrap_or_default();
+            .headers
+            .iter()
+            .filter(|(n, _)| *n == self.groups_header)
+            .flat_map(|(_, g)| g.split(','))
+            .filter_map(super::access::group_name)
+            .take(MAX_GROUPS)
+            .collect();
         Ok(Some(Identity { id, source: Source::Proxy, groups }))
     }
 }
