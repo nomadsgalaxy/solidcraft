@@ -503,14 +503,14 @@ fn a_reverse_proxy_may_serve_it_under_several_names() {
             format!("GET /api/v1/folder HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\r\n", bearer());
         raw(addr, req.as_bytes()).status
     };
-    let names = ["https://solidcraft.prusausa", "https://cad.prusausa"];
+    let names = ["https://solidcraft.example.org", "https://cad.example.org"];
     let plain = start("proxy-host", &[]);
     for origin in names {
         let host = origin.trim_start_matches("https://");
         assert_eq!(get(&plain.addr, host, origin), 200, "Host passed on: {origin} is the server's own origin");
         assert_eq!(get(&plain.addr, &plain.addr, origin), 403, "Host rewritten: {origin} is another site without --allow-origin");
     }
-    let allowed = start("proxy-origin", &["--allow-origin", names[0], "--allow-origin", "https://cad.prusausa/"]);
+    let allowed = start("proxy-origin", &["--allow-origin", names[0], "--allow-origin", "https://cad.example.org/"]);
     for origin in names {
         assert_eq!(get(&allowed.addr, &allowed.addr, origin), 200, "{origin} allowed by --allow-origin");
     }
@@ -694,12 +694,12 @@ fn agents_use_personal_tokens_confined_like_their_person() {
 }
 
 const ALIAS_ACCESS: &str = r#"
-[users.matt]
-name = "Matt"
-emails = ["matt@printedsolid.com", "matt@prusa3d.com", "matt@prusa3d.cz"]
+[users.carol]
+name = "Carol"
+emails = ["carol@example.org", "carol@example.com", "carol@example.net"]
 
 [groups]
-shop = ["user:matt"]
+shop = ["user:carol"]
 
 [[grant]]
 path = "library"
@@ -715,44 +715,44 @@ can = "write"
 #[test]
 fn several_emails_sign_in_as_one_person() {
     let s = start_people("people-aliases", ALIAS_ACCESS, &[], |data| std::fs::create_dir_all(data.join("projects/shop")).unwrap());
-    let as_matt = |email: &str, method: &str, path: &str, body: &[u8]| as_person(&s.addr, email, "", method, path, body);
-    // Each alias, in any case, is user `matt` with one home and the same grants.
-    for email in ["matt@printedsolid.com", "Matt@Prusa3D.com", "MATT@prusa3d.cz"] {
-        let me = as_matt(email, "GET", "/api/v1/info", b"").json();
-        assert_eq!(me["user"]["id"], "matt", "{me}");
+    let as_carol = |email: &str, method: &str, path: &str, body: &[u8]| as_person(&s.addr, email, "", method, path, body);
+    // Each alias, in any case, is user `carol` with one home and the same grants.
+    for email in ["carol@example.org", "Carol@Example.com", "CAROL@example.net"] {
+        let me = as_carol(email, "GET", "/api/v1/info", b"").json();
+        assert_eq!(me["user"]["id"], "carol", "{me}");
         assert_eq!(me["user"]["email"], email.to_lowercase());
-        assert_eq!(me["user"]["name"], "Matt");
-        assert_eq!(me["user"]["home"], "users/matt");
-        assert_eq!(me["user"]["write"], json!(["users/matt", "projects/shop"]), "a group naming user:matt: {me}");
+        assert_eq!(me["user"]["name"], "Carol");
+        assert_eq!(me["user"]["home"], "users/carol");
+        assert_eq!(me["user"]["write"], json!(["users/carol", "projects/shop"]), "a group naming user:carol: {me}");
     }
-    assert_eq!(as_matt("matt@printedsolid.com", "PUT", "/api/v1/files/users/matt/a.sc", b"a").status, 200);
-    assert_eq!(as_matt("matt@prusa3d.cz", "GET", "/api/v1/files/users/matt/a.sc", b"").body, b"a");
-    assert_eq!(as_matt("matt@prusa3d.com", "PUT", "/api/v1/files/projects/shop/jig.sc", b"jig").status, 200);
+    assert_eq!(as_carol("carol@example.org", "PUT", "/api/v1/files/users/carol/a.sc", b"a").status, 200);
+    assert_eq!(as_carol("carol@example.net", "GET", "/api/v1/files/users/carol/a.sc", b"").body, b"a");
+    assert_eq!(as_carol("carol@example.com", "PUT", "/api/v1/files/projects/shop/jig.sc", b"jig").status, 200);
     let users: Vec<_> = std::fs::read_dir(s.data.join("users")).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(users, ["matt"], "one folder, not one per email");
+    assert_eq!(users, ["carol"], "one folder, not one per email");
     // An email listed nowhere is its own person, as before.
     let ann = as_person(&s.addr, "ann@example.com", "", "GET", "/api/v1/info", b"").json();
     assert_eq!((&ann["user"]["id"], &ann["user"]["home"]), (&json!("ann@example.com"), &json!("users/ann@example.com")));
     assert_eq!(as_person(&s.addr, "ann@example.com", "", "PUT", "/api/v1/files/projects/shop/x.sc", b"x").status, 403);
 
-    // A token made signed in with one email belongs to matt, so the others list and revoke it.
-    let made = as_matt("matt@prusa3d.com", "POST", "/api/v1/tokens", br#"{"name": "agent"}"#);
+    // A token made signed in with one email belongs to carol, so the others list and revoke it.
+    let made = as_carol("carol@example.com", "POST", "/api/v1/tokens", br#"{"name": "agent"}"#);
     assert_eq!(made.status, 201);
     let bearer = format!("Bearer {}", made.json()["token"].as_str().unwrap());
     let me = request(&s.addr, "GET", "/api/v1/info", &[("Authorization", &bearer)], b"").json();
-    assert_eq!((&me["user"]["id"], &me["user"]["home"]), (&json!("matt"), &json!("users/matt")), "{me}");
+    assert_eq!((&me["user"]["id"], &me["user"]["home"]), (&json!("carol"), &json!("users/carol")), "{me}");
     let session = initialize_as(&s.addr, &bearer);
     let tools = mcp_as(&s.addr, &bearer, Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     assert_eq!(tools.status, 200);
-    let listed = as_matt("matt@printedsolid.com", "GET", "/api/v1/tokens", b"").json();
+    let listed = as_carol("carol@example.org", "GET", "/api/v1/tokens", b"").json();
     let id = listed["tokens"][0]["id"].as_str().unwrap().to_string();
-    assert_eq!(as_matt("matt@prusa3d.cz", "DELETE", &format!("/api/v1/tokens/{id}"), b"").status, 204);
+    assert_eq!(as_carol("carol@example.net", "DELETE", &format!("/api/v1/tokens/{id}"), b"").status, 204);
 
     // The audit log names the person and the email they signed in with.
     let log = std::fs::read_to_string(s.data.parent().unwrap().join("state/audit.log")).unwrap();
     let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
-    assert_eq!((&first["user"], &first["email"], &first["method"]), (&json!("matt"), &json!("matt@printedsolid.com"), &json!("PUT")), "{log}");
-    assert_eq!(first["path"], "/api/v1/files/users/matt/a.sc");
+    assert_eq!((&first["user"], &first["email"], &first["method"]), (&json!("carol"), &json!("carol@example.org"), &json!("PUT")), "{log}");
+    assert_eq!(first["path"], "/api/v1/files/users/carol/a.sc");
     assert!(log.contains(r#""email":"ann@example.com""#) && log.contains(r#""status":403"#), "refusals are logged too: {log}");
 }
 

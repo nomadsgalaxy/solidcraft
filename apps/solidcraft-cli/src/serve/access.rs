@@ -8,14 +8,14 @@
 //! an email listed nowhere is its own person, `users/<email>/`.
 //!
 //! ```toml
-//! admins = ["user:anthony", "group:cad:admins"]
+//! admins = ["user:alice", "group:cad:admins"]
 //!
-//! [users.anthony]
-//! name = "Anthony"
-//! emails = ["anthony@example.com", "anthony@example.cz"]
+//! [users.alice]
+//! name = "Alice"
+//! emails = ["alice@example.com", "alice@example.cz"]
 //!
 //! [groups]
-//! library-editors = ["user:anthony", "ann@example.com"]
+//! library-editors = ["user:alice", "ann@example.com"]
 //!
 //! [[grant]]
 //! path = "library"
@@ -317,34 +317,34 @@ can = "write"
     fn several_emails_are_one_person() {
         let access = Access::parse(
             r#"
-admins = ["user:anthony"]
-[users.matt]
-name = "Matt"
-emails = ["matt@printedsolid.com", "Matt@Prusa3d.com"]
-[users.anthony]
-emails = ["anthony@prusa3d.cz"]
+admins = ["user:alice"]
+[users.carol]
+name = "Carol"
+emails = ["carol@example.org", "Carol@Example.com"]
+[users.alice]
+emails = ["alice@example.net"]
 [groups]
-shop = ["user:matt"]
+shop = ["user:carol"]
 [[grant]]
 path = "projects/shop"
 who = ["group:shop"]
 can = "write"
 [[grant]]
 path = "library"
-who = ["matt@printedsolid.com"]
+who = ["carol@example.org"]
 can = "read"
 "#,
         )
         .unwrap();
         // Any alias, in any case, is the same person with the same folders.
-        assert_eq!(access.resolve("matt@prusa3d.com"), "matt");
-        assert_eq!(access.resolve(&user_id("MATT@PrintedSolid.com").unwrap()), "matt");
-        let matt = access.reach(&access.resolve("matt@prusa3d.com"), &[]);
-        assert_eq!(matt.write, ["users/matt", "projects/shop"], "a group naming user:matt");
-        assert_eq!(matt.read, ["library"], "a grant naming one alias reaches the person");
-        assert_eq!(access.reach(&access.resolve("matt@printedsolid.com"), &[]), matt);
-        assert_eq!(access.name("matt"), Some("Matt"));
-        assert!(access.reach(&access.resolve("anthony@prusa3d.cz"), &[]).admin);
+        assert_eq!(access.resolve("carol@example.com"), "carol");
+        assert_eq!(access.resolve(&user_id("CAROL@Example.org").unwrap()), "carol");
+        let carol = access.reach(&access.resolve("carol@example.com"), &[]);
+        assert_eq!(carol.write, ["users/carol", "projects/shop"], "a group naming user:carol");
+        assert_eq!(carol.read, ["library"], "a grant naming one alias reaches the person");
+        assert_eq!(access.reach(&access.resolve("carol@example.org"), &[]), carol);
+        assert_eq!(access.name("carol"), Some("Carol"));
+        assert!(access.reach(&access.resolve("alice@example.net"), &[]).admin);
         // An email listed nowhere is its own person, as before.
         assert_eq!(access.resolve("ann@example.com"), "ann@example.com");
         assert_eq!(access.reach("ann@example.com", &[]).home, "users/ann@example.com");
