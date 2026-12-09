@@ -15,7 +15,8 @@ const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
 #[derive(Clone)]
 struct App {
     root: Element,
-    page: Page,
+    /// The page shown; links inside Teams change it without reloading the app.
+    page: Rc<RefCell<Page>>,
     version: Rc<Cell<Option<u64>>>,
     busy: Rc<Cell<bool>>,
     confirmation: Rc<RefCell<Option<Confirmation>>>,
@@ -67,7 +68,7 @@ pub fn start() -> bool {
     let _ = body.append_child(&root);
     let app = App {
         root,
-        page: Page::parse(&path, &window.location().search().unwrap_or_default()),
+        page: Rc::new(RefCell::new(Page::parse(&path, &window.location().search().unwrap_or_default()))),
         version: Rc::new(Cell::new(None)),
         busy: Rc::new(Cell::new(false)),
         confirmation: Rc::new(RefCell::new(None)),
@@ -82,6 +83,36 @@ pub fn start() -> bool {
 }
 
 impl App {
+    fn page(&self) -> Page {
+        self.page.borrow().clone()
+    }
+    /// Shows another Teams page without reloading: a reload compiles the whole CAD app again,
+    /// which takes seconds. `push` adds it to the history; without, it follows the address bar.
+    fn go(&self, href: &str, push: bool) {
+        let Some(window) = web_sys::window() else { return };
+        if push && window.history().and_then(|h| h.push_state_with_url(&JsValue::NULL, "", Some(href))).is_err() {
+            let _ = window.location().assign(href);
+            return;
+        }
+        let location = window.location();
+        let page = Page::parse(&location.pathname().unwrap_or_default(), &location.search().unwrap_or_default());
+        // Back or forward to a spot on the same page (the skip link's `#page-title`): nothing to load.
+        if !push && page == self.page() {
+            return;
+        }
+        *self.page.borrow_mut() = page;
+        window.scroll_to_with_x_and_y(0.0, 0.0);
+        let app = self.clone();
+        spawn_local(async move {
+            if let Err(e) = app.load().await {
+                app.failure(&e);
+            }
+        });
+    }
+    fn navigate(&self, href: &str) -> Result<(), String> {
+        self.go(href, true);
+        Ok(())
+    }
     fn message(&self, message: &str, error: bool) {
         if let Some(el) = document().and_then(|d| d.get_element_by_id("message")) {
             el.set_text_content(Some(message));
@@ -96,62 +127,67 @@ impl App {
         self.message(error, true);
     }
     async fn load(&self) -> Result<(), String> {
+        let shown = self.page();
         let me = request("GET", "/me", None, None).await?;
         self.version.set(me["version"].as_u64());
-        let endpoint = self.page.endpoint();
+        let endpoint = self.page().endpoint();
         let mut data = request("GET", &endpoint, None, None).await?;
-        if self.page.area == "item" {
+        if self.page().area == "item" {
             let area = match data.get("kind").and_then(Value::as_str) {
                 Some("file") => "file",
                 Some("folder") => "folder",
                 _ => return Err(solidcraft_ui_egui::tr!("teams.the_server_returned_an_invalid_item_kind").into()),
             };
             let mut query = url::form_urlencoded::Serializer::new(String::new());
-            query.append_pair("path", &self.page.path);
+            query.append_pair("path", &self.page().path);
             return web_sys::window()
                 .ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?
                 .location()
                 .replace(&format!("/teams/{area}?{}", query.finish()))
                 .map_err(js_error);
         }
-        if self.page.area == "file" {
+        if self.page().area == "file" {
             let mut item = data;
             if !item.is_object() {
                 return Err(solidcraft_ui_egui::tr!("teams.the_server_returned_invalid_item_metadata").into());
             }
             if item["can"]["delete"].as_bool() == Some(true) {
-                set_field(&mut item, "etag", serde_json::json!(file_etag(&self.page.path).await?))?;
+                set_field(&mut item, "etag", serde_json::json!(file_etag(&self.page().path).await?))?;
             }
             data = serde_json::json!({"item":item});
-        } else if self.page.area == "folder" && !self.page.path.is_empty() {
-            let item = request("GET", &format!("/item/{}", path_url(&self.page.path)), None, None).await?;
+        } else if self.page().area == "folder" && !self.page().path.is_empty() {
+            let item = request("GET", &format!("/item/{}", path_url(&self.page().path)), None, None).await?;
             if !item.is_object() {
                 return Err(solidcraft_ui_egui::tr!("teams.the_server_returned_invalid_item_metadata").into());
             }
             set_field(&mut data, "item", item)?;
             if !super::text(&data["item"], "team").is_empty() {
-                let owners = request("GET", &format!("/owners/{}", path_url(&self.page.path)), None, None).await?;
+                let owners = request("GET", &format!("/owners/{}", path_url(&self.page().path)), None, None).await?;
                 set_field(&mut data, "owners", owners)?;
             }
-        } else if matches!(self.page.area.as_str(), "settings" | "permissions" | "members") {
+        } else if matches!(self.page().area.as_str(), "settings" | "permissions" | "members") {
             let catalog = request("GET", "/abilities", None, None).await?;
             set_field(&mut data, "ability_catalog", catalog)?;
         }
-        if self.page.area == "admin/user" || self.page.area == "admin/users" {
+        if self.page().area == "admin/user" || self.page().area == "admin/users" {
             let teams = request("GET", "/teams", None, None).await?;
             let catalog = request("GET", "/abilities", None, None).await?;
             set_field(&mut data, "assignment_teams", teams)?;
             set_field(&mut data, "ability_catalog", catalog)?;
         }
-        let team = if self.page.team.is_empty() {
+        let team = if self.page().team.is_empty() {
             Value::Null
-        } else if matches!(self.page.area.as_str(), "team" | "settings" | "members" | "permissions") {
+        } else if matches!(self.page().area.as_str(), "team" | "settings" | "members" | "permissions") {
             data.clone()
         } else {
-            request("GET", &format!("/teams/{}", segment(&self.page.team)), None, None).await?
+            request("GET", &format!("/teams/{}", segment(&self.page().team)), None, None).await?
         };
         self.version.set(data["version"].as_u64().or(team["version"].as_u64()).or(self.version.get()));
-        self.root.set_inner_html(&render(&self.page, &me, &data, &team));
+        // Another page was opened while this one loaded: that one shows instead.
+        if self.page() != shown {
+            return Ok(());
+        }
+        self.root.set_inner_html(&render(&shown, &me, &data, &team));
         if let Some(heading) = document().and_then(|d| d.get_element_by_id("page-title")).and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
             let _ = heading.focus();
         }
@@ -181,6 +217,17 @@ impl App {
         let app = self.clone();
         let click = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
             let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
+            if let Some(link) = target.closest("a[href^='/teams']").ok().flatten() {
+                // A new tab, a window or a download stays the browser's.
+                let plain = event
+                    .dyn_ref::<web_sys::MouseEvent>()
+                    .is_none_or(|m| m.button() == 0 && !(m.ctrl_key() || m.meta_key() || m.shift_key() || m.alt_key()));
+                if plain && !link.has_attribute("target") && !link.has_attribute("download") {
+                    event.prevent_default();
+                    app.go(&link.get_attribute("href").unwrap_or_default(), true);
+                }
+                return;
+            }
             if target.closest("[data-cancel-confirm]").ok().flatten().is_some() {
                 app.cancel_confirmation();
                 return;
@@ -286,6 +333,12 @@ impl App {
         });
         let _ = self.root.add_event_listener_with_callback("click", click.as_ref().unchecked_ref());
         click.forget();
+        let app = self.clone();
+        let history = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| app.go("", false));
+        if let Some(window) = web_sys::window() {
+            let _ = window.add_event_listener_with_callback("popstate", history.as_ref().unchecked_ref());
+        }
+        history.forget();
         let app = self.clone();
         let change = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
             let Some(select) = event.target().and_then(|t| t.dyn_into::<HtmlSelectElement>().ok()) else { return };
@@ -553,7 +606,7 @@ impl App {
             if folder.is_empty() || folder.contains(['/', '\\']) || folder == "." || folder == ".." {
                 return Err(solidcraft_ui_egui::tr!("teams.enter_one_folder_name").into());
             }
-            endpoint = endpoint.replace("{folder}", &path_url(&crate::server::join(&self.page.path, &folder)));
+            endpoint = endpoint.replace("{folder}", &path_url(&crate::server::join(&self.page().path, &folder)));
         }
         if method == "DELETE" && !value("_home").is_empty() {
             let home = if value("_home") == "transfer" { format!("transfer:{}", value("_transfer")) } else { value("_home") };
@@ -605,13 +658,13 @@ impl App {
             return Ok(());
         }
         if method == "DELETE" && endpoint.starts_with("/admin/users/") {
-            return navigate("/teams/admin/users");
+            return self.navigate("/teams/admin/users");
         }
         if endpoint.ends_with(":approve")
             && let Some(id) = response.get("id").and_then(Value::as_str)
-            && id != self.page.user.as_str()
+            && id != self.page().user.as_str()
         {
-            return navigate(&format!("/teams/admin/user?user={}", segment(id)));
+            return self.navigate(&format!("/teams/admin/user?user={}", segment(id)));
         }
         if method == "POST" && endpoint.starts_with("/files/") && endpoint.ends_with(":move") {
             let path = response
@@ -620,10 +673,10 @@ impl App {
                 .ok_or(solidcraft_ui_egui::tr!("teams.the_server_did_not_return_the_moved_item_s_path"))?;
             let mut query = url::form_urlencoded::Serializer::new(String::new());
             query.append_pair("path", path);
-            if !self.page.team.is_empty() && path.starts_with(&format!("teams/{}/", self.page.team)) {
-                query.append_pair("team", &self.page.team);
+            if !self.page().team.is_empty() && path.starts_with(&format!("teams/{}/", self.page().team)) {
+                query.append_pair("team", &self.page().team);
             }
-            return navigate(&format!("/teams/{}?{}", if self.page.area == "file" { "file" } else { "folder" }, query.finish()));
+            return self.navigate(&format!("/teams/{}?{}", if self.page().area == "file" { "file" } else { "folder" }, query.finish()));
         }
         self.load().await?;
         self.show_result(&response, solidcraft_ui_egui::tr!("teams.saved"));
@@ -706,22 +759,22 @@ impl App {
                 }
             }
             Ok(_) if endpoint.starts_with("/admin/users/") && endpoint.ends_with(":reject") => {
-                if let Err(error) = navigate("/teams/admin/users") {
+                if let Err(error) = self.navigate("/teams/admin/users") {
                     self.failure(&error);
                 }
             }
             Ok(_) if method == "DELETE" && (endpoint.starts_with("/files/") || endpoint.starts_with("/folder/")) => {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
-                query.append_pair("path", &crate::server::parent(&self.page.path));
-                if !self.page.team.is_empty() {
-                    query.append_pair("team", &self.page.team);
+                query.append_pair("path", &crate::server::parent(&self.page().path));
+                if !self.page().team.is_empty() {
+                    query.append_pair("team", &self.page().team);
                 }
-                if let Err(error) = navigate(&format!("/teams/folder?{}", query.finish())) {
+                if let Err(error) = self.navigate(&format!("/teams/folder?{}", query.finish())) {
                     self.failure(&error);
                 }
             }
-            Ok(_) if method == "DELETE" && endpoint == format!("/teams/{}", segment(&self.page.team)) => {
-                if let Err(error) = navigate("/teams") {
+            Ok(_) if method == "DELETE" && endpoint == format!("/teams/{}", segment(&self.page().team)) => {
+                if let Err(error) = self.navigate("/teams") {
                     self.failure(&error);
                 }
             }
@@ -764,7 +817,7 @@ impl App {
             if file.name().contains(['/', '\\']) || file.name().starts_with('.') {
                 return Err(solidcraft_ui_egui::tr!("teams.file_names_must_not_start_with_a_dot_or_contain_path_separators").into());
             }
-            let rel = crate::server::join(&self.page.path, &file.name());
+            let rel = crate::server::join(&self.page().path, &file.name());
             let endpoint = format!("/api/v1/files/{}", path_url(&rel));
             // Creation requires absence: another person's concurrent upload is preserved too.
             let init = web_sys::RequestInit::new();
@@ -803,10 +856,6 @@ impl App {
         self.message(&solidcraft_ui_egui::tr!("teams.uploaded_files", count = &done.to_string()), false);
         Ok(())
     }
-}
-
-fn navigate(path: &str) -> Result<(), String> {
-    web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?.location().assign(path).map_err(js_error)
 }
 
 fn set_field(value: &mut Value, key: &str, field: Value) -> Result<(), String> {

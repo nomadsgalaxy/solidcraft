@@ -343,3 +343,25 @@ fn sign_in_group_roles_use_structured_controls_and_keep_the_single_role_contract
     assert!(!html.contains("name=\"group_roles\""));
     assert!(html.contains("&quot;group_roles&quot;:{}"));
 }
+
+#[test]
+fn admin_links_sit_in_the_side_navigation_and_grants_show_on_the_teams_page() {
+    let side = |html: &str| html.split("<div class=\"layout\">").nth(1).unwrap_or("").split("<main>").next().unwrap_or("").to_string();
+    let mut admin = me();
+    admin["reach"] = json!({"write":[""],"read":[],"view":[]});
+    let html = render(&Page::parse("/teams/admin/users", ""), &admin, &json!([]), &Value::Null);
+    let nav = side(&html);
+    assert!(nav.contains("Administration") && nav.contains("/teams/admin/users?") && nav.contains("/teams/admin/audit?"), "{nav}");
+    assert!(nav.contains("aria-current=\"page\" href=\"/teams/admin/users?"), "the open admin page is marked: {nav}");
+    let home = render(&Page::parse("/teams", ""), &admin, &json!([]), &Value::Null);
+    assert!(home.contains("Folder grants") && home.contains("/teams/folder?team=&amp;path=\""), "the whole tree for an admin: {home}");
+
+    let mut member = me();
+    member["roles"] = json!([]);
+    member["reach"] = json!({"write":["fusion-originals","solidcraft","users/alice","teams/fixtures"],"read":[],"view":[]});
+    let html = render(&Page::parse("/teams", ""), &member, &json!([]), &Value::Null);
+    assert!(!side(&html).contains("Administration"));
+    assert!(html.contains("path=fusion-originals") && html.contains("path=solidcraft\""), "{html}");
+    let main = html.split("<main>").nth(1).unwrap_or("");
+    assert!(!main.contains("path=users%2Falice\"") && !main.contains("path=teams%2Ffixtures\""), "home and team folders have their own links");
+}

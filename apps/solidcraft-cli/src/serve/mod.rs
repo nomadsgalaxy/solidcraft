@@ -743,6 +743,10 @@ fn teams_answer(
     // Folders seen only (viewers, view shares) list too.
     if (rest == "folder" || rest.starts_with("folder/")) && (method == "GET" || method == "HEAD") {
         let rel = rest.strip_prefix("folder").unwrap_or("").trim_start_matches('/');
+        // Someone who hasn't saved anything yet has no folder on disk: theirs lists empty, not 404.
+        if !rel.is_empty() && rel == c.reach.home {
+            let _ = std::fs::create_dir_all(config.store.root().join(rel));
+        }
         return Some(config.store.folder(&c.reach.list_scope(config.store.root(), &c.scope), rel));
     }
     if let Some(rel) = rest.strip_prefix("files/") {

@@ -248,6 +248,17 @@ async function launchOrKept(event) {
   return page;
 }
 
+/**
+ * Any other page of the site (a SolidCraft server's `/teams` pages, which it answers with the
+ * app's `index.html`): from the network, and so are its files. Recorded before it is answered,
+ * so its files don't fail as those of a page whose build isn't known.
+ */
+async function otherPage(event) {
+  const page = await fetch(event.request);
+  await started(event.resultingClientId, NETWORK).catch(() => {});
+  return page;
+}
+
 /** A page's files (and its workers') come from the build it started, else the network. */
 async function asset(event) {
   const build = await startedBy(event.clientId).catch(() => null);
@@ -280,5 +291,5 @@ self.addEventListener("fetch", (event) => {
   if (new URL(request.url).pathname.startsWith(`${PATH}api/`)) return;
   const path = request.url.split(/[?#]/)[0];
   const start = request.mode === "navigate" && (path === url("") || path === url("index.html"));
-  event.respondWith(start ? launchOrKept(event) : asset(event));
+  event.respondWith(start ? launchOrKept(event) : request.mode === "navigate" ? otherPage(event) : asset(event));
 });
