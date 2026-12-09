@@ -4,6 +4,9 @@
 //! but the app's files and `/api/v1/health` needs the token; every file call is confined to the
 //! data folder. Plain HTTP on loopback by default: TLS is the reverse proxy's.
 
+// Without Teams, the helpers only it calls (token and session revocation, query strings) sit unused.
+#![cfg_attr(not(feature = "teams"), allow(dead_code))]
+
 mod access;
 mod auth;
 mod files;
