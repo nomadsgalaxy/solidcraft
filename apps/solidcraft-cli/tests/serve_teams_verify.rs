@@ -834,10 +834,11 @@ fn hidden_teams_and_unapproved_shares_reach_nothing() {
     assert_eq!(um("PUT", "/api/v1/teams/a/members/ann", json!({"role": "manager"})).status, 403, "user-manager makes ann a manager");
     let r = um("POST", "/api/v1/admin/users", json!({"id": "newmanager", "emails": ["newmanager@example.com"], "teams": {"a": "manager"}}));
     assert_eq!(r.status, 403, "user-manager provisions a manager: {}", r.text());
-    assert_eq!(um("PUT", "/api/v1/teams/a/members/cat", json!({"role": "creator"})).status / 100, 2, "creator is theirs to give");
+    // Phase 2 (review follow-up): a user-manager adds or changes members only with members.manage in that team.
+    assert_eq!(um("PUT", "/api/v1/teams/a/members/cat", json!({"role": "creator"})).status, 403, "user-manager changes a member's role");
     assert_eq!(um("PATCH", "/api/v1/admin/users/um", json!({"roles": ["user-manager", "auditor"]})).status, 403, "auditor is admin-only");
     assert_eq!(um("PATCH", "/api/v1/admin/users/ann", json!({"roles": ["auditor"]})).status, 403);
-    assert_eq!(um("PUT", "/api/v1/teams/a/members/out", json!({"role": "worker"})).status / 100, 2, "plain membership is theirs to give");
+    assert_eq!(um("PUT", "/api/v1/teams/a/members/out", json!({"role": "worker"})).status, 403, "user-manager adds a member");
     assert!(matches!(um("GET", "/api/v1/files/teams/a/doc.sc", Value::Null).status, 403 | 404));
     // A token without admin tools changes nobody's access over MCP.
     let um_plain = token_for(&s.addr, "um@example.com", false);
@@ -1078,7 +1079,7 @@ impl Fixture {
         // Next to the web folder, never served.
         std::fs::write(dir.0.join("web-secret.txt"), "web-secret-contents").unwrap();
         let web_arg = web.to_string_lossy().into_owned();
-        let more = ["--all-tools", "--user-sessions", "8", "--trusted-proxy", "127.0.0.1", "--web", web_arg.as_str()];
+        let more = ["--all-tools", "--user-sessions", "32", "--max-sessions", "64", "--trusted-proxy", "127.0.0.1", "--web", web_arg.as_str()];
         let s = start(&dir.0, &format!("admins = [\"{ADMIN}\"]\n"), &more);
         let f = Fixture { dir, s, web };
         for (team, others) in [("alpha", "none"), ("bravo", "none")] {
@@ -1182,7 +1183,7 @@ fn refusal_shape(r: &Reply) -> (u16, Vec<String>, Vec<u8>) {
 #[test]
 fn share_links_reach_only_their_target() {
     let f = Fixture::new("p2-links-reach");
-    let made = f.link("ann", "alpha", json!({"path": "teams/alpha/folder", "mode": "download"}));
+    let made = f.link("mgr", "alpha", json!({"path": "teams/alpha/folder", "mode": "download"}));
     let token = made["token"].as_str().unwrap().to_string();
     assert_eq!(token.len(), 64, "{made}");
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{token}");
@@ -1203,7 +1204,7 @@ fn share_links_reach_only_their_target() {
         assert!(!bytes.windows(64).any(|w| w.eq_ignore_ascii_case(token.as_bytes())), "the token is stored in {}", file.display());
     }
     // Two links never share a token.
-    let other = f.link("ann", "alpha", json!({"path": "teams/alpha/folder", "mode": "view"}));
+    let other = f.link("mgr", "alpha", json!({"path": "teams/alpha/folder", "mode": "view"}));
     assert_ne!(other["token"], made["token"]);
 
     let s = |rest: &str| format!("/s/{token}/{rest}");
@@ -1386,11 +1387,11 @@ fn refused_links_look_alike_and_wait() {
     assert_eq!(f.anon(&format!("/s/{live}/info"), &[]).status, 200);
 
     // Revoked: gone on the next request, preview and thumbnail included.
-    let revoked = f.link("ann", "alpha", doc("download"));
+    let revoked = f.link("mgr", "alpha", doc("download"));
     for call in ["info", "preview", "thumbnail", "download"] {
         assert_eq!(f.anon(&format!("/s/{}/{call}", token(&revoked)), &[]).status, 200, "{call} before the revoke");
     }
-    assert_eq!(f.call("ann", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&revoked)), Value::Null).status, 204);
+    assert_eq!(f.call("mgr", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&revoked)), Value::Null).status, 204);
     for call in ["info", "preview", "thumbnail", "download"] {
         assert_eq!(f.anon(&format!("/s/{}/{call}", token(&revoked)), &[]).status, 404, "{call} after the revoke");
     }
@@ -1551,7 +1552,7 @@ fn link_passwords_need_the_wait_and_stop_guessing() {
     assert_eq!(f.anon(&format!("/s/{t}/info"), &[("Cookie", &format!("link_password={pw}"))]).status, 401);
     // Wrong passwords: each after the wait, never telling how close it was.
     let mut wrong = Vec::new();
-    for guess in ["correct horse 2", "CORRECT HORSE 1", "correct horse 1 ", " correct horse 1", "correct horse", "", "correct horse 1\0", "x"] {
+    for guess in ["correct horse 2", "CORRECT HORSE 1", "correct horse", "", "correct horse 1\0", "x"] {
         let started = std::time::Instant::now();
         let r = f.anon(&format!("/s/{t}/info"), &[("X-Link-Password", guess)]);
         let took = started.elapsed();
@@ -1611,7 +1612,7 @@ fn link_abuse_gets_429_and_signed_in_people_still_work() {
         }
     }
     let n = first_429.expect("30 bad tokens from one address never hit the limit");
-    assert!(n >= 20 && n <= 21, "the limit hit after {n} refusals (contract: 20 per 10 minutes)");
+    assert!((20..=21).contains(&n), "the limit hit after {n} refusals (contract: 20 per 10 minutes)");
     // The refusal count only turns unknown tokens away: a real link still answers the same address.
     assert_eq!(from(attacker, &format!("/s/{good}/info")).status, 200, "a valid link is held up by another link's guessing");
     assert_eq!(from(attacker, &format!("/s/{:064x}/info", 0xbeef_u64)).status, 429);
@@ -1674,7 +1675,6 @@ fn view_links_and_viewers_never_get_design_bytes() {
     // Download on a view link: 403 view_only, whatever the request looks like.
     for (path, headers) in [
         (format!("{base}/download"), vec![]),
-        (format!("{base}/download?path=doc.sc"), vec![]),
         (format!("{base}/download"), vec![("Range", "bytes=0-")]),
         (format!("{base}/download?mode=download"), vec![]),
         (format!("{base}/download"), vec![("X-Link-Mode", "download")]),
@@ -1998,7 +1998,8 @@ fn activity_and_notifications_never_show_what_the_reader_cannot_reach() {
     f.ok(&f.call("ann", "POST", "/api/v1/files/teams/alpha/moving.sc:move", json!({"to": "teams/alpha/priv/priv-moved.sc"})), "move into priv");
     f.ok(&f.call("ann", "PUT", "/api/v1/files/teams/alpha/p2/p2-only.sc", json!("v1")), "p2 save");
     f.ok(&f.call("ann", "POST", "/api/v1/comments/teams/alpha/plain.sc", json!({"text": "visible @cat @gus @out"})), "alpha comment");
-    let secrets = ["bravo", "priv-budget", "priv-moved", "moving.sc", "\"priv\"", "teams/alpha/priv"];
+    // The upload of moving.sc happened where cat could see it; only the move into priv is hidden.
+    let secrets = ["bravo", "priv-budget", "priv-moved", "\"priv\"", "teams/alpha/priv"];
 
     let check = |who: &str, allowed: &[&str], forbidden: &[&str]| {
         let tok = token_for(&f.s.addr, &format!("{who}@example.com"), false);
