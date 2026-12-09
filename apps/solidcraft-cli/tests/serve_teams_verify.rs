@@ -2194,3 +2194,28 @@ fn effective_roles_name_their_sources() {
     assert_eq!(r.status, 403, "user-manager provisions a member: {}", r.text());
     f.s.assert_alive("effective roles");
 }
+
+#[test]
+fn links_stop_when_their_target_leaves_the_makers_reach() {
+    let f = Fixture::new("p2-links-reach-lost");
+    let info = |t: &str| f.anon(&format!("/s/{t}/info"), &[]).status;
+    let token = |v: Value| v["token"].as_str().unwrap().to_string();
+    // wkr links a file; ann moves it into the private project wkr isn't in.
+    let moved = token(f.link("wkr", "alpha", json!({"path": "teams/alpha/plain.sc", "mode": "view"})));
+    assert_eq!(info(&moved), 200);
+    f.ok(&f.call("ann", "POST", "/api/v1/files/teams/alpha/plain.sc:move", json!({"to": "teams/alpha/priv/plain.sc"})), "move into priv");
+    assert_eq!(info(&moved), 404, "a link follows its file into a private project its maker isn't in");
+    assert_eq!(f.anon(&format!("/s/{moved}/preview"), &[]).status, 404);
+    // ann links a file in priv; taken off priv, the link stops; put back, it works again.
+    let inside = token(f.link("ann", "alpha", json!({"path": "teams/alpha/priv/z-secret.sc", "mode": "view"})));
+    assert_eq!(info(&inside), 200);
+    f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {}})), "ann off priv");
+    assert_eq!(info(&inside), 404, "a link outlives its maker's reach to the private project");
+    f.ok(&f.call("boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {"ann": "worker"}})), "ann back on priv");
+    assert_eq!(info(&inside), 200, "restoring the reach restores the link");
+    // A file moved out of the team, into another team: the link stops.
+    let left = token(f.link("ann", "alpha", json!({"path": "teams/alpha/secret.sc", "mode": "view"})));
+    f.ok(&f.call("boss", "POST", "/api/v1/files/teams/alpha/secret.sc:move", json!({"to": "teams/bravo/secret.sc"})), "move to bravo");
+    assert_eq!(info(&left), 404, "a link follows its file into another team");
+    f.s.assert_alive("links losing reach");
+}
