@@ -1,9 +1,10 @@
-# SolidCraft Teams: the API (phase 1)
+# SolidCraft Teams: the API (phases 1 and 2)
 
 This is the contract between `solidcraft-cli serve --teams` and its clients: the Teams pages in the
-web app, agents over MCP, and the tests. It covers phase 1: users, teams, browse, trash, rename and
-move, and the audit log. Comments, share links (`/s/<token>`), version history and reservations come
-in later phases and aren't here yet.
+web app, agents over MCP, and the tests. Phase 1 covers users, teams, browse, trash, rename and
+move, and the audit log. Phase 2 ([below](#phase-2-collaboration)) adds comments, share links
+(`/s/<token>`), the meshes-only viewer, activity and notifications, guests and where a member's
+role comes from. Version history, milestones and reservations come in phase 3 and aren't here yet.
 
 Teams is a cargo feature of `solidcraft-cli` (`teams`, on by default) and a runtime switch. It's on
 with `--auth proxy` unless `--no-teams` is given. With `--auth token` there's one person, so `/teams`
@@ -328,3 +329,263 @@ Defaults written on import: no auto-accept domains; mode
 - The real admins, domains and users come from the deployment's own `access.toml` seed and
   settings, which aren't in this repo.
 - Visibility between teams is `none` by default; explicit shares are the only cross-team path.
+
+# Phase 2: collaboration
+
+Everything above still holds. Phase 2 adds the calls below; they follow the same errors, `Origin`
+rule, `admin_tools` rule and audit log. New state lives in new files in `--state`
+(`links.json`, `comments.json`, `activity.jsonl`, `notifications.json`), so `directory.toml`
+keeps the phase-1 shape and a phase-1 build still reads it.
+
+## Rules, the same way for every new ability
+
+Phase 2 follows the live co-editing role model (upstream draft #7684): a role is a list of rules,
+anything not listed is denied, and a deny wins over any allow.
+- **New abilities** join the team ability list (`GET /abilities` lists them with their defaults):
+
+  | Ability | Lets the role | manager | creator | worker | viewer |
+  |---|---|---|---|---|---|
+  | `comments.write` | add comments and replies, resolve and reopen threads, edit and delete their own | yes | yes | yes | yes |
+  | `comments.manage` | also edit and delete anyone's comments in the team | yes | yes | | |
+  | `links.create` | make share links, at most at the role's `share.*` level (`view` needs `share.view`, `download` needs `share.read`) | yes | yes | yes | |
+
+  A team whose `abilities` override lists a role doesn't get the new abilities for that role until
+  someone adds them: deny unless listed.
+- **Every operation is classified.** The server keeps one table from each REST and MCP operation
+  to what gates it. An operation missing from it answers 403; a test fails the build when a route
+  or MCP tool has no row, and another checks what a Viewer gets from each row.
+- **Deny wins.** A share or link works only while its maker could still make it: when the maker
+  is disabled, removed from the team, or loses `share.*` or `links.create` (a lowered role, a
+  changed override, a removed sign-in group), everything they shared stops working on the next
+  request. Restoring their role restores what hasn't expired or been revoked. (This answers the
+  phase-1 review's "shares outlive a removed member".)
+
+## Comments
+
+Comments belong to a file path, follow it through rename and move, and stay with it in the trash.
+Anyone who can see a file (view, read or write reach) reads its comments. Writing needs
+`comments.write` in the file's team; outside teams (a home, a grant) it needs view reach.
+
+A comment:
+
+```json
+{"id": "c-1b2c3d4e5f60", "path": "teams/fixtures/jig.sc", "author": "alice", "author_name": "Alice",
+ "time": 1796731512, "edited": null, "text": "This hole is 0.2 too small @bob",
+ "pin": {"point": [12.5, 0.0, 4.0], "normal": [0, 0, 1], "view": {"eye": [80, -60, 50], "target": [0, 0, 0], "up": [0, 0, 1]}},
+ "parent": null, "resolved": false, "resolved_by": null, "resolved_at": null, "mentions": ["bob"]}
+```
+
+- `text` is plain text, 1 to 4000 characters; control characters other than newline and tab are
+  400. The server never renders it: clients show it as text and never as HTML or Markdown.
+- `pin` is optional: a world point in millimetres (the same kind of point an MCP pick uses), with
+  an optional surface `normal` and camera `view`. Every number is finite and at most 1e7 in size.
+- A reply names its thread's first comment as `parent` (one level; a reply to a reply is 400).
+  Replies have no pin. `resolved` belongs to the thread's first comment.
+- `@id` in the text names a user. `mentions` keeps the ones that are active users who can see the
+  file; each gets a notification. Nobody else is told an id exists.
+- At most 1000 comments per file. Deleting a thread's first comment deletes its replies.
+
+| Call | Does | Who |
+|---|---|---|
+| `GET /comments/{path}` | the file's comments, oldest first | view reach on the file |
+| `POST /comments/{path}` `{text, pin?, parent?}` | add one. 201 with the comment. | `comments.write` |
+| `PATCH /comments/{path}/{id}` `{text}` | edit the text (sets `edited`) | its author, `comments.manage` |
+| `POST /comments/{path}/{id}:resolve` / `:reopen` | resolve or reopen a thread | `comments.write` |
+| `DELETE /comments/{path}/{id}` | delete it (and its replies) | its author, `comments.manage`, admin |
+
+A file the caller can't see is 404 on every call. Adding, resolving and deleting are activity
+lines (`comment`, `comment.resolve`, `comment.delete`); deleting someone else's comment is also an
+audit line.
+
+## Share links
+
+A share link gives anyone who has its URL `view` (the meshes-only viewer, never the file) or
+`download` of one file or one folder in a team, until it expires or is revoked. **Nothing makes a
+link but `POST /teams/{team}/links`.** Opening a share dialog, `GET /item/{path}` and every other
+read only list links; a link exists after an explicit "Create link" and not before.
+
+- The URL is `/s/<token>`: 64 hex characters (32 random bytes). serve keeps only the token's
+  SHA-256, so the URL is shown once, in the answer that makes it. Lost it? Revoke and make another.
+- `mode`: `view` or `download`. `view` needs `share.view` and `links.create`; `download` needs
+  `share.read` and `links.create`. Only the item's owner, an editor of it, or an approver may make
+  one (as for shares).
+- `expires`: seconds since 1970. Default 14 days from now, at most 90 days; a link always expires.
+- `password`: optional, 8 to 256 characters. Kept as a salted, stretched SHA-256.
+- The team's `share_policy` applies: `open` makes it active; `approval` makes it `pending` until
+  someone with `shares.approve` approves it (their own links are active at once); `off` refuses
+  (admins still can).
+- A link reaches its target only: for a folder, what's inside it (never above it, never through
+  a symbolic link out of it). A team's private project inside a linked folder is left out.
+- A link stops working on the next request when it's revoked, expires, or its maker can't make
+  it any more (see "Deny wins").
+
+A link as listed (never with its token):
+
+```json
+{"id": "l-9f8e7d6c5b4a", "team": "fixtures", "path": "teams/fixtures/jig.sc", "kind": "file", "mode": "view",
+ "by": "alice", "time": 1796731512, "expires": 1797941112, "password": true,
+ "state": "active", "decided_by": null, "decided_at": null, "opened": 3, "last_opened": 1796800000}
+```
+
+`state` is `active`, `pending`, `denied`, `revoked` or `expired` (worked out from `expires`).
+
+| Call | Does | Who |
+|---|---|---|
+| `GET /teams/{team}/links?path=&state=` | the team's links (`path` narrows to one item). Approvers and admins see all; anyone else only their own. | who can see the team (not guests) |
+| `POST /teams/{team}/links` `{path, mode, expires?, password?}` | make one. 201 `{link: {...}, url: "/s/<token>", token}`: the only time the token is shown. | see above; a token needs `admin_tools` |
+| `POST /teams/{team}/links/{id}:approve` / `:deny` | decide a pending link | `shares.approve`, admin |
+| `DELETE /teams/{team}/links/{id}` | revoke. 204. | its maker, `shares.approve`, admin |
+| `GET /shares/pending` | now also lists pending links, each with `"kind": "link"` (shares have `"kind": "share"`) | as before |
+| `GET /item/{path}` | gains `links: [...]` (the caller's own, or all for approvers) and `can.link_view`, `can.link_download` | as before |
+
+Making, approving, denying and revoking a link are audit lines (`link.create`, `link.approve`,
+`link.deny`, `link.revoke`) with `team`, and activity lines.
+
+### `/s/`: what a link's holder reaches
+
+Everything a link's holder uses is under `/s/`, so a proxy skips sign-in for `^/s/` and nothing
+else:
+- **oauth2-proxy:** `--skip-auth-route='^/s/'` (`skip_auth_routes = ["^/s/"]`).
+- **Any other sign-in in front of serve** (a built-in `--auth oidc` included, when it comes): skip
+  exactly `/s/` and keep everything else behind sign-in.
+
+serve treats every `/s/` request as anonymous: it ignores the proxy's user header, cookies and
+`Authorization`, and the request reaches only the link's target, even when a signed-in person
+opens it. `/s/` never answers a `/api/v1/` or `/mcp` call.
+
+| Call | Does |
+|---|---|
+| `GET /s/<token>` | the web app's page (`index.html` with `<base href="/s/_app/">`), which reads the token from the address |
+| `GET /s/_app/<file>` | the web app's own static files (the same files as `--web`), so the page loads without sign-in |
+| `GET /s/<token>/info` | `{name, kind: file\|folder, mode, expires, team_name}`. `name` is the target's last path segment; the team's folder layout above it is never sent. |
+| `GET /s/<token>/folder?path=` | a folder link's listing: `path` is relative to the link's target (`""` for the target itself); same shape as `GET /api/v1/folder` |
+| `GET /s/<token>/preview?path=` | the display meshes, `{"meshes": [...]}`: the same JSON as `/api/v1/preview` (for a file link, leave out `path`) |
+| `GET /s/<token>/thumbnail?path=` | the stored PNG |
+| `GET /s/<token>/download?path=` | the file's bytes, `Content-Disposition: attachment`. `download` links only; a `view` link gets 403 `view_only`. |
+
+A link with a password needs `X-Link-Password: <password>` on every call but the page and
+`_app`. The page asks for it and keeps it in memory only.
+
+Refusals, all after the same 250 ms wait as a refused token:
+
+| Status | `code` | When |
+|---|---|---|
+| 404 | | no such link, revoked, denied, its maker can't share any more, or `path` is outside the target |
+| 410 | `expired` | the link expired |
+| 403 | `pending` | the link waits for approval |
+| 401 | `password` | the link has a password and none or a wrong one was sent |
+| 403 | `view_only` | `download` on a `view` link |
+| 429 | `rate_limited` | too many requests (below); `Retry-After` says when to try again |
+
+Limits, per client address (the last `X-Forwarded-For` entry when the request comes from a
+`--trusted-proxy`, else the connection's address):
+- 300 `/s/` requests a minute;
+- 20 refused `/s/` requests (unknown token, wrong password, expired) per 10 minutes, after which
+  every `/s/` request from that address is 429 until the window ends;
+- per link, 10 wrong passwords per 10 minutes, after which that link answers 429 to everyone until
+  the window ends.
+
+## The meshes-only viewer
+
+`GET /api/v1/preview/{path}` (phase 1) is the one 3D view for Viewers, for `others = view` and for
+view shares, and `/s/<token>/preview` is the one for links. Both answer only the display meshes
+stored in the design: `{"meshes": [{"positions": [...], "normals": [...], "indices": [...], ...}]}`,
+`Content-Type: application/json`. They never answer the design's bytes, its container or its
+history, and there's no parameter that would. A design saved without a preview is 404 with
+"saved without a preview". The web page for it is `/teams/view/<path>` (and `/s/<token>`):
+the viewer with orbit, zoom, the pin tool for comments and no editing.
+
+## Activity and notifications
+
+serve writes one activity line for each save, upload, delete, restore, move, comment and link
+change, and for each share decision, in `--state/activity.jsonl`:
+
+```json
+{"seq": 812, "time": 1796731512, "actor": "alice", "kind": "comment", "team": "fixtures",
+ "path": "teams/fixtures/jig.sc", "to": null, "detail": {"comment": "c-1b2c3d4e5f60"}, "notify": ["bob"]}
+```
+
+`kind` is `save`, `upload`, `delete`, `restore`, `move`, `comment`, `comment.resolve`,
+`comment.delete`, `link.create`, `link.revoke`, `link.decide`, `share.decide`. `to` is the new path
+of a `move`. `notify` is who it's for.
+
+**What a reader sees:** a line only when they can see its `path` now (view reach), and for a move,
+both ends. The check runs at read time, so a lost membership hides old lines too. Admins see
+everything; auditors see everything read-only.
+
+| Call | Does |
+|---|---|
+| `GET /activity?team=&path=&since=&limit=` | lines newest first; `path` matches the item and everything under it; `since` is a `seq`; `limit` at most 500 (default 100) |
+| `GET /notifications?all=` | lines whose `notify` names you, newest first (unread only unless `all=true`), each with `"unread": true\|false`, plus `{"unread": n}` |
+| `POST /notifications:read` `{seq?}` | mark everything up to `seq` (default: all) read |
+
+Notifications go to: the people a comment mentions, the thread's earlier commenters, the file's
+owner on a new comment, a link's or share's maker when it's approved or denied, and approvers when a
+link waits for them. In the app only: **no email, ever.**
+
+## Guests
+
+A **guest** of a team is someone with a role on one of its projects (`PATCH
+/teams/{team}/projects/{project}` `members`) and no role in the team itself.
+- A guest is on **one project per team**. Adding them to a second project of the same team is 409
+  `guest_limit`; make them a team member instead.
+- A guest sees only that project: `GET /teams` lists the team with `"guest": true`, and `GET
+  /teams/{team}` answers `{id, name, guest: true, role: null, project: {id, name, role}}` with no
+  members, other projects, settings or shares. Folder listings, search, activity, `/me` and MCP
+  show nothing of the team outside the project.
+- A guest gets no team abilities: they can't make links or shares, and comment only when their
+  project role has `comments.write`.
+
+## Where a member's role comes from
+
+| Call | Does | Who |
+|---|---|---|
+| `GET /teams/{team}/members/effective?project=` | `[{user, name, state, role, guest, from: [{kind, role, group?, project?}], abilities}]` | who can see the team (not guests) |
+
+One row per person with any role in the team: stored members, members through the linked sign-in
+group (known from static groups and each person's last sign-in), and project members. `role` is
+the highest that applies (to `project`, when given); `from` lists each source:
+- `{"kind": "direct", "role": "worker"}`: a stored team role;
+- `{"kind": "group", "role": "viewer", "group": "cad:fixtures"}`: the team's linked group;
+- `{"kind": "project", "role": "creator", "project": "jig-2027"}`: a project role (overrides the
+  team's on that project; with `private`, it's the only role there).
+
+`abilities` is the union for that scope. Global roles (`admin`, `auditor`) show as `{"kind":
+"global", "role": "admin"}`.
+
+## Review follow-ups
+
+- **Shares outliving a removed member:** "Deny wins" above. `DELETE /teams/{team}/members/{user}`
+  answers 200 `{"shares_suspended": n, "links_suspended": n}` instead of 204.
+- **A user-manager reaching files through a new account:** a user-manager adds someone to a team
+  (`PUT /teams/{team}/members/{user}`, `teams` on create or approve) only with `members.manage` in
+  that team. They still remove members, and still create, approve and disable users.
+- **Stale sign-in groups on personal tokens:** a token's group-linked roles use the groups of the
+  person's last browser sign-in only for 7 days after it. After that the token gets no group-linked
+  roles (stored roles still apply) until they sign in with a browser again. `GET /me` gains
+  `groups_as_of` (seconds since 1970, or `null`).
+
+## MCP tools (phase 2)
+
+| Tool | REST |
+|---|---|
+| `comments_list` `{path}`, `comments_add` `{path, text, pin?, parent?}`, `comments_update` `{path, id, text}`, `comments_resolve` `{path, id, resolved}`, `comments_delete` `{path, id}` | comments |
+| `links_list` `{team, path?, state?}`, `links_create` `{team, path, mode, expires?, password?}`, `links_approve`, `links_deny`, `links_revoke` `{team, id}` | share links (`links_create`, `links_approve`, `links_deny` and `links_revoke` need `admin_tools`) |
+| `activity` `{team?, path?, since?, limit?}`, `notifications` `{all?}`, `notifications_read` `{seq?}` | activity |
+| `teams_members_effective` `{team, project?}` | where roles come from |
+| `preview` `{path}` | `GET /preview/{path}`: display meshes only |
+
+## Phase-2 tests (`apps/solidcraft-cli/tests/`)
+
+- a link reaches only its target: siblings, the parent, `..`, an encoded `..`, an absolute path and
+  a symbolic link out of a linked folder are 404;
+- an expired, revoked, denied or wrong-password link is refused, each after the wait;
+- a `view` link and a Viewer never get design bytes: `preview` is JSON that isn't a container, and
+  `download` and `/api/v1/files/` are 403;
+- a share dialog's calls (`GET /item`, `GET /teams/{team}/links`) never make a link;
+- comments come back as the exact text sent (an HTML injection test), with `application/json`;
+- the activity feed and notifications never show a path the reader can't reach (an `others =
+  none` team stays invisible);
+- a guest sees one project only, and a second project in the same team is 409;
+- abuse: random tokens, a burst of wrong passwords and a request flood get 404, 401 then 429, and the
+  server keeps answering signed-in people.
