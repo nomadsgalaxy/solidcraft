@@ -33,25 +33,33 @@ Global roles (a user can hold several):
 | `auditor` | read the audit log, read every file (read-only reach on all of `--dir`), see every team. No writes. |
 | `admin` | everything |
 
-Team roles:
+Team roles (a person can hold a different one in each team; Fusion's project Administrator, Editor
+and Viewer line up roughly as manager, creator/worker and viewer):
 
-| Role | Files | Team |
-|---|---|---|
-| `creator` | write the team folder | manage members, projects, shares and settings; restore anyone's trash from the team; purge |
-| `worker` | write the team folder | delete into the trash |
-| `viewer` | `view` only: the team's listings and `preview/`, never `files/` | |
-| `manager` | read the team folder | manage members, projects and shares. Sees the team without being a member. |
+| Role | Default abilities in the team |
+|---|---|
+| `manager` | `files.read`, `members.manage`, `projects.manage`, `shares.create`, `shares.approve`. Sees the team without being a working member. |
+| `creator` | `files.write`, `members.manage`, `projects.manage`, `shares.create`, `shares.approve`, `trash.purge` |
+| `worker` | `files.write`, `shares.create` |
+| `viewer` | `files.view`: the team's listings and `preview/`, never `files/` |
+
+Each team keeps its own defaults (`GET/PATCH /teams/{team}`):
+- `default_role`: the role a new member gets when none is named (`worker`);
+- `abilities`: `{role: [ability, ...]}`, overriding the table above for that team. The abilities are
+  exactly the ones listed; an unknown one is 400. Files abilities: `files.write` > `files.read` >
+  `files.view`.
 
 A team can link a sign-in group (`link_group`, `link_role`): members of that group get that role,
-checked live on every request. When a stored role and a linked one both apply, the higher wins
-(`creator` > `worker` > `manager` > `viewer` for files; `manager` and `creator` both manage).
+checked live on every request. When a stored role and a linked one both apply, each ability either
+gives counts (the union).
 
 Reach for a request is built in this order, and write beats read beats view on one path:
 1. the person's home (`users/<id>`);
 2. grants matching them or their groups;
-3. each team they're in: write for creator and worker, read for manager, view for viewer, minus the
-   team's private projects for anyone not in that project;
-4. explicit shares to them or to a team they're in (`read` or `view`);
+3. each team they're in, by their role's `files.*` ability in that team, minus the team's private
+   projects for anyone not in that project;
+4. active explicit shares to them or to a team they're in (`read` or `view`); a pending, denied,
+   revoked or expired share gives nothing;
 5. global roles: `admin` writes everything, `auditor` reads everything.
 
 ## Folders
@@ -154,15 +162,30 @@ Retention is `[settings] trash_days` (30).
 |---|---|---|
 | `GET /teams` | `[{id, name, role, others, members: n}]`, only teams you can see | everyone |
 | `POST /teams` `{id, name, others?}` | makes the team and `teams/<id>/` | admin |
-| `GET /teams/{team}` | `{id, name, others, link_group, link_role, members: {user: role}, managers, projects: {id: {name, private, members}}, shares, version}` | who can see it |
-| `PATCH /teams/{team}` `{name?, others?, link_group?, link_role?}` | edit | admin, creator |
+| `GET /teams/{team}` | `{id, name, others, share_policy, default_role, abilities, link_group, link_role, members: {user: role}, projects: {id: {name, private, members}}, role, version}` (`role`: yours) | who can see it |
+| `PATCH /teams/{team}` `{name?, others?, share_policy?, default_role?, abilities?, link_group?, link_role?}` | edit the team's settings | admin, `members.manage` |
 | `DELETE /teams/{team}` | only when `teams/<id>/` is empty; 409 otherwise | admin |
-| `PUT /teams/{team}/members/{user}` `{"role": "creator\|worker\|viewer\|manager"}` | add or change | admin, user-manager, creator, manager |
+| `PUT /teams/{team}/members/{user}` `{"role"?: "manager\|creator\|worker\|viewer"}` | add (the team's `default_role` when none is named) or change | admin, user-manager, `members.manage` |
 | `DELETE /teams/{team}/members/{user}` | remove | same |
-| `POST /teams/{team}/projects` `{id, name?, private?}` | makes `teams/<team>/<id>/` | creator, manager, admin |
+| `POST /teams/{team}/projects` `{id, name?, private?}` | makes `teams/<team>/<id>/` | `projects.manage`, admin |
 | `PATCH /teams/{team}/projects/{project}` `{name?, private?, members?}` | edit; `members` is `{user: role}` for people on this project only | same |
-| `POST /teams/{team}/shares` `{"path", "to": "user:<id>\|team:<id>", "can": "read\|view"}` | an explicit share of a folder or file in the team. Answers `{id}`. | creator, manager, admin |
-| `DELETE /teams/{team}/shares/{id}` | revoke | creator, manager, admin, the share's maker |
+| `GET /teams/{team}/shares?state=` | the Shares view: `[{id, path, to, can, by, time, expires, state, decided_by, decided_at}]`. Managers, creators and admins see all; anyone else only their own. | who can see the team |
+| `POST /teams/{team}/shares` `{"path", "to": "user:<id>\|team:<id>", "can": "read\|view", "expires"?}` | share a folder or file in the team. Answers `{id, state}`: `active`, or `pending` under the `approval` policy. | `shares.create` |
+| `POST /teams/{team}/shares/{id}:approve` / `:deny` | decide a pending share | `shares.approve`, admin |
+| `DELETE /teams/{team}/shares/{id}` | revoke; takes effect on the next request | `shares.approve`, admin, the share's maker |
+| `GET /shares/pending` | the approval queue: pending shares in every team where you have `shares.approve` (admins: all) | everyone (empty for most) |
+| `GET /teams/{team}/activity?since=` | the team's audit lines (shares, members, projects, trash) | who can see the team |
+
+Share policy is a team setting, `share_policy`:
+- `open`: a share by anyone with `shares.create` is active at once;
+- `approval` (the default): it's `pending` until someone with `shares.approve` approves it; their own
+  shares are active at once;
+- `off`: no new shares (admins still can).
+
+`expires` is seconds since 1970; an expired share gives nothing. A pending or denied share is never
+listed to anyone but its maker, the team's approvers and admins. Requests, approvals, denials and
+revocations are audit lines (`share.request`, `share.approve`, `share.deny`, `share.revoke`) with the
+team, so they show in the team's activity too.
 
 Team and project ids follow the user-id rules: lower case, one folder name, no `@`, at most 64.
 
@@ -222,6 +245,7 @@ both call the same function, and audit lines say `via: "mcp"`.
 | `teams_whoami` | `GET /me` |
 | `teams_list`, `teams_get`, `teams_create`, `teams_update` | `GET /teams`, `GET /teams/{team}`, `POST /teams`, `PATCH /teams/{team}` |
 | `teams_set_member` `{team, user, role}`, `teams_remove_member` `{team, user}` | members (admin tools) |
+| `shares_list` `{team}`, `shares_create` `{team, path, to, can}`, `shares_approve`, `shares_deny`, `shares_revoke` `{team, id}`, `shares_pending` | shares (approve, deny: admin tools) |
 | `files_move` `{from, to}` | `POST /files/{from}:move` |
 | `trash_list`, `trash_restore` `{id}` | trash |
 | `users_list`, `users_get`, `users_create`, `users_update`, `users_approve`, `users_disable`, `users_enable`, `users_delete` | admin users (admin tools) |
