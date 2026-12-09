@@ -448,7 +448,8 @@ fn conn_info(conn: &x11rb::rust_connection::RustConnection) -> serde_json::Value
 }
 
 /// Beta: a recording (`SOLIDCRAFT_PEN_LOG`) through the same mapping as the live reader, at one
-/// pixel per point.
+/// pixel per point. The replay tests run it.
+#[cfg(test)]
 pub fn replay(jsonl: &str) -> Vec<PointerEvent> {
     let mut devices = HashMap::new();
     let mut clock = Clock::default();
