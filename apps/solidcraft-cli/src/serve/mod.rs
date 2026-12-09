@@ -521,7 +521,7 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
         };
     }
     if !origin_allowed(config, head) {
-        return Err(HttpError::new(403, "requests from that origin are not allowed (the server's --allow-origin adds one)"));
+        return Err(HttpError::new(403, "requests from that origin are not allowed (the server's --allow-origin adds one)").with_code("origin"));
     }
     let mcp_call = path == "/mcp" || path.starts_with("/mcp/");
     let who = match identify(config, head, peer, mcp_call) {

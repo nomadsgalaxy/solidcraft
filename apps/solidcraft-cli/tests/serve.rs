@@ -105,7 +105,8 @@ impl Reply {
 /// Send raw request bytes and read the whole reply (the server closes after each one).
 fn raw(addr: &str, request: &[u8]) -> Reply {
     let mut s = TcpStream::connect(addr).unwrap();
-    s.write_all(request).unwrap();
+    // serve may refuse and close before reading a big body (413): the reply still comes.
+    let _ = s.write_all(request);
     let mut out = Vec::new();
     s.read_to_end(&mut out).unwrap();
     let split = out.windows(4).position(|w| w == b"\r\n\r\n").expect("a reply head");
@@ -1228,7 +1229,8 @@ fn teams_changes_from_a_browser_need_its_origin() {
     };
     let none = send(&[]);
     assert_eq!((none.status, none.json()["code"].as_str()), (403, Some("origin")));
-    assert_eq!(send(&[("Origin", "https://evil.example")]).status, 403);
+    let foreign = send(&[("Origin", "https://evil.example")]);
+    assert_eq!((foreign.status, foreign.json()["code"].as_str()), (403, Some("origin")));
     assert_eq!(send(&[("Sec-Fetch-Site", "same-origin")]).status, 201);
     // A bearer token isn't sent by a browser on its own: no Origin needed.
     let token = pat(&s, ADMIN, true);
