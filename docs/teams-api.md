@@ -242,7 +242,7 @@ take their own `admin` role (409); a user-manager can't give or take `admin` (40
 ### Sign-in
 
 The first request from an unknown email:
-- in `auto_accept_domains` (default `prusa3d.com`, `prusa3d.cz`, `printedsolid.com`): an active user,
+- in `auto_accept_domains` (none by default; an admin sets them in the settings): an active user,
   id from the email's local part (a number added if taken);
 - otherwise with `mode = "approve"`: a pending user, and 403 `pending` until approved;
 - with `mode = "closed"`: 403 `closed`, and no record.
@@ -290,7 +290,7 @@ when there is one (`pending: ...`).
 `--state/audit.jsonl`, one line per change:
 
 ```json
-{"seq":1042,"time":1796731512,"actor":"anthony","via":"web","action":"user.disable",
+{"seq":1042,"time":1796731512,"actor":"alice","via":"web","action":"user.disable",
  "target":"jdoe","before":{"state":"active"},"after":{"state":"disabled"},
  "effects":{"pats_revoked":2,"sessions_ended":1,"shares_revoked":0},"prev":"<sha256 of line 1041>"}
 ```
@@ -308,7 +308,7 @@ whose home stays `users/<email>`; `admins` get `admin`; `[groups]` and `[[grant]
 audit line, `via: "import"`. After that, `directory.toml` is the source, and a changed `access.toml`
 is only logged as a warning at start.
 
-Defaults written on import: auto-accept `prusa3d.com`, `prusa3d.cz`, `printedsolid.com`; mode
+Defaults written on import: no auto-accept domains; mode
 `approve`; `default_others = "none"`; `trash_days = 30`.
 
 ## Decided for phase 1
@@ -316,8 +316,8 @@ Defaults written on import: auto-accept `prusa3d.com`, `prusa3d.cz`, `printedsol
 - Fusion files (`.f3d`, `.f3z`) stay hidden: serve lists and serves only design and model files.
 - No email at all: no email notifications and no "we'll email you a link" exports. People download
   from the page.
-- Sign-up: `prusa3d.com`, `prusa3d.cz` and `printedsolid.com` are active at once; everyone else waits
-  for approval.
-- At launch Anthony and Matt are both `admin` and `auditor` (set in the deployment's `access.toml`
-  seed, which isn't in this repo).
+- Sign-up: no domain is accepted by default; a site's admin lists its own in `[settings.signup]`.
+  Everyone else waits for approval.
+- The real admins, domains and users come from the deployment's own `access.toml` seed and
+  settings, which aren't in this repo.
 - Visibility between teams is `none` by default; explicit shares are the only cross-team path.

@@ -269,7 +269,8 @@ pub struct Signup {
 
 impl Default for Signup {
     fn default() -> Self {
-        Signup { auto_accept_domains: vec!["prusa3d.com".into(), "prusa3d.cz".into(), "printedsolid.com".into()], mode: SignupMode::Approve }
+        // No domain is trusted until a site's admin names one (`PATCH /admin/settings`).
+        Signup { auto_accept_domains: Vec::new(), mode: SignupMode::Approve }
     }
 }
 
