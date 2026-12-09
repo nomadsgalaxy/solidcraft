@@ -57,7 +57,10 @@ impl Source {
 /// The person a request is from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
+    /// The person: a `[users.ID]` from the access file, or the email they signed in with.
     pub id: String,
+    /// The email the proxy named, for this request (`None` for a token).
+    pub email: Option<String>,
     pub source: Source,
     /// The sign-in provider's groups (lower case), for the access file's `group:NAME`.
     pub groups: Vec<String>,
@@ -66,7 +69,7 @@ pub struct Identity {
 impl Identity {
     /// Whoever holds the server's token: the whole folder.
     pub fn owner() -> Identity {
-        Identity { id: "owner".into(), source: Source::Token, groups: Vec::new() }
+        Identity { id: "owner".into(), email: None, source: Source::Token, groups: Vec::new() }
     }
 }
 
@@ -129,7 +132,7 @@ impl Proxy {
             .filter_map(super::access::group_name)
             .take(MAX_GROUPS)
             .collect();
-        Ok(Some(Identity { id, source: Source::Proxy, groups }))
+        Ok(Some(Identity { email: Some(id.clone()), id, source: Source::Proxy, groups }))
     }
 }
 
@@ -188,6 +191,16 @@ impl Tokens {
         Ok(Tokens { file, list: Mutex::new(list) })
     }
 
+    /// Each token's person through `resolve`: a token made before its email joined a `[users.ID]`
+    /// belongs to that user from now on (written with the next change).
+    pub fn resolve_users(&self, resolve: impl Fn(&str) -> String) {
+        if let Ok(mut list) = self.list.lock() {
+            for p in list.iter_mut() {
+                p.user = resolve(&p.user);
+            }
+        }
+    }
+
     /// The folder the tokens are kept in.
     pub fn dir(&self) -> &std::path::Path {
         self.file.parent().unwrap_or(std::path::Path::new("."))
@@ -203,7 +216,7 @@ impl Tokens {
                 found = Some(p);
             }
         }
-        found.filter(|p| p.expires > now()).map(|p| Identity { id: p.user.clone(), source: Source::Pat, groups: p.groups.clone() })
+        found.filter(|p| p.expires > now()).map(|p| Identity { id: p.user.clone(), email: None, source: Source::Pat, groups: p.groups.clone() })
     }
 
     /// `user`'s tokens, without the secrets.
@@ -283,7 +296,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-serve-pat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tokens = Tokens::open(&dir).unwrap();
-        let ann = Identity { id: "ann@example.com".into(), source: Source::Proxy, groups: vec!["sop:shop".into()] };
+        let ann = Identity { id: "ann@example.com".into(), email: None, source: Source::Proxy, groups: vec!["sop:shop".into()] };
         let made = tokens.create(&ann, "laptop agent").unwrap();
         let secret = made["token"].as_str().unwrap().to_string();
         let found = tokens.find(&secret).unwrap();

@@ -161,9 +161,18 @@ may reach.
   folders to `*`, to a person, or to a `group:NAME` (a `[groups]` list, or a provider group such as
   a Gitea team `group:org:team`), to `read` or to `write`. Admins write everything. Listings show
   only what a person can reach, and everything else is refused with 403.
+- **One person, several emails.** A `[users.ID]` lists the emails one person signs in with, and an
+  optional display `name`. Any of them, in any case, is that person: one home folder,
+  `users/ID/`, and the same grants. Grants, admins and groups name them as `user:ID` or by any of
+  their emails. An id is one folder name without `@`. An email under two users stops `serve` at
+  start. An email listed nowhere is its own person, `users/<email>/`, as before.
 
   ```toml
-  admins = ["group:cad:admins"]
+  admins = ["group:cad:admins", "user:ann"]
+
+  [users.ann]
+  name = "Ann"
+  emails = ["ann@example.com", "ann@example.cz"]
 
   [[grant]]
   path = "library"
@@ -172,7 +181,7 @@ may reach.
 
   [[grant]]
   path = "projects/fixtures"
-  who = ["group:cad:fixtures", "ann@example.com"]
+  who = ["group:cad:fixtures", "bob@example.com"]
   can = "write"
   ```
 - **Read-only folders hold for agents too.** A person's MCP sessions get the same reach. A folder
@@ -181,10 +190,15 @@ may reach.
 - **Agents** can't follow a browser sign-in, so `/mcp` takes only a token. A signed-in person makes
   personal access tokens in the app (Files on this server > Tokens for agents), each lasting 90
   days and holding the groups the person had when making it. A token can't make or revoke another.
+  Tokens and MCP sessions belong to the person, not the email: one made signed in with one alias
+  is listed, revoked and used the same from the others.
   Only digests are kept, in `--state DIR` (outside the data folder). A session answers only the
   person who started it, and `--user-sessions` (default 2) caps each person's sessions.
 - `SOLIDCRAFT_SERVE_TOKEN` or `--token-file`, if given, is an admin token for the operator's own
   agents.
+- **Audit log.** Every change (`PUT`, `POST`, `DELETE` under `/api/`, refused or not) is a JSON
+  line in `--state DIR/audit.log`: `time`, `user` (the id), `email` (the one they signed in with,
+  `null` for a token), `source`, `method`, `path` and `status`. MCP saves aren't in it yet.
 
 An oauth2-proxy in front, for an OIDC provider (Gitea here), with a TLS proxy such as Caddy before
 it:
@@ -212,7 +226,7 @@ name starting with a dot) are never listed, read or written; links are not liste
 | Call | Answer |
 | --- | --- |
 | `GET /api/v1/health` | `200 {"ok": true}`. No token, no other detail. |
-| `GET /api/v1/info` | `{"version", "commit", "mcp", "max_upload", "extensions", "open"}`; `open` is the design `--dir` named, or `null`. |
+| `GET /api/v1/info` | `{"version", "commit", "mcp", "max_upload", "extensions", "open", "auth", "user"}`; `open` is the design `--dir` named, or `null`; `user` is `{"id", "email", "name", "source", "admin", "home", "write", "read"}`, where `email` is the one signed in with (`null` for a token). |
 | `GET /api/v1/folder/{path}` | One folder, for the folder browser: `{"path", "folders": [{"name", "path"}], "files": [{"name", "path", "size", "modified", "etag"}]}`, each sorted by name. `GET /api/v1/folder` is the top. |
 | `PUT /api/v1/folder/{path}` | New folder: makes `path` inside a folder that exists (`201`; `200` when it is already there). |
 | `GET /api/v1/files` | Every design file in the folder and below (at most 10,000, 16 levels deep), sorted by path, for agents and scripts. |
@@ -403,7 +417,7 @@ is exposed, other web pages open in a token holder's browser, and the contents o
 | Designs leaving the server | They go only to the client that asked, in the reply to its request. The server makes no outgoing connections: no telemetry, no update check, no crash upload. |
 | The container | Read-only root file system, all capabilities dropped, `no-new-privileges`, an unprivileged user, `/tmp` as tmpfs, the data volume the only writable path. |
 
-**Not in scope.** Several people with different rights, audit logs, per-design permissions,
+**Not in scope.** Audit of MCP saves, per-design permissions,
 TLS inside the process, and protection from someone who has the token: see the open questions.
 A local process on the box that swaps a folder for a link between the check and the write could
 redirect one call (the same limit `--allow-path` documents); it already has the user's access.

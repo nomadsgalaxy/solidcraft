@@ -69,7 +69,12 @@ struct People {
     proxy: auth::Proxy,
     access: access::Access,
     tokens: auth::Tokens,
+    /// `--state DIR/audit.log`: one JSON line per change anyone makes.
+    audit: std::path::PathBuf,
 }
+
+/// The audit log's name in `--state`.
+const AUDIT_FILE: &str = "audit.log";
 
 struct Config {
     /// `None`: `--no-token`, on loopback only (or, with `--auth proxy`, no admin token).
@@ -185,6 +190,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(h)
         };
         let state = std::path::PathBuf::from(need("--state")?);
+        let access = access::Access::load(need("--access")?).map_err(|e| format!("serve: {e}"))?;
+        let tokens = auth::Tokens::open(&state).map_err(|e| format!("serve: {e}"))?;
+        tokens.resolve_users(|user| access.resolve(user));
         Some(People {
             proxy: auth::Proxy {
                 secret: digest(&secret),
@@ -192,8 +200,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 groups_header: header("--groups-header", auth::DEFAULT_GROUPS_HEADER)?,
                 trusted,
             },
-            access: access::Access::load(need("--access")?).map_err(|e| format!("serve: {e}"))?,
-            tokens: auth::Tokens::open(&state).map_err(|e| format!("serve: {e}"))?,
+            access,
+            tokens,
+            audit: state.join(AUDIT_FILE),
         })
     } else {
         None
@@ -335,7 +344,7 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
     };
     if let Some(token) = bearer {
         if config.token_digest.as_ref().is_some_and(|want| auth::same(&digest(token), want)) {
-            return Ok(Identity { id: "admin".into(), source: Source::Token, groups: Vec::new() });
+            return Ok(Identity { id: "admin".into(), email: None, source: Source::Token, groups: Vec::new() });
         }
         return people.tokens.find(token).ok_or_else(|| HttpError::new(401, "that token is not one of this server's (or it expired)"));
     }
@@ -345,7 +354,9 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
             "agents send a personal access token as `Authorization: Bearer TOKEN` (make one in the app's Files on this server)",
         ));
     }
-    people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))
+    let mut who = people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
+    who.id = people.access.resolve(&who.id);
+    Ok(who)
 }
 
 /// What `who` may reach: the file API's scope and an MCP session's.
@@ -436,10 +447,44 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     };
     let (scope, mcp_scope, reach) = scopes(config, &who);
     let session = head.header("mcp-session-id");
+    let answer = answer(config, head, stream, &who, &scope, &mcp_scope, &reach, session);
+    if let Some(people) = &config.people
+        && method != "GET"
+        && method != "HEAD"
+        && path.starts_with("/api/")
+    {
+        audit(&people.audit, &who, method, path, answer.as_ref().map_or_else(|e| e.status, |r| r.status));
+    }
+    answer
+}
+
+/// Appends who changed what to the audit log; a log that can't be written doesn't stop the change.
+fn audit(file: &std::path::Path, who: &Identity, method: &str, path: &str, status: u16) {
+    use std::io::Write;
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let line =
+        json!({"time": time, "user": who.id, "email": who.email, "source": who.source.name(), "method": method, "path": path, "status": status});
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer(
+    config: &Config,
+    head: &Head,
+    stream: &mut TcpStream,
+    who: &Identity,
+    scope: &PathScope,
+    mcp_scope: &PathScope,
+    reach: &access::Reach,
+    session: Option<&str>,
+) -> Result<Response, HttpError> {
+    let (method, path) = (head.method.as_str(), head.path.as_str());
     match (method, path) {
         ("POST", "/mcp") => {
             let body = head.read_body(stream, solidcraft_engine::MAX_LINE as u64)?;
-            config.sessions.post(&who.id, &mcp_scope, session, &body)
+            config.sessions.post(&who.id, mcp_scope, session, &body)
         }
         ("DELETE", "/mcp") => config.sessions.delete(&who.id, session),
         (_, "/mcp") => Err(HttpError::new(405, "POST a JSON-RPC message, or DELETE to end the session; this server opens no event stream")),
@@ -453,25 +498,25 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
                 "open": config.open,
                 "extensions": files::EXTENSIONS,
                 "auth": if config.people.is_some() { "proxy" } else { "token" },
-                "user": {"id": who.id, "source": who.source.name(), "admin": reach.admin, "home": reach.home, "write": reach.write, "read": reach.read},
+                "user": {"id": who.id, "email": who.email, "name": config.people.as_ref().and_then(|p| p.access.name(&who.id)), "source": who.source.name(), "admin": reach.admin, "home": reach.home, "write": reach.write, "read": reach.read},
             }),
         )),
-        ("GET" | "HEAD", "/api/v1/files") => Ok(config.store.list(&scope)),
-        (_, p) if p == "/api/v1/tokens" || p.starts_with("/api/v1/tokens/") => tokens(config, &who, head, stream),
+        ("GET" | "HEAD", "/api/v1/files") => Ok(config.store.list(scope)),
+        (_, p) if p == "/api/v1/tokens" || p.starts_with("/api/v1/tokens/") => tokens(config, who, head, stream),
         (_, p) if p == "/api/v1/folder" || p.starts_with("/api/v1/folder/") => {
             let rel = p.strip_prefix("/api/v1/folder").unwrap_or("").trim_start_matches('/');
             match method {
-                "GET" | "HEAD" => config.store.folder(&scope, rel),
-                "PUT" => config.store.make_folder(&scope, rel),
+                "GET" | "HEAD" => config.store.folder(scope, rel),
+                "PUT" => config.store.make_folder(scope, rel),
                 _ => Err(HttpError::new(405, "GET to list, PUT to make a folder")),
             }
         }
         (_, p) if p.starts_with("/api/v1/files/") => {
             let rel = p.strip_prefix("/api/v1/files/").unwrap_or("");
             match method {
-                "GET" | "HEAD" => config.store.get(&scope, rel),
-                "PUT" => config.store.put(&scope, rel, head, stream, config.max_upload),
-                "DELETE" => config.store.delete(&scope, rel, head),
+                "GET" | "HEAD" => config.store.get(scope, rel),
+                "PUT" => config.store.put(scope, rel, head, stream, config.max_upload),
+                "DELETE" => config.store.delete(scope, rel, head),
                 _ => Err(HttpError::new(405, "GET, PUT or DELETE")),
             }
         }

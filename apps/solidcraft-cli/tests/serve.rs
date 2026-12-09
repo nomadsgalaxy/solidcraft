@@ -685,6 +685,91 @@ fn agents_use_personal_tokens_confined_like_their_person() {
     assert_eq!(mcp_as(&s.addr, &ann, Some(&session), &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).status, 401);
 }
 
+const ALIAS_ACCESS: &str = r#"
+[users.matt]
+name = "Matt"
+emails = ["matt@printedsolid.com", "matt@prusa3d.com", "matt@prusa3d.cz"]
+
+[groups]
+shop = ["user:matt"]
+
+[[grant]]
+path = "library"
+who = ["*"]
+can = "read"
+
+[[grant]]
+path = "projects/shop"
+who = ["group:shop"]
+can = "write"
+"#;
+
+#[test]
+fn several_emails_sign_in_as_one_person() {
+    let s = start_people("people-aliases", ALIAS_ACCESS, &[], |data| std::fs::create_dir_all(data.join("projects/shop")).unwrap());
+    let as_matt = |email: &str, method: &str, path: &str, body: &[u8]| as_person(&s.addr, email, "", method, path, body);
+    // Each alias, in any case, is user `matt` with one home and the same grants.
+    for email in ["matt@printedsolid.com", "Matt@Prusa3D.com", "MATT@prusa3d.cz"] {
+        let me = as_matt(email, "GET", "/api/v1/info", b"").json();
+        assert_eq!(me["user"]["id"], "matt", "{me}");
+        assert_eq!(me["user"]["email"], email.to_lowercase());
+        assert_eq!(me["user"]["name"], "Matt");
+        assert_eq!(me["user"]["home"], "users/matt");
+        assert_eq!(me["user"]["write"], json!(["users/matt", "projects/shop"]), "a group naming user:matt: {me}");
+    }
+    assert_eq!(as_matt("matt@printedsolid.com", "PUT", "/api/v1/files/users/matt/a.sc", b"a").status, 200);
+    assert_eq!(as_matt("matt@prusa3d.cz", "GET", "/api/v1/files/users/matt/a.sc", b"").body, b"a");
+    assert_eq!(as_matt("matt@prusa3d.com", "PUT", "/api/v1/files/projects/shop/jig.sc", b"jig").status, 200);
+    let users: Vec<_> = std::fs::read_dir(s.data.join("users")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(users, ["matt"], "one folder, not one per email");
+    // An email listed nowhere is its own person, as before.
+    let ann = as_person(&s.addr, "ann@example.com", "", "GET", "/api/v1/info", b"").json();
+    assert_eq!((&ann["user"]["id"], &ann["user"]["home"]), (&json!("ann@example.com"), &json!("users/ann@example.com")));
+    assert_eq!(as_person(&s.addr, "ann@example.com", "", "PUT", "/api/v1/files/projects/shop/x.sc", b"x").status, 403);
+
+    // A token made signed in with one email belongs to matt, so the others list and revoke it.
+    let made = as_matt("matt@prusa3d.com", "POST", "/api/v1/tokens", br#"{"name": "agent"}"#);
+    assert_eq!(made.status, 201);
+    let bearer = format!("Bearer {}", made.json()["token"].as_str().unwrap());
+    let me = request(&s.addr, "GET", "/api/v1/info", &[("Authorization", &bearer)], b"").json();
+    assert_eq!((&me["user"]["id"], &me["user"]["home"]), (&json!("matt"), &json!("users/matt")), "{me}");
+    let session = initialize_as(&s.addr, &bearer);
+    let tools = mcp_as(&s.addr, &bearer, Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    assert_eq!(tools.status, 200);
+    let listed = as_matt("matt@printedsolid.com", "GET", "/api/v1/tokens", b"").json();
+    let id = listed["tokens"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(as_matt("matt@prusa3d.cz", "DELETE", &format!("/api/v1/tokens/{id}"), b"").status, 204);
+
+    // The audit log names the person and the email they signed in with.
+    let log = std::fs::read_to_string(s.data.parent().unwrap().join("state/audit.log")).unwrap();
+    let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!((&first["user"], &first["email"], &first["method"]), (&json!("matt"), &json!("matt@printedsolid.com"), &json!("PUT")), "{log}");
+    assert_eq!(first["path"], "/api/v1/files/users/matt/a.sc");
+    assert!(log.contains(r#""email":"ann@example.com""#) && log.contains(r#""status":403"#), "refusals are logged too: {log}");
+}
+
+#[test]
+fn an_email_under_two_users_stops_the_start() {
+    let dir = TempDir::new("people-dup");
+    let (access, secret) = (dir.0.join("access.toml"), dir.0.join("secret"));
+    std::fs::write(&access, "[users.a]\nemails = [\"x@e.com\"]\n[users.b]\nemails = [\"X@E.com\"]\n").unwrap();
+    std::fs::write(&secret, PROXY_SECRET).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--auth", "proxy", "--dir"])
+        .arg(&dir.0)
+        .arg("--access")
+        .arg(&access)
+        .arg("--state")
+        .arg(dir.0.join("state"))
+        .arg("--proxy-secret-file")
+        .arg(&secret)
+        .env_remove("SOLIDCRAFT_SERVE_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("`x@e.com` is listed under user"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn several_people_need_the_proxys_settings() {
     let dir = TempDir::new("people-flags");

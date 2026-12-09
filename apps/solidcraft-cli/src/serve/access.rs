@@ -3,13 +3,19 @@
 //! the data folder so nobody changes their own access by saving a file) grants folders to people
 //! and groups; each person also writes their own `users/<id>/`. Admins write everything. A
 //! `group:NAME` is a group in `[groups]`, or one the sign-in provider puts the person in (its
-//! `groups` claim, which the proxy passes on: a Gitea team is `group:org:team`).
+//! `groups` claim, which the proxy passes on: a Gitea team is `group:org:team`). A `[users.ID]`
+//! with several `emails` makes them one person, `users/ID/`, named `user:ID` or by any of them;
+//! an email listed nowhere is its own person, `users/<email>/`.
 //!
 //! ```toml
-//! admins = ["anthony@example.com", "group:cad:admins"]
+//! admins = ["user:anthony", "group:cad:admins"]
+//!
+//! [users.anthony]
+//! name = "Anthony"
+//! emails = ["anthony@example.com", "anthony@example.cz"]
 //!
 //! [groups]
-//! library-editors = ["anthony@example.com"]
+//! library-editors = ["user:anthony", "ann@example.com"]
 //!
 //! [[grant]]
 //! path = "library"
@@ -50,11 +56,25 @@ struct Grant {
     can: Can,
 }
 
+/// One person with several sign-in emails.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct User {
+    #[serde(default)]
+    name: Option<String>,
+    emails: Vec<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Access {
     #[serde(default)]
     admins: Vec<String>,
+    #[serde(default)]
+    users: HashMap<String, User>,
+    /// Each listed email (lower case) to its user's id.
+    #[serde(skip)]
+    by_email: HashMap<String, String>,
     #[serde(default)]
     groups: HashMap<String, Vec<String>>,
     #[serde(default, rename = "grant")]
@@ -81,26 +101,82 @@ impl Access {
 
     pub fn parse(text: &str) -> Result<Access, String> {
         let mut access: Access = toml::from_str(text).map_err(|e| e.to_string())?;
-        if access.grants.len() > MAX_ENTRIES || access.groups.len() > MAX_ENTRIES || access.admins.len() > MAX_ENTRIES {
-            return Err(format!("at most {MAX_ENTRIES} admins, groups and grants"));
+        if access.grants.len() > MAX_ENTRIES
+            || access.groups.len() > MAX_ENTRIES
+            || access.admins.len() > MAX_ENTRIES
+            || access.users.len() > MAX_ENTRIES
+        {
+            return Err(format!("at most {MAX_ENTRIES} admins, users, groups and grants"));
         }
-        for name in access.groups.values_mut().flatten() {
-            *name = user_id(name).ok_or_else(|| format!("`{name}` is not a user name"))?;
+        let mut users = HashMap::new();
+        for (raw, user) in std::mem::take(&mut access.users) {
+            // No `@`: an id never lands on the folder of an email listed nowhere.
+            let id = user_id(&raw)
+                .filter(|id| !id.contains('@') && id != "owner" && id != "admin")
+                .ok_or_else(|| format!("user `{raw}`: an id is one folder name without `@` (and not `owner` or `admin`)"))?;
+            if user.emails.is_empty() || user.emails.len() > MAX_ENTRIES {
+                return Err(format!("user `{id}`: `emails` lists none"));
+            }
+            if user.name.as_ref().is_some_and(|n| n.chars().count() > 256 || n.chars().any(char::is_control)) {
+                return Err(format!("user `{id}`: `name` is at most 256 visible characters"));
+            }
+            for email in &user.emails {
+                let email = user_id(email).ok_or_else(|| format!("user `{id}`: `{email}` is not an email"))?;
+                if let Some(other) = access.by_email.insert(email.clone(), id.clone()) {
+                    return Err(format!("`{email}` is listed under user `{other}` and user `{id}`"));
+                }
+            }
+            if users.insert(id.clone(), user).is_some() {
+                return Err(format!("user `{id}` is listed twice"));
+            }
         }
-        for name in &mut access.admins {
-            *name = who(name).ok_or_else(|| format!("admin `{name}` is not a user name or `group:NAME`"))?;
+        access.users = users;
+        let person = |a: &Access, raw: &str| match raw.trim().strip_prefix("user:") {
+            Some(id) => user_id(id).filter(|id| a.users.contains_key(id)),
+            None => user_id(raw).map(|e| a.resolve(&e)),
+        };
+        let who = |a: &Access, raw: &str| match raw.trim() {
+            "*" => Some("*".to_string()),
+            raw => match raw.strip_prefix("group:") {
+                Some(g) => group_name(g).map(|g| format!("group:{g}")),
+                None => person(a, raw),
+            },
+        };
+        let mut groups = std::mem::take(&mut access.groups);
+        for name in groups.values_mut().flatten() {
+            *name = person(&access, name).ok_or_else(|| format!("`{name}` is not a user name or a `user:ID` listed in [users]"))?;
         }
-        for g in &mut access.grants {
+        access.groups = groups;
+        let mut admins = std::mem::take(&mut access.admins);
+        for name in &mut admins {
+            *name = who(&access, name).ok_or_else(|| format!("admin `{name}` is not a user name, a listed `user:ID` or `group:NAME`"))?;
+        }
+        access.admins = admins;
+        let mut grants = std::mem::take(&mut access.grants);
+        for g in &mut grants {
             g.path = g.path.trim_matches('/').to_string();
             super::files::check_folder(&g.path).map_err(|e| format!("grant path `{}`: {}", g.path, e.message))?;
             if g.who.is_empty() || g.who.len() > MAX_ENTRIES {
                 return Err(format!("grant `{}`: `who` names nobody", g.path));
             }
             for w in &mut g.who {
-                *w = who(w).ok_or_else(|| format!("grant `{}`: `{w}` is not `*`, a user name or `group:NAME`", g.path))?;
+                *w = who(&access, w)
+                    .ok_or_else(|| format!("grant `{}`: `{w}` is not `*`, a user name, a listed `user:ID` or `group:NAME`", g.path))?;
             }
         }
+        access.grants = grants;
         Ok(access)
+    }
+
+    /// The person a sign-in `email` (a checked [`user_id`]) is: the id of the `[users.ID]` that
+    /// lists it, or the email itself.
+    pub fn resolve(&self, email: &str) -> String {
+        self.by_email.get(email).cloned().unwrap_or_else(|| email.to_string())
+    }
+
+    /// The display name of user `id`, if the access file gives one.
+    pub fn name(&self, id: &str) -> Option<&str> {
+        self.users.get(id)?.name.as_deref()
     }
 
     /// What `id` (a checked [`user_id`]) may reach, in the sign-in provider's `groups` (lower case).
@@ -126,18 +202,6 @@ impl Access {
         let write = reach.write.clone();
         reach.read.retain(|r| !write.contains(r));
         reach
-    }
-}
-
-/// `*`, a user name or `group:NAME` from the access file, checked (a group name in lower case).
-fn who(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw == "*" {
-        return Some(raw.into());
-    }
-    match raw.strip_prefix("group:") {
-        Some(g) => group_name(g).map(|g| format!("group:{g}")),
-        None => user_id(raw),
     }
 }
 
@@ -223,6 +287,43 @@ can = "write"
     }
 
     #[test]
+    fn several_emails_are_one_person() {
+        let access = Access::parse(
+            r#"
+admins = ["user:anthony"]
+[users.matt]
+name = "Matt"
+emails = ["matt@printedsolid.com", "Matt@Prusa3d.com"]
+[users.anthony]
+emails = ["anthony@prusa3d.cz"]
+[groups]
+shop = ["user:matt"]
+[[grant]]
+path = "projects/shop"
+who = ["group:shop"]
+can = "write"
+[[grant]]
+path = "library"
+who = ["matt@printedsolid.com"]
+can = "read"
+"#,
+        )
+        .unwrap();
+        // Any alias, in any case, is the same person with the same folders.
+        assert_eq!(access.resolve("matt@prusa3d.com"), "matt");
+        assert_eq!(access.resolve(&user_id("MATT@PrintedSolid.com").unwrap()), "matt");
+        let matt = access.reach(&access.resolve("matt@prusa3d.com"), &[]);
+        assert_eq!(matt.write, ["users/matt", "projects/shop"], "a group naming user:matt");
+        assert_eq!(matt.read, ["library"], "a grant naming one alias reaches the person");
+        assert_eq!(access.reach(&access.resolve("matt@printedsolid.com"), &[]), matt);
+        assert_eq!(access.name("matt"), Some("Matt"));
+        assert!(access.reach(&access.resolve("anthony@prusa3d.cz"), &[]).admin);
+        // An email listed nowhere is its own person, as before.
+        assert_eq!(access.resolve("ann@example.com"), "ann@example.com");
+        assert_eq!(access.reach("ann@example.com", &[]).home, "users/ann@example.com");
+    }
+
+    #[test]
     fn a_bad_access_file_is_refused() {
         for (bad, why) in [
             ("[[grant]]\npath = \"../x\"\nwho = [\"*\"]\ncan = \"read\"", "a path out of the folder"),
@@ -232,6 +333,12 @@ can = "write"
             ("[[grant]]\npath = \"lib\"\nwho = [\"*\"]\ncan = \"delete\"", "an unknown ability"),
             ("admins = [\"a/b\"]", "a user name with a slash"),
             ("owners = []", "an unknown key"),
+            ("[users.a]\nemails = [\"x@e.com\"]\n[users.b]\nemails = [\"X@E.com\"]", "one email under two users"),
+            ("[users.\"a@e.com\"]\nemails = [\"x@e.com\"]", "an id that looks like an email"),
+            ("[users.admin]\nemails = [\"x@e.com\"]", "a reserved id"),
+            ("[users.a]\nemails = []", "a user with no email"),
+            ("[users.a]\nemail = [\"x@e.com\"]", "an unknown user key"),
+            ("admins = [\"user:nobody\"]", "a user:ID not listed"),
         ] {
             assert!(Access::parse(bad).is_err(), "{why}");
         }
