@@ -222,7 +222,7 @@ Team and project ids follow the user-id rules: lower case, one folder name, no `
 | `POST /admin/users/{id}:reject` | pending → deleted | same |
 | `POST /admin/users/{id}:disable` | offboard: state `disabled`, every token deleted, every MCP session ended, every share they made revoked. Answers `{"pats_revoked", "sessions_ended", "shares_revoked"}`. | same |
 | `POST /admin/users/{id}:enable` | the login only; tokens and shares stay gone | same |
-| `DELETE /admin/users/{id}?home=transfer:<other>\|archive\|trash` | only a disabled user. The home goes to `users/<other>/from-<id>/`, `archive/users/<id>/` or the trash. The record stays as a tombstone (emails cleared) and the id is never reused. | same |
+| `DELETE /admin/users/{id}?home=transfer:<other>\|archive\|trash` | only a disabled user; `home` is required, and a missing or unknown one is 400 with nothing moved. The home goes to `users/<other>/from-<id>/`, `archive/users/<id>/` or the trash. The record stays as a tombstone (emails cleared) and the id is never reused. | same |
 | `GET /admin/users/{id}/tokens` / `DELETE /admin/tokens/{id}` | list, revoke anyone's token | same |
 | `GET /admin/sessions` / `DELETE /admin/sessions/{id}` | live MCP sessions `[{id, user, idle}]`, end one | same |
 

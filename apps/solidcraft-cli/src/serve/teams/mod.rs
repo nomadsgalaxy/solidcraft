@@ -402,7 +402,7 @@ impl Teams {
             "users.reject" => ok(self.user_reject(c, need(args, "id")?, if_match)?),
             "users.disable" => ok(self.user_disable(env, c, need(args, "id")?, if_match)?),
             "users.enable" => ok(self.user_enable(c, need(args, "id")?, if_match)?),
-            "users.delete" => ok(self.user_delete(env, c, need(args, "id")?, arg(args, "home").unwrap_or("archive"), if_match)?),
+            "users.delete" => ok(self.user_delete(env, c, need(args, "id")?, need(args, "home")?, if_match)?),
             "tokens.list" => {
                 self.need_user_admin(c)?;
                 ok(env.tokens.list(need(args, "user")?))

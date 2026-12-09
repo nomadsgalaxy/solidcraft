@@ -958,6 +958,12 @@ fn teams_delete_moves_the_home_and_never_reuses_the_id() {
         assert_eq!(web(&s, ADMIN, "DELETE", &format!("/api/v1/admin/users/{who}?home=archive"), &Value::Null).status, 409, "disable first");
         ok(web(&s, ADMIN, "POST", &format!("/api/v1/admin/users/{who}:disable"), &Value::Null), 200);
     }
+    // A home choice that's missing, unreadable or unknown moves nothing.
+    for bad in ["", "?home=transfer:a%00b", "?home=elsewhere", "?home=transfer:nobody"] {
+        let r = web(&s, ADMIN, "DELETE", &format!("/api/v1/admin/users/ann{bad}"), &Value::Null);
+        assert!(r.status == 400 || r.status == 404, "{bad}: {}", r.status);
+        assert!(s.data.join("users/ann/mine.sc").is_file(), "{bad}");
+    }
     ok(web(&s, ADMIN, "DELETE", "/api/v1/admin/users/ann?home=transfer:matt", &Value::Null), 200);
     assert_eq!(std::fs::read(s.data.join("users/matt/from-ann/mine.sc")).unwrap(), b"ann");
     ok(web(&s, ADMIN, "DELETE", "/api/v1/admin/users/bob?home=archive", &Value::Null), 200);
