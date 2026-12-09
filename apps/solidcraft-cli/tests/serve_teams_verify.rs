@@ -2219,3 +2219,31 @@ fn links_stop_when_their_target_leaves_the_makers_reach() {
     assert_eq!(info(&left), 404, "a link follows its file into another team");
     f.s.assert_alive("links losing reach");
 }
+
+#[test]
+fn link_passwords_with_spaces_and_emoji_open_percent_encoded() {
+    let f = Fixture::new("p2-link-password-encoding");
+    let pw = " spaced 🔑 pass ";
+    let t = f.link("boss", "alpha", json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": pw}))["token"].as_str().unwrap().to_string();
+    let info = |headers: &[(&str, &str)]| f.anon(&format!("/s/{t}/info"), headers);
+    let encoded = enc(pw);
+    assert_eq!(info(&[("X-Link-Password", &encoded), ("X-Link-Password-Encoding", "percent")]).status, 200, "the exact password, percent-encoded");
+    // Compared exactly: trimmed, or the encoded text sent as the password itself, is wrong.
+    for (value, encoding) in [
+        (enc(pw.trim()), Some("percent")),
+        (enc(&pw.to_uppercase()), Some("percent")),
+        (encoded.clone(), None),
+        (encoded.clone(), Some("base64")),
+        ("%zz".to_string(), Some("percent")),
+        ("%FF%FE".to_string(), Some("percent")),
+        ("%00".to_string(), Some("percent")),
+    ] {
+        let mut h = vec![("X-Link-Password", value.as_str())];
+        if let Some(e) = encoding {
+            h.push(("X-Link-Password-Encoding", e));
+        }
+        let r = info(&h);
+        assert_eq!((r.status, r.json()["code"].clone()), (401, json!("password")), "{value:?} {encoding:?}: {}", r.text());
+    }
+    f.s.assert_alive("encoded passwords");
+}
