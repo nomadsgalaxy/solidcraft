@@ -677,7 +677,8 @@ pub fn level_at(r: &Reach, rel: &str) -> Level {
     if r.deny.iter().any(under) {
         return Level::None;
     }
-    if under(&r.home) || r.write.iter().any(under) {
+    // `home` is in `write` already; an empty reach (Reach::default) reaches nothing.
+    if r.write.iter().any(under) {
         Level::Write
     } else if r.read.iter().any(under) {
         Level::Read

@@ -19,7 +19,8 @@ pub fn sees(r: &Reach, rel: &str) -> bool {
         return true;
     }
     let under = |p: &String| p.is_empty() || rel == p || rel.starts_with(&format!("{p}/"));
-    !r.deny.iter().any(under) && (under(&r.home) || r.write.iter().any(under) || r.read.iter().any(under) || r.view.iter().any(under))
+    // `home` is in `write` already; an empty reach (Reach::default) sees nothing.
+    !r.deny.iter().any(under) && (r.write.iter().any(under) || r.read.iter().any(under) || r.view.iter().any(under))
 }
 
 fn new_id(prefix: &str) -> Result<String, HttpError> {
@@ -416,20 +417,19 @@ impl Teams {
         let path = arg(args, "path").map(|p| p.trim_matches('/'));
         let since = num(args, "since").unwrap_or(0);
         let limit = num(args, "limit").map_or(100, |l| (l as usize).clamp(1, super::activity::MAX_LIMIT));
-        let out: Vec<Value> = self
-            .activity
-            .all()
-            .into_iter()
-            .filter(|v| v.get("seq").and_then(Value::as_u64).unwrap_or(0) > since)
-            .filter(|v| team.is_none_or(|t| v.get("team").and_then(Value::as_str) == Some(t)))
-            .filter(|v| {
-                path.is_none_or(|p| {
+        let wanted = |v: &Value| {
+            v.get("seq").and_then(Value::as_u64).unwrap_or(0) > since
+                && team.is_none_or(|t| v.get("team").and_then(Value::as_str) == Some(t))
+                && path.is_none_or(|p| {
                     let under = |x: Option<&str>| x.is_some_and(|x| x == p || x.starts_with(&format!("{p}/")));
                     under(v.get("path").and_then(Value::as_str)) || under(v.get("to").and_then(Value::as_str))
                 })
-            })
-            .filter(|v| Teams::line_visible(c, v))
-            .take(limit)
+                && Teams::line_visible(c, v)
+        };
+        let out: Vec<Value> = self
+            .activity
+            .scan(wanted, limit)
+            .into_iter()
             .map(|mut v| {
                 if let Some(m) = v.as_object_mut() {
                     m.remove("notify");
@@ -444,12 +444,14 @@ impl Teams {
         let all = args.get("all").is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
         let read = self.activity.read_up_to(&c.id);
         let mut unread = 0;
+        let mine = |v: &Value| {
+            v.get("notify").and_then(Value::as_array).is_some_and(|n| n.iter().any(|u| u.as_str() == Some(c.id.as_str())))
+                && Teams::line_visible(c, v)
+        };
         let list: Vec<Value> = self
             .activity
-            .all()
+            .scan(mine, usize::MAX)
             .into_iter()
-            .filter(|v| v.get("notify").and_then(Value::as_array).is_some_and(|n| n.iter().any(|u| u.as_str() == Some(c.id.as_str()))))
-            .filter(|v| Teams::line_visible(c, v))
             .filter_map(|mut v| {
                 let is_unread = v.get("seq").and_then(Value::as_u64).unwrap_or(0) > read;
                 unread += usize::from(is_unread);
@@ -565,5 +567,19 @@ impl Teams {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_reach_sees_nothing() {
+        assert!(!sees(&Reach::default(), "teams/x/y.sc"));
+        assert!(!sees(&Reach::default(), ""));
+        assert_eq!(directory::level_at(&Reach::default(), "x"), Level::None);
+        let home = Reach { home: "users/ann".into(), write: vec!["users/ann".into()], ..Reach::default() };
+        assert!(sees(&home, "users/ann/a.sc") && !sees(&home, "users/bob/a.sc"));
     }
 }

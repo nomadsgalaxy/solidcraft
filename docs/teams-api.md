@@ -476,7 +476,12 @@ Every `/s/` answer, the page included, carries `Cache-Control: no-store` and `Re
 no-referrer`.
 
 A link with a password needs `X-Link-Password: <password>` on every call but the page and
-`_app`. The page asks for it and keeps it in memory only.
+`_app`. The page asks for it and keeps it in memory only. A header value can't carry every
+password (browsers refuse emoji and characters past Latin-1, and spaces at either end are
+trimmed), so a client may send `X-Link-Password-Encoding: percent` with the password's UTF-8
+percent-encoded (`encodeURIComponent`); the web page always does. Without that header the value
+is the password as sent. A bad encoding, or another encoding name, is a wrong password (401
+`password`, counted). The password is compared exactly: no trimming, no Unicode normalisation.
 
 Refusals, all after the same 250 ms wait as a refused token:
 
@@ -559,6 +564,9 @@ A **guest** of a team is someone with a role on one of its projects (`PATCH
   show nothing of the team outside the project.
 - A guest gets no team abilities: they can't make links or shares, and comment only when their
   project role has `comments.write`.
+- Sharing (shares and links) always takes the role in the team itself. A project role, even
+  `creator`, gives files and comments on that project but never `share.*` or `links.create`, so a
+  guest or someone who is only a team Viewer never shares, whatever their project role.
 
 ## Where a member's role comes from
 

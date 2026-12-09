@@ -69,7 +69,14 @@ impl Teams {
             if given.is_empty() {
                 return Response::error(&HttpError::new(401, "this link has a password").with_code("password"));
             }
-            if !links::password_ok(p, given) {
+            // Browsers can't send every password as a header value (emoji, spaces at either end), so
+            // a client may percent-encode its UTF-8 and say so.
+            let decoded = match head.header("x-link-password-encoding") {
+                Some(e) if e.eq_ignore_ascii_case("percent") => http::percent_decode(given),
+                Some(_) => None,
+                None => Some(given.to_string()),
+            };
+            if !decoded.is_some_and(|given| links::password_ok(p, &given)) {
                 self.links.limits().wrong_password(&link.id, t);
                 return Response::error(&HttpError::new(401, "this link has a password").with_code("password"));
             }
