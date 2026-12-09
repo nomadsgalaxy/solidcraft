@@ -440,7 +440,8 @@ A link as listed (never with its token):
 | `POST /teams/{team}/links/{id}:approve` / `:deny` | decide a pending link | `shares.approve`, admin |
 | `DELETE /teams/{team}/links/{id}` | revoke. 204. | its maker, `shares.approve`, admin |
 | `GET /shares/pending` | now also lists pending links, each with `"kind": "link"` (shares have `"kind": "share"`) | as before |
-| `GET /item/{path}` | gains `links: [...]` (the caller's own, or all for approvers) and `can.link_view`, `can.link_download` | as before |
+| `GET /item/{path}` | gains `links: [...]` (the caller's own, or all for approvers) and `can.link_view`, `can.link_download`, `can.comment` (may add comments, reply and resolve), `can.manage_comments` (may edit and delete anyone's) | as before |
+| `GET /folder/{path}?with=can` | each folder and file row also carries `owner` and `can`, the same object `GET /item` gives (so a panel needs one call per folder, not one per row) | as before |
 
 Making, approving, denying and revoking a link are audit lines (`link.create`, `link.approve`,
 `link.deny`, `link.revoke`) with `team`, and activity lines.
