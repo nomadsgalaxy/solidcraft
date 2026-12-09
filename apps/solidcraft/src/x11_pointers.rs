@@ -221,6 +221,9 @@ pub struct Reader {
     devices: HashMap<u16, Device>,
     clock: Clock,
     over: Over,
+    /// Beta only: `SOLIDCRAFT_PEN_LOG=<file>` writes every device and event as JSON lines, for
+    /// the replay tests (`replay`).
+    log: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 /// The reader's error: X said no or the connection broke. The stream then reads winit as before.
@@ -244,7 +247,16 @@ impl Reader {
         conn.xinput_xi_query_version(2, 2)?.reply()?;
         // Devices plugged in later (a pen's eraser often appears on first use) are selected then.
         conn.xinput_xi_select_events(root, &[EventMask { deviceid: 0, mask: vec![XIEventMask::HIERARCHY] }])?.check()?;
-        let mut reader = Reader { conn, window, devices: HashMap::new(), clock: Clock::default(), over: Over::default() };
+        let mut reader = Reader {
+            conn,
+            window,
+            devices: HashMap::new(),
+            clock: Clock::default(),
+            over: Over::default(),
+            log: solidcraft_engine::geom::env::var_os("PEN_LOG").and_then(|path| std::fs::File::create(path).ok()).map(std::io::BufWriter::new),
+        };
+        let setup = conn_info(&reader.conn);
+        reader.record(&setup);
         reader.select_devices()?;
         Ok(Some(reader))
     }
@@ -298,7 +310,17 @@ impl Reader {
             };
             let valuators: Vec<Valuator> =
                 labels.iter().map(|(label, axis, absolute)| Valuator { label, axis: *axis, absolute: *absolute }).collect();
-            if let Some(device) = classify(type_name.as_deref(), &valuators, direct_touch) {
+            let device = classify(type_name.as_deref(), &valuators, direct_touch);
+            self.record(&serde_json::json!({
+                "kind": "device",
+                "id": info.deviceid,
+                "name": String::from_utf8_lossy(&info.name),
+                "type": type_name,
+                "touch": direct_touch,
+                "valuators": valuators.iter().map(|v| serde_json::json!({"label": v.label, "number": v.axis.number, "min": v.axis.min, "max": v.axis.max, "absolute": v.absolute})).collect::<Vec<_>>(),
+                "source": device.map(|d| format!("{:?}", d.source)),
+            }));
+            if let Some(device) = device {
                 if device.source != Source::Mouse {
                     proximity.extend(self.proximity_out(info.deviceid));
                 }
@@ -383,6 +405,18 @@ impl Reader {
                 _ => None,
             };
             let Some(e) = e else { continue };
+            self.record(&serde_json::json!({
+                "kind": "event",
+                "device": e.device,
+                "event": format!("{:?}", e.kind),
+                "detail": e.detail,
+                "x": e.x,
+                "y": e.y,
+                "held": e.held,
+                "axes": e.axes,
+                "time": e.time,
+                "emulated": e.emulated,
+            }));
             let Some(device) = self.devices.get(&e.device) else { continue };
             let time = self.clock.seconds(e.time, now);
             if let Some(event) = to_event(device, &e, pixels_per_point, time) {
@@ -391,6 +425,87 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+impl Reader {
+    /// Write one line to the beta's pen log; a write that fails stops the log.
+    fn record(&mut self, line: &serde_json::Value) {
+        use std::io::Write;
+        if let Some(log) = &mut self.log
+            && writeln!(log, "{line}").and_then(|()| log.flush()).is_err()
+        {
+            self.log = None;
+        }
+    }
+}
+
+/// The X server, for a recording's first line.
+fn conn_info(conn: &x11rb::rust_connection::RustConnection) -> serde_json::Value {
+    use x11rb::connection::Connection;
+    let setup = conn.setup();
+    serde_json::json!({"kind": "server", "vendor": String::from_utf8_lossy(&setup.vendor), "release": setup.release_number})
+}
+
+/// Beta: a recording (`SOLIDCRAFT_PEN_LOG`) through the same mapping as the live reader, at one
+/// pixel per point.
+pub fn replay(jsonl: &str) -> Vec<PointerEvent> {
+    let mut devices = HashMap::new();
+    let mut clock = Clock::default();
+    let mut over = Over::default();
+    let mut out = Vec::new();
+    for line in jsonl.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+        let num = |key: &str| line[key].as_f64().unwrap_or(0.0);
+        match line["kind"].as_str() {
+            Some("device") => {
+                let labels: Vec<(String, Axis, bool)> = line["valuators"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| {
+                        let axis = Axis {
+                            number: v["number"].as_u64().unwrap_or(0) as u16,
+                            min: v["min"].as_f64().unwrap_or(0.0),
+                            max: v["max"].as_f64().unwrap_or(0.0),
+                        };
+                        (v["label"].as_str().unwrap_or("").to_owned(), axis, v["absolute"].as_bool().unwrap_or(false))
+                    })
+                    .collect();
+                let valuators: Vec<Valuator> =
+                    labels.iter().map(|(label, axis, absolute)| Valuator { label, axis: *axis, absolute: *absolute }).collect();
+                if let Some(device) = classify(line["type"].as_str(), &valuators, line["touch"].as_bool().unwrap_or(false)) {
+                    devices.insert(num("id") as u16, device);
+                }
+            }
+            Some("event") => {
+                let kind = match line["event"].as_str() {
+                    Some("Some(Motion)") => Kind::Motion,
+                    Some("Some(Press)") => Kind::Press,
+                    Some("Some(Release)") => Kind::Release,
+                    Some("Some(Enter)") => Kind::Enter,
+                    Some("Some(Leave)") => Kind::Leave,
+                    _ => continue,
+                };
+                let e = XEvent {
+                    device: num("device") as u16,
+                    kind: Some(kind),
+                    detail: num("detail") as u32,
+                    x: num("x"),
+                    y: num("y"),
+                    held: num("held") as u32,
+                    axes: line["axes"].as_array().into_iter().flatten().filter_map(|a| Some((a[0].as_u64()? as u16, a[1].as_f64()?))).collect(),
+                    time: num("time") as u32,
+                    emulated: line["emulated"].as_bool().unwrap_or(false),
+                };
+                let Some(device) = devices.get(&e.device) else { continue };
+                let time = clock.seconds(e.time, 0.0);
+                if let Some(event) = to_event(device, &e, 1.0, time) {
+                    over.track(event, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// An event's axes as (number, value): the mask's set bits, in order, with the values sent.
@@ -511,6 +626,38 @@ mod tests {
         out.clear();
         over.track(PointerEvent::new(Source::Mouse, MOUSE, Phase::Leave, at, 0.0), &mut out);
         assert_eq!(out.len(), 1, "the mouse's Leave goes as X sent it");
+    }
+
+    /// Beta: a recorded session replays through the live mapping: the pen enters, presses with
+    /// pressure, its barrel button goes down while hovering, and it leaves; the mouse stays the
+    /// mouse. Recordings from real hardware go next to the web ones in `test_data/pen` and get a
+    /// test like this one.
+    #[test]
+    fn a_recording_replays() {
+        let recording = r#"{"kind":"server","vendor":"test","release":1}
+{"kind":"device","id":9,"name":"mouse","type":"MOUSE","touch":false,"valuators":[],"source":"Mouse"}
+{"kind":"device","id":12,"name":"pen","type":"TABLET","touch":false,"valuators":[{"label":"Abs Pressure","number":2,"min":0.0,"max":100.0,"absolute":true}],"source":"Pen"}
+{"kind":"event","device":12,"event":"Some(Motion)","detail":0,"x":10.0,"y":10.0,"held":0,"axes":[[2,0.0]],"time":1000,"emulated":false}
+{"kind":"event","device":12,"event":"Some(Press)","detail":1,"x":10.0,"y":10.0,"held":0,"axes":[[2,40.0]],"time":1010,"emulated":false}
+{"kind":"event","device":12,"event":"Some(Release)","detail":1,"x":11.0,"y":10.0,"held":2,"axes":[[2,0.0]],"time":1050,"emulated":false}
+{"kind":"event","device":12,"event":"Some(Press)","detail":3,"x":11.0,"y":10.0,"held":0,"axes":[[2,0.0]],"time":1100,"emulated":false}
+{"kind":"event","device":12,"event":"Some(Leave)","detail":0,"x":11.0,"y":10.0,"held":8,"axes":[],"time":1200,"emulated":false}
+{"kind":"event","device":9,"event":"Some(Motion)","detail":0,"x":5.0,"y":5.0,"held":0,"axes":[],"time":1300,"emulated":false}"#;
+        let events = replay(recording);
+        let summary: Vec<_> = events.iter().map(|e| (e.source, e.phase, e.buttons, e.button, e.sample.pressure)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Source::Pen, Phase::Enter, 0, None, Some(0.0)),
+                (Source::Pen, Phase::Move, 0, None, Some(0.0)),
+                (Source::Pen, Phase::Down, 1, Some(0), Some(0.4)),
+                (Source::Pen, Phase::Up, 0, Some(0), Some(0.0)),
+                (Source::Pen, Phase::Down, 2, Some(2), Some(0.0)),
+                (Source::Pen, Phase::Leave, 2, None, None),
+                (Source::Mouse, Phase::Move, 0, None, None),
+            ]
+        );
+        assert!((events[6].sample.time - 0.3).abs() < 1e-9);
     }
 
     /// Axis numbers come from the mask's set bits, across words, matched to the values in order.
