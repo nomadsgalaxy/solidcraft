@@ -23,6 +23,7 @@ pub struct Api {
     sender: Sender<ControlRequest>,
     pending: Rc<RefCell<Vec<Pending>>>,
     ctx: egui::Context,
+    read_only: bool,
 }
 
 fn params(value: &JsValue) -> Result<Value, String> {
@@ -41,8 +42,8 @@ fn error(message: &str) -> JsValue {
 }
 
 impl Api {
-    pub fn install(sender: Sender<ControlRequest>, ctx: egui::Context) -> Result<Self, JsValue> {
-        let api = Self { sender, pending: Rc::default(), ctx };
+    pub fn install(sender: Sender<ControlRequest>, ctx: egui::Context, read_only: bool) -> Result<Self, JsValue> {
+        let api = Self { sender, pending: Rc::default(), ctx, read_only };
         let object = js_sys::Object::new();
         let request = api.clone();
         let execute = api.clone();
@@ -89,6 +90,9 @@ impl Api {
     }
 
     fn request(&self, method: &str, params: Result<Value, String>) -> js_sys::Promise {
+        if self.read_only {
+            return js_sys::Promise::reject(&error("The browser API is disabled in read-only view mode"));
+        }
         let params = match params {
             Ok(params) => params,
             Err(message) => return js_sys::Promise::reject(&error(&message)),

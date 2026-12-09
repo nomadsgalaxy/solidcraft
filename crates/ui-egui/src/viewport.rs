@@ -10931,7 +10931,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A sketch tool belongs to its editing view, including when that view is a card or hidden.
     let sketch = app.session.active_sketch;
     let held_tool = if sketch.is_some() && crate::sketch_view::active_sketch(app).is_none() { app.tool.take() } else { None };
-    show_view(app, ui);
+    show_view(app, ui, true);
     if let Some(tool) = held_tool
         && app.session.active_sketch == sketch
         && app.tool.is_none()
@@ -10940,7 +10940,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
+pub(crate) fn show_read_only(app: &mut SolveApp, ui: &mut egui::Ui) {
+    show_view(app, ui, false);
+}
+
+fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, editing: bool) {
     #[cfg(test)]
     crate::dialogs::another_window_sets_quality();
     let scene_slot = app.viewport.scene_slot();
@@ -10971,7 +10975,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !flat {
         app.flat_view.fitted = false;
     }
-    if !flat {
+    if !flat && editing {
         crate::browser_canvas::tolerance_wheel(app, ui, rect, &resp);
         // In Assemble mode a right-button press on a free part spins it, before the camera can
         // take the drag.
@@ -10980,8 +10984,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The flat view turns nothing: a turn begun before it came up stops where it is.
         crate::occurrence_rotate::end(app);
     }
-    let input =
-        if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
+    let input = if flat {
+        crate::dialogs_sheet::navigate(app, ui, rect, &resp)
+    } else {
+        crate::navigation::handle(app, ui, rect, &resp, if editing { NavCaps::MODEL } else { NavCaps { orbit: true, pick: false } })
+    };
     // The face under a still pointer keeps its highlight while the view moves under it
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
@@ -11002,7 +11009,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::tool_modifiers::set_manipulator_free(crate::prefs::manipulator_free_held(app, mods));
     let manipulator_dragging = crate::tool_modifiers::manipulator_dragging();
     crate::tool_modifiers::set_manipulator_dragging(false);
-    crate::dialog_drag_undo::track(app, ui.ctx(), primary_pressed, primary_down, manipulator_dragging);
+    if editing {
+        crate::dialog_drag_undo::track(app, ui.ctx(), primary_pressed, primary_down, manipulator_dragging);
+    }
     {
         let platform = crate::tool_modifiers::Platform::of(ui.ctx());
         let held = crate::tool_modifiers::Held::new(mods, platform);
@@ -11176,8 +11185,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
-    let (held, hold_box) =
-        crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
+    let (held, hold_box) = if editing {
+        crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press)
+    } else {
+        (false, false)
+    };
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
     }
@@ -11191,7 +11203,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         &proj,
         &resp,
         rotating,
-        app.tool.is_none()
+        editing
+            && app.tool.is_none()
             && app.dialog.is_none()
             && !joint_handle_pointer
             && ui.is_enabled()
@@ -11382,6 +11395,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
         placement_note(app, &painter, overlay_rect);
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);
+    }
+
+    if !editing {
+        return;
     }
 
     // ---- interaction ----

@@ -5,6 +5,7 @@
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
 //! host page (no application bar or start page; nothing kept in the browser; #8517).
+//! `?view=URL` opens a design with camera controls only, without editing or browser persistence.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -37,6 +38,8 @@ mod pointer_stream;
 mod server;
 #[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
+#[cfg(any(target_arch = "wasm32", test))]
+mod teams;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
 #[cfg(all(target_arch = "wasm32", feature = "usage-stats"))]
@@ -70,6 +73,8 @@ struct Launch {
     embed: bool,
     /// `?embed=editor` (#8517): an editing embed in a host page that keeps the files itself.
     editor: bool,
+    /// A server design opened for camera navigation only.
+    view_only: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -79,13 +84,20 @@ impl Launch {
         let mut embed = false;
         for (key, value) in url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()) {
             match key.as_ref() {
-                "open" if launch.open.is_none() => launch.open = Some(value.into_owned()),
+                "open" if launch.open.is_none() && !launch.view_only => launch.open = Some(value.into_owned()),
+                "view" if !launch.view_only => {
+                    launch.open = Some(value.into_owned());
+                    launch.view_only = true;
+                }
                 "embed" if value == "editor" => launch.editor = true,
                 "embed" => embed = true,
                 _ => {}
             }
         }
-        launch.embed = embed && launch.open.is_some() && !launch.editor;
+        if launch.view_only {
+            launch.editor = false;
+        }
+        launch.embed = (embed || launch.view_only) && launch.open.is_some() && !launch.editor;
         launch
     }
 
@@ -1302,7 +1314,7 @@ mod web {
                         ui.label("Enter the token the server was started with. It is kept in this browser.");
                         let mut token = server.token_input.borrow_mut();
                         ui.horizontal(|ui| {
-                            let field = ui.add(egui::TextEdit::singleline(&mut *token).password(true).hint_text("Server token"));
+                            let field = ui_kit::password_field(ui, egui::Id::unique("solidcraft_server_token"), &mut token, "Server token");
                             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if (ui_kit::button(ui, "Connect", ui_kit::Button::Normal).clicked() || enter) && !token.trim().is_empty() {
                                 act = Some(("token", std::mem::take(&mut *token)));
@@ -1382,8 +1394,7 @@ mod web {
                         });
                         ui.horizontal(|ui| {
                             let mut name = server.token_name.borrow_mut();
-                            let field = ui.add(egui::TextEdit::singleline(&mut *name).hint_text("Token name, such as laptop Claude Code"));
-                            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let (enter, _) = ui_kit::text_field(ui, &mut name, "Token name, such as laptop Claude Code");
                             if (ui_kit::button(ui, "Make token", ui_kit::Button::Normal).clicked() || enter) && !name.trim().is_empty() {
                                 act = Some(("make_token", name.clone()));
                             }
@@ -1391,8 +1402,7 @@ mod web {
                     }
                     if let Some(name) = server.new_folder.borrow_mut().as_mut() {
                         ui.horizontal(|ui| {
-                            let field = ui.add(egui::TextEdit::singleline(name).hint_text("Folder name"));
-                            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let (enter, _) = ui_kit::text_field(ui, name, "Folder name");
                             if (ui_kit::button(ui, "Make folder", ui_kit::Button::Normal).clicked() || enter) && !name.trim().is_empty() {
                                 act = Some(("mkdir", name.clone()));
                             }
@@ -1435,7 +1445,7 @@ mod web {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label("Save as");
-                            if ui.add(egui::TextEdit::singleline(&mut save.name).hint_text("Name")).changed() {
+                            if ui_kit::text_field(ui, &mut save.name, "Name").1 {
                                 save.confirm = false;
                             }
                             let name = crate::server::design_name(&save.name);
@@ -1782,10 +1792,16 @@ mod web {
             self.load_other_tabs_prefs();
             self.tick_font(ctx);
             self.fetch_drawing_fonts(ctx);
-            self.app.logic(ctx);
+            if self.launch.view_only {
+                self.app.read_only_logic(ctx);
+            } else {
+                self.app.logic(ctx);
+            }
             self.form_check_worker.poll(ctx);
             self.api.poll();
-            self.space_mouse.logic(&mut self.app, ctx);
+            if !self.launch.view_only {
+                self.space_mouse.logic(&mut self.app, ctx);
+            }
             self.files_tick(ctx);
             self.store_view_memory();
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
@@ -1814,7 +1830,11 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            self.app.raw_input_hook_with_input(ctx, raw, input);
+            if self.launch.view_only {
+                self.app.pointers.begin_frame(input, &raw.events);
+            } else {
+                self.app.raw_input_hook_with_input(ctx, raw, input);
+            }
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
@@ -1822,14 +1842,29 @@ mod web {
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
                 ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome).edge("embed_header", ui_kit::Edge::Top).show(ui, |ui| {
-                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.open_full"), ui_kit::Button::Normal).clicked()
+                    if self.launch.view_only {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(solidcraft_ui_egui::tr!("teams.read_only_view", name = &self.app.session.doc.name));
+                            ui.hyperlink_to(solidcraft_ui_egui::tr!("teams.back_to_teams"), "/teams");
+                            if ui_kit::button(ui, solidcraft_ui_egui::tr!("cmd.view_fit"), ui_kit::Button::Normal).clicked() {
+                                let _ = self.app.run("view.fit", serde_json::json!({}));
+                            }
+                            if let Some((message, _, true)) = &self.app.status {
+                                ui.colored_label(ui.visuals().error_fg_color, message);
+                            }
+                        });
+                    } else if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.open_full"), ui_kit::Button::Normal).clicked()
                         && let (Some(window), Some(url)) = (web_sys::window(), &self.full_url)
                     {
                         let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener");
                     }
                 });
             }
-            self.app.ui(ui);
+            if self.launch.view_only {
+                self.app.read_only_ui(ui);
+            } else {
+                self.app.ui(ui);
+            }
             self.app.retain_view_pictures(frame.wgpu_render_state());
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             let ctx = ui.ctx().clone();
@@ -2090,7 +2125,7 @@ mod web {
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
                         crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
-                        let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
+                        let api = Api::install(sender, cc.egui_ctx.clone(), launch.view_only).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);
                         let full_url = window.location().href().ok().and_then(|value| url::Url::parse(&value).ok()).map(|url| launch.full_app_url(url));
@@ -2171,6 +2206,9 @@ fn main() {
     if compute_worker::start() {
         return;
     }
+    if teams::start() {
+        return;
+    }
     web::start();
 }
 
@@ -2182,6 +2220,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_mode_wins_over_edit_options_and_never_persists() {
+        for query in ["?view=/api/v1/files/part.sc", "?open=other&view=/api/v1/files/part.sc&embed=editor", "?view=/api/v1/files/part.sc&open=other"]
+        {
+            let launch = Launch::parse(query);
+            assert!(launch.view_only);
+            assert!(launch.embed);
+            assert!(!launch.editor);
+            assert!(!launch.persists());
+            assert_eq!(launch.open.as_deref(), Some("/api/v1/files/part.sc"));
+        }
+    }
 
     #[test]
     fn link_query_decodes_once_and_embed_disables_persistence() {

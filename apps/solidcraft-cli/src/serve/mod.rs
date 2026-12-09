@@ -4,11 +4,16 @@
 //! but the app's files and `/api/v1/health` needs the token; every file call is confined to the
 //! data folder. Plain HTTP on loopback by default: TLS is the reverse proxy's.
 
+// Without Teams, the helpers only it calls (token and session revocation, query strings) sit unused.
+#![cfg_attr(not(feature = "teams"), allow(dead_code))]
+
 mod access;
 mod auth;
 mod files;
 mod http;
 mod mcp;
+#[cfg(feature = "teams")]
+mod teams;
 mod web;
 
 use std::io::Write as _;
@@ -62,7 +67,10 @@ const OPTIONS: &[&str] = &[
     "--trusted-proxy",
     "--user-sessions",
 ];
-const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no-token"];
+const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no-token", "--teams", "--no-teams"];
+/// The largest JSON body of a Teams call.
+#[cfg(feature = "teams")]
+const MAX_TEAMS_BODY: u64 = 1 << 20;
 
 /// Several people (`--auth proxy`).
 struct People {
@@ -71,6 +79,9 @@ struct People {
     tokens: auth::Tokens,
     /// `--state DIR/audit.log`: one JSON line per change anyone makes.
     audit: std::path::PathBuf,
+    /// `--access FILE`, if given.
+    #[cfg_attr(not(feature = "teams"), allow(dead_code))]
+    access_file: Option<String>,
 }
 
 /// The audit log's name in `--state`.
@@ -89,9 +100,24 @@ struct Config {
     max_upload: u64,
     /// The design `--dir` named, relative to the folder: the browser app opens it at start.
     open: Option<String>,
+    /// SolidCraft Teams (`--auth proxy`, unless `--no-teams`).
+    #[cfg(feature = "teams")]
+    teams: Option<teams::Teams>,
+}
+
+impl Config {
+    fn teams_on(&self) -> bool {
+        #[cfg(feature = "teams")]
+        return self.teams.is_some();
+        #[cfg(not(feature = "teams"))]
+        false
+    }
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("admin") {
+        return admin(args.get(1..).unwrap_or(&[]));
+    }
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if OPTIONS.contains(&a.as_str()) {
@@ -128,6 +154,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("proxy") => true,
         Some(other) => return Err(format!("serve: --auth {other}: `token` (one token, the default) or `proxy` (several people)")),
     };
+    if args.iter().any(|a| a == "--teams") && !proxy_mode {
+        return Err("serve: --teams is for several people: add --auth proxy".into());
+    }
+    if args.iter().any(|a| a == "--teams") && args.iter().any(|a| a == "--no-teams") {
+        return Err("serve: give --teams or --no-teams, not both".into());
+    }
+    let teams_on = cfg!(feature = "teams") && proxy_mode && !args.iter().any(|a| a == "--no-teams");
+    if args.iter().any(|a| a == "--teams") && !cfg!(feature = "teams") {
+        return Err("serve: this build has no Teams (the `teams` cargo feature)".into());
+    }
     let people_flags = ["--access", "--state", "--proxy-secret-file", "--user-header", "--groups-header", "--trusted-proxy"];
     if !proxy_mode && let Some(f) = people_flags.iter().find(|f| args.iter().any(|a| a == *f)) {
         return Err(format!("serve: {f} is for several people: add --auth proxy"));
@@ -190,7 +226,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(h)
         };
         let state = std::path::PathBuf::from(need("--state")?);
-        let access = access::Access::load(need("--access")?).map_err(|e| format!("serve: {e}"))?;
+        let access_file = if teams_on { one("--access")? } else { Some(need("--access")?) };
+        let access = match access_file {
+            Some(f) => access::Access::load(f).map_err(|e| format!("serve: {e}"))?,
+            None => access::Access::default(),
+        };
         let tokens = auth::Tokens::open(&state).map_err(|e| format!("serve: {e}"))?;
         tokens.resolve_users(|user| access.resolve(user));
         Some(People {
@@ -203,6 +243,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             access,
             tokens,
             audit: state.join(AUDIT_FILE),
+            access_file: access_file.map(str::to_string),
         })
     } else {
         None
@@ -236,7 +277,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         return Err("serve: --state must be outside --dir: the tokens would be in the data folder".into());
     }
+    #[cfg(feature = "teams")]
+    let teams = match &people {
+        Some(p) if teams_on => {
+            let digest = match &p.access_file {
+                Some(f) => {
+                    let bytes = solidcraft_engine::io::vfs::read(f, 1 << 20).map_err(|e| format!("serve: --access {f}: {e}"))?;
+                    Some(auth::digest(&String::from_utf8_lossy(&bytes)).iter().map(|b| format!("{b:02x}")).collect::<String>())
+                }
+                None => None,
+            };
+            let t = teams::Teams::open(p.tokens.dir(), digest.map(|d| (&p.access, d))).map_err(|e| format!("serve: {e}"))?;
+            t.make_folders(store.root());
+            Some(t)
+        }
+        _ => None,
+    };
+    let _ = teams_on;
     let config = Arc::new(Config {
+        #[cfg(feature = "teams")]
+        teams,
         token_digest: token.as_deref().map(digest),
         people,
         open,
@@ -260,6 +320,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         config.store.root().display(),
         config.open.as_deref().map(|n| format!(", opening {n}")).unwrap_or_default(),
         match (&config.people, config.token_digest) {
+            (Some(_), _) if config.teams_on() => ", several people (--auth proxy), Teams at /teams",
             (Some(_), _) => ", several people (--auth proxy)",
             (None, None) => ", no token: this computer only",
             (None, Some(_)) => "",
@@ -346,7 +407,14 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
         if config.token_digest.as_ref().is_some_and(|want| auth::same(&digest(token), want)) {
             return Ok(Identity { id: "admin".into(), email: None, source: Source::Token, groups: Vec::new() });
         }
-        return people.tokens.find(token).ok_or_else(|| HttpError::new(401, "that token is not one of this server's (or it expired)"));
+        #[cfg_attr(not(feature = "teams"), allow(unused_mut))]
+        let mut who = people.tokens.find(token).ok_or_else(|| HttpError::new(401, "that token is not one of this server's (or it expired)"))?;
+        // With Teams a token's person is checked, and their roles resolved, on every request.
+        #[cfg(feature = "teams")]
+        if let Some(t) = &config.teams {
+            who.groups = t.token_user(&who.id)?;
+        }
+        return Ok(who);
     }
     if mcp {
         return Err(HttpError::new(
@@ -355,6 +423,11 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
         ));
     }
     let mut who = people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
+    #[cfg(feature = "teams")]
+    if let Some(t) = &config.teams {
+        who.id = t.sign_in(config.store.root(), &who.id, &who.groups)?;
+        return Ok(who);
+    }
     who.id = people.access.resolve(&who.id);
     Ok(who)
 }
@@ -363,6 +436,12 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
 fn scopes(config: &Config, who: &Identity) -> (PathScope, PathScope, access::Reach) {
     match &config.people {
         Some(people) if !(who.source == Source::Token) => {
+            #[cfg(feature = "teams")]
+            let reach = match &config.teams {
+                Some(t) => t.reach(&who.id, &who.groups),
+                None => people.access.reach(&who.id, &who.groups),
+            };
+            #[cfg(not(feature = "teams"))]
             let reach = people.access.reach(&who.id, &who.groups);
             let (http, mcp) = reach.scopes(config.store.root());
             (http, mcp, reach)
@@ -371,7 +450,7 @@ fn scopes(config: &Config, who: &Identity) -> (PathScope, PathScope, access::Rea
         _ => (
             config.store.scope().clone(),
             config.session_config.scope.clone(),
-            access::Reach { write: vec![String::new()], read: Vec::new(), admin: true, home: String::new() },
+            access::Reach { write: vec![String::new()], admin: true, ..access::Reach::default() },
         ),
     }
 }
@@ -428,6 +507,13 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     }
     let api = path == "/mcp" || path.starts_with("/mcp/") || path == "/api" || path.starts_with("/api/");
     if !api {
+        if config.teams_on() && (path == "/teams" || path.starts_with("/teams/")) {
+            return match (method, &config.site) {
+                ("GET" | "HEAD", Some(site)) => site.teams_index(),
+                ("GET" | "HEAD", None) => Err(HttpError::new(404, "this server has no browser app (start it with --web DIR)")),
+                _ => Err(HttpError::new(405, "GET only")),
+            };
+        }
         return match (method, &config.site) {
             ("GET" | "HEAD", Some(site)) => site.get(path),
             ("GET" | "HEAD", None) => Err(HttpError::new(404, "this server has no browser app (start it with --web DIR)")),
@@ -435,7 +521,7 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
         };
     }
     if !origin_allowed(config, head) {
-        return Err(HttpError::new(403, "requests from that origin are not allowed (the server's --allow-origin adds one)"));
+        return Err(HttpError::new(403, "requests from that origin are not allowed (the server's --allow-origin adds one)").with_code("origin"));
     }
     let mcp_call = path == "/mcp" || path.starts_with("/mcp/");
     let who = match identify(config, head, peer, mcp_call) {
@@ -445,8 +531,47 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             return Err(e);
         }
     };
+    // With Teams, a browser's state-changing call must say where it came from: the proxy's cookie
+    // is sent by the browser on its own, so a page elsewhere could otherwise post here.
+    if config.teams_on() && who.source == Source::Proxy && method != "GET" && method != "HEAD" {
+        let same_site = head.header("sec-fetch-site") == Some("same-origin");
+        if !(same_site || (head.header("origin").is_some() && origin_allowed(config, head))) {
+            return Err(HttpError::new(403, "a change from a browser must come from this server's own pages (Origin)").with_code("origin"));
+        }
+    }
     let (scope, mcp_scope, reach) = scopes(config, &who);
     let session = head.header("mcp-session-id");
+    #[cfg(feature = "teams")]
+    if let Some(t) = &config.teams {
+        let bearer = auth::bearer(head).ok().flatten();
+        let caller = teams::Caller {
+            id: who.id.clone(),
+            groups: who.groups.clone(),
+            via: match who.source {
+                Source::Proxy => "web",
+                Source::Pat if mcp_call => "mcp",
+                Source::Pat => "api",
+                Source::Token => "token",
+            },
+            token: who.source == Source::Token,
+            admin_tools: match who.source {
+                Source::Pat => bearer.is_some_and(|b| config.people.as_ref().is_some_and(|p| p.tokens.has_admin_tools(b))),
+                Source::Proxy | Source::Token => true,
+            },
+            reach: reach.clone(),
+            scope: scope.clone(),
+        };
+        if let Some(answer) = teams_answer(config, t, head, stream, &caller, &mcp_scope, session) {
+            if let Some(people) = &config.people
+                && method != "GET"
+                && method != "HEAD"
+                && path.starts_with("/api/")
+            {
+                audit(&people.audit, &who, method, path, answer.as_ref().map_or_else(|e| e.status, |r| r.status));
+            }
+            return answer;
+        }
+    }
     let answer = answer(config, head, stream, &who, &scope, &mcp_scope, &reach, session);
     if let Some(people) = &config.people
         && method != "GET"
@@ -498,7 +623,8 @@ fn answer(
                 "open": config.open,
                 "extensions": files::EXTENSIONS,
                 "auth": if config.people.is_some() { "proxy" } else { "token" },
-                "user": {"id": who.id, "email": who.email, "name": config.people.as_ref().and_then(|p| p.access.name(&who.id)), "source": who.source.name(), "admin": reach.admin, "home": reach.home, "write": reach.write, "read": reach.read},
+                "teams": config.teams_on(),
+                "user": {"id": who.id, "email": who.email, "name": display_name(config, &who.id), "source": who.source.name(), "admin": reach.admin, "home": reach.home, "write": reach.write, "read": reach.read, "view": reach.view},
             }),
         )),
         ("GET" | "HEAD", "/api/v1/files") => Ok(config.store.list(scope)),
@@ -516,7 +642,7 @@ fn answer(
             match method {
                 "GET" | "HEAD" => config.store.get(scope, rel),
                 "PUT" => config.store.put(scope, rel, head, stream, config.max_upload),
-                "DELETE" => config.store.delete(scope, rel, head),
+                "DELETE" => config.store.delete(scope, rel, head, None),
                 _ => Err(HttpError::new(405, "GET, PUT or DELETE")),
             }
         }
@@ -541,7 +667,19 @@ fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) 
             let body = head.read_body(stream, MAX_SMALL_BODY)?;
             let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| HttpError::new(400, format!("the body is not JSON: {e}")))?;
             let name = v.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
-            Ok(Response::json(201, &people.tokens.create(who, name)?))
+            let admin_tools = v.get("admin_tools").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let made = people.tokens.create(who, name, admin_tools)?;
+            #[cfg(feature = "teams")]
+            if let Some(t) = &config.teams {
+                let mut l = serde_json::Map::new();
+                l.insert("action".into(), json!("token.create"));
+                l.insert("target".into(), json!(who.id));
+                l.insert("actor".into(), json!(who.id));
+                l.insert("via".into(), json!("web"));
+                l.insert("after".into(), json!({"token": made["id"], "admin_tools": admin_tools}));
+                t.audit.append(l, teams::now()).map_err(|e| HttpError::new(500, e))?;
+            }
+            Ok(Response::json(201, &made))
         }
         ("DELETE", id) if !id.is_empty() => {
             people.tokens.revoke(&who.id, id)?;
@@ -549,4 +687,156 @@ fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) 
         }
         _ => Err(HttpError::new(405, "GET to list, POST {\"name\"} to make one, DELETE /api/v1/tokens/{id} to revoke one")),
     }
+}
+
+/// A person's display name, from the Teams directory or the access file.
+fn display_name(config: &Config, id: &str) -> Option<String> {
+    #[cfg(feature = "teams")]
+    if let Some(t) = &config.teams {
+        return t.name(id);
+    }
+    config.people.as_ref().and_then(|p| p.access.name(id).map(str::to_string))
+}
+
+/// `solidcraft-cli serve admin verify-audit --state DIR`: walk the Teams audit log's chain.
+fn admin(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "teams")]
+    if args.first().map(String::as_str) == Some("verify-audit") {
+        let state = crate::flags(args, "--state").first().copied().ok_or("serve admin verify-audit: --state DIR is required")?;
+        let file = std::path::Path::new(state).join(teams::audit::FILE);
+        return match teams::audit::verify_file(&file)? {
+            Ok(n) => {
+                println!("the audit log is whole: {n} lines");
+                Ok(())
+            }
+            Err(seq) => Err(format!("the audit log was changed: line {seq} doesn't follow the one before it")),
+        };
+    }
+    let _ = args;
+    Err("serve admin: `verify-audit --state DIR` (the Teams audit log)".into())
+}
+
+/// The Teams calls (docs/teams-api.md), or `None` when the request is for the rest of serve.
+#[cfg(feature = "teams")]
+fn teams_answer(
+    config: &Config,
+    t: &teams::Teams,
+    head: &Head,
+    stream: &mut TcpStream,
+    c: &teams::Caller,
+    mcp_scope: &PathScope,
+    session: Option<&str>,
+) -> Option<Result<Response, HttpError>> {
+    let (method, path) = (head.method.as_str(), head.path.as_str());
+    let people = config.people.as_ref()?;
+    let env = teams::Env { root: config.store.root(), tokens: &people.tokens, sessions: &config.sessions, store: &config.store };
+    if path == "/mcp" && method == "POST" {
+        return teams_mcp(config, t, &env, head, stream, c, mcp_scope, session);
+    }
+    let rest = path.strip_prefix("/api/v1/")?;
+    if let Some(rel) = rest.strip_prefix("thumbnail/") {
+        if method != "GET" && method != "HEAD" {
+            return Some(Err(HttpError::new(405, "GET only")));
+        }
+        return Some(teams::thumbnail(&env, c, rel).map(|png| Response::new(200, "image/png", png).with("Cache-Control", "no-store")));
+    }
+    // Folders seen only (viewers, view shares) list too.
+    if (rest == "folder" || rest.starts_with("folder/")) && (method == "GET" || method == "HEAD") {
+        let rel = rest.strip_prefix("folder").unwrap_or("").trim_start_matches('/');
+        return Some(config.store.folder(&c.reach.list_scope(config.store.root(), &c.scope), rel));
+    }
+    if let Some(rel) = rest.strip_prefix("files/") {
+        match method {
+            "DELETE" => {
+                let trash = |p: &std::path::Path| t.trash_file(p, rel, &c.id);
+                return Some(config.store.delete(&c.scope, rel, head, Some(&trash)));
+            }
+            "PUT" => {
+                let new = config.store.resolve(&c.scope, rel, true, true).map(|p| !p.exists()).unwrap_or(false);
+                let saved = config.store.put(&c.scope, rel, head, stream, config.max_upload);
+                if new && saved.is_ok() {
+                    t.set_owner_if_new(rel, &c.id);
+                }
+                return Some(saved);
+            }
+            _ => {}
+        }
+    }
+    teams::route(method, rest, &[], json!({}))?;
+    let body = if method == "GET" || method == "HEAD" {
+        json!({})
+    } else {
+        match head.read_body(stream, MAX_TEAMS_BODY) {
+            Ok(b) if b.iter().all(u8::is_ascii_whitespace) => json!({}),
+            Ok(b) => match serde_json::from_slice::<serde_json::Value>(&b) {
+                Ok(v @ serde_json::Value::Object(_)) => v,
+                Ok(_) => return Some(Err(HttpError::new(400, "the body is a JSON object"))),
+                Err(e) => return Some(Err(HttpError::new(400, format!("the body is not JSON: {e}")))),
+            },
+            Err(e) => return Some(Err(e)),
+        }
+    };
+    let (op, mut args) = teams::route(method, rest, &head.query, body)?;
+    if let Some(v) = head.header("if-match").and_then(|v| v.trim_matches('"').parse::<u64>().ok()) {
+        args["_if_match"] = json!(v);
+    }
+    Some(t.call(&env, c, op, &args).map(|(status, v)| if status == 204 { Response::empty(204) } else { Response::json(status, &v) }))
+}
+
+/// `POST /mcp` with Teams: its tools run here, as the session's person; `tools/list` gains them.
+#[cfg(feature = "teams")]
+#[allow(clippy::too_many_arguments)]
+fn teams_mcp(
+    config: &Config,
+    t: &teams::Teams,
+    env: &teams::Env,
+    head: &Head,
+    stream: &mut TcpStream,
+    c: &teams::Caller,
+    mcp_scope: &PathScope,
+    session: Option<&str>,
+) -> Option<Result<Response, HttpError>> {
+    let body = match head.read_body(stream, solidcraft_engine::MAX_LINE as u64) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let method = msg.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+    let tool = msg.get("params").and_then(|p| p.get("name")).and_then(serde_json::Value::as_str).unwrap_or("");
+    if method == "tools/call"
+        && let Some((_, op, _)) = teams::TOOLS.iter().find(|(name, _, _)| *name == tool)
+    {
+        let Some(sid) = session.filter(|s| config.sessions.has(&c.id, s)) else {
+            return Some(Err(HttpError::new(404, "no such session (it ended or the server restarted); initialize again")));
+        };
+        let args = msg.get("params").and_then(|p| p.get("arguments")).cloned().unwrap_or(json!({}));
+        let (text, is_error) = match t.call(env, c, op, &args) {
+            Ok((_, v)) => (v.to_string(), false),
+            Err(e) => (
+                match e.code {
+                    Some(code) => format!("{code}: {}", e.message),
+                    None => e.message,
+                },
+                true,
+            ),
+        };
+        let reply = json!({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"content": [{"type": "text", "text": text}], "isError": is_error}});
+        return Some(Ok(Response::json(200, &reply).with("Mcp-Session-Id", sid)));
+    }
+    let answer = config.sessions.post(&c.id, mcp_scope, session, &body);
+    if method != "tools/list" {
+        return Some(answer);
+    }
+    Some(answer.map(|r| {
+        let http::Body::Bytes(bytes) = &r.body else { return r };
+        let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return r };
+        if let Some(tools) = v.pointer_mut("/result/tools").and_then(serde_json::Value::as_array_mut) {
+            tools.extend(teams::tool_definitions());
+        }
+        let mut out = Response::new(r.status, "application/json", v.to_string().into_bytes());
+        for (name, value) in r.headers.into_iter().filter(|(n, _)| *n != "Content-Type") {
+            out = out.with(name, value);
+        }
+        out
+    }))
 }

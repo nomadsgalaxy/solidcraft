@@ -62,6 +62,21 @@ impl Store {
         self.judge(scope, path, rel, new, write, "file")
     }
 
+    /// A file or folder `rel` names (a folder when it has no design or model extension), judged
+    /// as [`Store::resolve`] does.
+    pub fn resolve_any(&self, scope: &PathScope, rel: &str, new: bool, write: bool) -> Result<PathBuf, HttpError> {
+        match check_relative(rel) {
+            Ok(p) => self.judge(scope, self.root.join(p), rel, new, write, "file"),
+            Err(_) => {
+                let p = check_folder(rel)?;
+                if rel.is_empty() {
+                    return Err(HttpError::new(400, "name a file or folder"));
+                }
+                self.judge(scope, self.root.join(p), rel, new, write, "folder")
+            }
+        }
+    }
+
     fn judge(&self, scope: &PathScope, path: PathBuf, rel: &str, new: bool, write: bool, what: &str) -> Result<PathBuf, HttpError> {
         let text = path.to_string_lossy();
         // Where it would lead first (existing folders resolved through links), so a path out of
@@ -197,8 +212,15 @@ impl Store {
         Ok(Response::json(200, &describe(rel, &meta)).with("ETag", etag(&meta)))
     }
 
-    /// `DELETE /api/v1/files/{rel}`: files only, never folders.
-    pub fn delete(&self, scope: &PathScope, rel: &str, head: &Head) -> Result<Response, HttpError> {
+    /// `DELETE /api/v1/files/{rel}`: files only, never folders. `remove` takes the file away
+    /// (Teams moves it to the trash); without it, it is unlinked.
+    pub fn delete(
+        &self,
+        scope: &PathScope,
+        rel: &str,
+        head: &Head,
+        remove: Option<&dyn Fn(&Path) -> Result<(), HttpError>>,
+    ) -> Result<Response, HttpError> {
         let path = self.resolve(scope, rel, false, true)?;
         let _held = REPLACE.lock().map_err(|_| HttpError::new(500, "the save lock is broken"))?;
         let meta = std::fs::symlink_metadata(&path).map_err(|e| not_found(rel, &e))?;
@@ -206,7 +228,10 @@ impl Store {
             return Err(HttpError::new(409, format!("{rel}: a folder; only files are deleted")));
         }
         precondition(head, std::fs::metadata(&path).ok().as_ref())?;
-        std::fs::remove_file(&path).map_err(|e| HttpError::new(500, format!("{rel}: could not delete: {e}")))?;
+        match remove {
+            Some(remove) => remove(&path)?,
+            None => std::fs::remove_file(&path).map_err(|e| HttpError::new(500, format!("{rel}: could not delete: {e}")))?,
+        }
         Ok(Response::empty(204))
     }
 }

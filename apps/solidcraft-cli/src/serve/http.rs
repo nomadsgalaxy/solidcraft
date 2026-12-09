@@ -15,11 +15,17 @@ pub const MAX_HEADERS: usize = 64;
 pub struct HttpError {
     pub status: u16,
     pub message: String,
+    /// A word a client acts on (`pending`, `disabled`, `origin`…), sent as `code`.
+    pub code: Option<&'static str>,
 }
 
 impl HttpError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        HttpError { status, message: message.into() }
+        HttpError { status, message: message.into(), code: None }
+    }
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
 }
 
@@ -29,6 +35,8 @@ pub struct Head {
     pub method: String,
     /// The path, percent-decoded, without the query.
     pub path: String,
+    /// The query string after `?`, as `(name, value)` pairs, percent-decoded (bad ones left out).
+    pub query: Vec<(String, String)>,
     /// Header names in lower case, values trimmed.
     pub headers: Vec<(String, String)>,
     /// What the client sent after the head in the same read: the start of the body.
@@ -132,6 +140,21 @@ pub fn read_head(stream: &mut impl Read) -> Result<Option<Head>, HttpError> {
         return Err(HttpError::new(400, "the request target must be a path"));
     }
     let raw_path = target.split(['?', '#']).next().unwrap_or("/");
+    let query = target
+        .split('#')
+        .next()
+        .and_then(|t| t.split_once('?'))
+        .map(|(_, q)| {
+            q.split('&')
+                .filter_map(|kv| {
+                    let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                    Some((percent_decode(&k.replace('+', " "))?, percent_decode(&v.replace('+', " "))?))
+                })
+                .filter(|(k, _)| !k.is_empty())
+                .take(32)
+                .collect()
+        })
+        .unwrap_or_default();
     let path = percent_decode(raw_path).ok_or_else(|| HttpError::new(400, "a bad percent escape in the path"))?;
     let mut headers = Vec::new();
     for line in lines {
@@ -151,7 +174,7 @@ pub fn read_head(stream: &mut impl Read) -> Result<Option<Head>, HttpError> {
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
     }
-    Ok(Some(Head { method: method.to_string(), path, headers, rest }))
+    Ok(Some(Head { method: method.to_string(), path, query, headers, rest }))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -204,7 +227,18 @@ impl Response {
         Response { status, headers: Vec::new(), body: Body::Bytes(Vec::new()) }
     }
     pub fn error(e: &HttpError) -> Self {
-        let mut r = Response::json(e.status, &serde_json::json!({"error": e.message}));
+        let code = e.code.or(match e.status {
+            400 => Some("bad_request"),
+            403 => Some("forbidden"),
+            409 => Some("conflict"),
+            412 => Some("stale"),
+            _ => None,
+        });
+        let body = match code {
+            Some(c) => serde_json::json!({"error": e.message, "code": c}),
+            None => serde_json::json!({"error": e.message}),
+        };
+        let mut r = Response::json(e.status, &body);
         if e.status == 401 {
             r = r.with("WWW-Authenticate", "Bearer");
         }

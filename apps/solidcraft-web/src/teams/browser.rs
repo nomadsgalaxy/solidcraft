@@ -1,0 +1,905 @@
+//! DOM listeners and bounded, same-origin REST calls. No access tokens are persisted here.
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use serde_json::Value;
+use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{Element, HtmlFormElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
+
+use super::{Page, escape, form_value, path_url, render, segment};
+
+const MAX_JSON: usize = 16 * 1024 * 1024;
+const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone)]
+struct App {
+    root: Element,
+    page: Page,
+    version: Rc<Cell<Option<u64>>>,
+    busy: Rc<Cell<bool>>,
+    confirmation: Rc<RefCell<Option<Confirmation>>>,
+}
+
+#[derive(Clone)]
+enum Confirmation {
+    Action(Element),
+    Form(HtmlFormElement),
+}
+
+fn js_error(e: JsValue) -> String {
+    e.as_string().unwrap_or_else(|| solidcraft_ui_egui::tr!("teams.browser_error", error = &format!("{e:?}")))
+}
+fn document() -> Option<web_sys::Document> {
+    web_sys::window().and_then(|w| w.document())
+}
+
+/// Return true when this launch belongs to Teams, so the CAD canvas never takes keyboard focus.
+pub fn start() -> bool {
+    let Some(window) = web_sys::window() else { return false };
+    let path = window.location().pathname().unwrap_or_default();
+    if path != "/teams" && !path.starts_with("/teams/") {
+        return false;
+    }
+    let Some(doc) = window.document() else { return true };
+    solidcraft_ui_egui::i18n::install();
+    doc.set_title(solidcraft_ui_egui::tr!("teams.solidcraft_teams"));
+    if let Some(viewport) = doc.query_selector("meta[name=viewport]").ok().flatten() {
+        let _ = viewport.set_attribute("content", "width=device-width,initial-scale=1");
+    }
+    for id in ["solidcraft_canvas", "solidcraft_loading"] {
+        if let Some(el) = doc.get_element_by_id(id) {
+            el.remove();
+        }
+    }
+    let Ok(style) = doc.create_element("style") else { return true };
+    style.set_text_content(Some(&(format!("{}{}", super::appearance::fonts(), super::appearance::css()))));
+    if let Some(head) = doc.head() {
+        let _ = head.append_child(&style);
+    }
+    let Ok(root) = doc.create_element("div") else { return true };
+    root.set_inner_html(&format!(
+        "<main><h1>{translated_0}</h1><p role=\"status\">{translated_1}</p></main>",
+        translated_1 = escape(solidcraft_ui_egui::tr!("teams.loading_your_teams")),
+        translated_0 = escape(solidcraft_ui_egui::tr!("teams.solidcraft_teams"))
+    ));
+    let Some(body) = doc.body() else { return true };
+    let _ = body.append_child(&root);
+    let app = App {
+        root,
+        page: Page::parse(&path, &window.location().search().unwrap_or_default()),
+        version: Rc::new(Cell::new(None)),
+        busy: Rc::new(Cell::new(false)),
+        confirmation: Rc::new(RefCell::new(None)),
+    };
+    app.listen();
+    spawn_local(async move {
+        if let Err(e) = app.load().await {
+            app.failure(&e);
+        }
+    });
+    true
+}
+
+impl App {
+    fn message(&self, message: &str, error: bool) {
+        if let Some(el) = document().and_then(|d| d.get_element_by_id("message")) {
+            el.set_text_content(Some(message));
+            el.set_class_name(if error { "error" } else { "" });
+            let _ = el.set_attribute("role", if error { "alert" } else { "status" });
+        }
+    }
+    fn failure(&self, error: &str) {
+        if document().and_then(|d| d.get_element_by_id("message")).is_none() {
+            self.root.set_inner_html(&format!("<main><h1>{translated_0}</h1><div id=\"message\" role=\"alert\"></div><p><a href=\"/teams\">{translated_1}</a> · <a href=\"/oauth2/sign_in?rd=%2Fteams\">{translated_2}</a></p></main>", translated_2 = escape(solidcraft_ui_egui::tr!("teams.sign_in")), translated_1 = escape(solidcraft_ui_egui::tr!("teams.try_again")), translated_0 = escape(solidcraft_ui_egui::tr!("teams.solidcraft_teams"))));
+        }
+        self.message(error, true);
+    }
+    async fn load(&self) -> Result<(), String> {
+        let me = request("GET", "/me", None, None).await?;
+        self.version.set(me["version"].as_u64());
+        let endpoint = self.page.endpoint();
+        let mut data = request("GET", &endpoint, None, None).await?;
+        if self.page.area == "item" {
+            let area = match data.get("kind").and_then(Value::as_str) {
+                Some("file") => "file",
+                Some("folder") => "folder",
+                _ => return Err(solidcraft_ui_egui::tr!("teams.the_server_returned_an_invalid_item_kind").into()),
+            };
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("path", &self.page.path);
+            return web_sys::window()
+                .ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?
+                .location()
+                .replace(&format!("/teams/{area}?{}", query.finish()))
+                .map_err(js_error);
+        }
+        if self.page.area == "file" {
+            let mut item = data;
+            if !item.is_object() {
+                return Err(solidcraft_ui_egui::tr!("teams.the_server_returned_invalid_item_metadata").into());
+            }
+            if item["can"]["delete"].as_bool() == Some(true) {
+                set_field(&mut item, "etag", serde_json::json!(file_etag(&self.page.path).await?))?;
+            }
+            data = serde_json::json!({"item":item});
+        } else if self.page.area == "folder" && !self.page.path.is_empty() {
+            let item = request("GET", &format!("/item/{}", path_url(&self.page.path)), None, None).await?;
+            if !item.is_object() {
+                return Err(solidcraft_ui_egui::tr!("teams.the_server_returned_invalid_item_metadata").into());
+            }
+            set_field(&mut data, "item", item)?;
+            if !super::text(&data["item"], "team").is_empty() {
+                let owners = request("GET", &format!("/owners/{}", path_url(&self.page.path)), None, None).await?;
+                set_field(&mut data, "owners", owners)?;
+            }
+        } else if matches!(self.page.area.as_str(), "settings" | "permissions" | "members") {
+            let catalog = request("GET", "/abilities", None, None).await?;
+            set_field(&mut data, "ability_catalog", catalog)?;
+        }
+        if self.page.area == "admin/user" || self.page.area == "admin/users" {
+            let teams = request("GET", "/teams", None, None).await?;
+            let catalog = request("GET", "/abilities", None, None).await?;
+            set_field(&mut data, "assignment_teams", teams)?;
+            set_field(&mut data, "ability_catalog", catalog)?;
+        }
+        let team = if self.page.team.is_empty() {
+            Value::Null
+        } else if matches!(self.page.area.as_str(), "team" | "settings" | "members" | "permissions") {
+            data.clone()
+        } else {
+            request("GET", &format!("/teams/{}", segment(&self.page.team)), None, None).await?
+        };
+        self.version.set(data["version"].as_u64().or(team["version"].as_u64()).or(self.version.get()));
+        self.root.set_inner_html(&render(&self.page, &me, &data, &team));
+        if let Some(heading) = document().and_then(|d| d.get_element_by_id("page-title")).and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+            let _ = heading.focus();
+        }
+        if web_sys::window().and_then(|w| w.location().hash().ok()).as_deref() == Some("#share-item")
+            && let Some(share) = document().and_then(|d| d.get_element_by_id("share-item")).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            share.scroll_into_view();
+            let _ = share.focus();
+        }
+        Ok(())
+    }
+    fn listen(&self) {
+        let app = self.clone();
+        let submit = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Some(form) = event.target().and_then(|t| t.dyn_into::<HtmlFormElement>().ok()) else { return };
+            if !form.has_attribute("data-method") {
+                return;
+            }
+            event.prevent_default();
+            let app = app.clone();
+            spawn_local(async move {
+                app.submit(form).await;
+            });
+        });
+        let _ = self.root.add_event_listener_with_callback("submit", submit.as_ref().unchecked_ref());
+        submit.forget();
+        let app = self.clone();
+        let click = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
+            if target.closest("[data-cancel-confirm]").ok().flatten().is_some() {
+                app.cancel_confirmation();
+                return;
+            }
+            if target.closest("[data-accept-confirm]").ok().flatten().is_some() {
+                let pending = app.confirmation.try_borrow_mut().ok().and_then(|mut p| p.take());
+                if let Some(panel) = document().and_then(|d| d.get_element_by_id("confirmation")) {
+                    panel.remove();
+                }
+                let app = app.clone();
+                spawn_local(async move {
+                    match pending {
+                        Some(Confirmation::Action(button)) => app.button_now(button).await,
+                        Some(Confirmation::Form(form)) => app.submit_now(form).await,
+                        None => {}
+                    }
+                });
+                return;
+            }
+            if let Some(edit) = target.closest("[data-edit-group]").ok().flatten() {
+                if let Some(form) = app.root.query_selector("form[data-group-roles]").ok().flatten() {
+                    if let Some(group) = form.query_selector("input[name=_group]").ok().flatten().and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+                    {
+                        group.set_value(&edit.get_attribute("data-edit-group").unwrap_or_default());
+                        let _ = group.focus();
+                    }
+                    if let Some(role) = form.query_selector("select[name=role]").ok().flatten().and_then(|e| e.dyn_into::<HtmlSelectElement>().ok()) {
+                        role.set_value(&edit.get_attribute("data-group-role").unwrap_or_default());
+                    }
+                }
+                return;
+            }
+            if let Some(edit) = target.closest("[data-edit-member]").ok().flatten() {
+                if let Some(panel) = app.root.query_selector(".member-editor").ok().flatten() {
+                    if let Some(user) = panel.query_selector("input[name=_user]").ok().flatten().and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                        user.set_value(&edit.get_attribute("data-edit-member").unwrap_or_default());
+                        let _ = user.focus();
+                    }
+                    if let Some(role) = panel.query_selector("select[name=role]").ok().flatten().and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+                    {
+                        role.set_value(&edit.get_attribute("data-member-role").unwrap_or_default());
+                    }
+                    if let Some(summary) = panel.query_selector("[data-member-role-summary]").ok().flatten() {
+                        summary.set_text_content(Some(&solidcraft_ui_egui::tr!(
+                            "teams.role_member",
+                            user = &edit.get_attribute("data-edit-member").unwrap_or_default(),
+                            role = super::role_label(&edit.get_attribute("data-member-role").unwrap_or_default())
+                        )));
+                    }
+                }
+                return;
+            }
+            if let Some(remove) = target.closest("[data-remove-team]").ok().flatten() {
+                if let Some(row) = remove.closest("[data-team-assignment]").ok().flatten() {
+                    row.remove();
+                }
+                return;
+            }
+            if let Some(add) = target.closest("[data-add-team]").ok().flatten() {
+                if let Some(picker) = add.closest("[data-team-picker]").ok().flatten() {
+                    let team = picker.query_selector("[data-team-choice]").ok().flatten().and_then(|e| e.dyn_into::<HtmlSelectElement>().ok());
+                    let role = picker.query_selector("[data-role-choice]").ok().flatten().and_then(|e| e.dyn_into::<HtmlSelectElement>().ok());
+                    if let (Some(team), Some(role)) = (team, role) {
+                        if team.value().is_empty() || role.value().is_empty() {
+                            return;
+                        }
+                        let name = team.selected_options().item(0).and_then(|n| n.text_content()).unwrap_or_default();
+                        if let Some(rows) = picker.query_selector("[data-team-assignments]").ok().flatten() {
+                            if let Ok(existing) = rows.query_selector_all("[data-team-assignment]") {
+                                for i in 0..existing.length() {
+                                    if let Some(row) = existing.item(i).and_then(|n| n.dyn_into::<Element>().ok())
+                                        && row.get_attribute("data-team-assignment").as_deref() == Some(team.value().as_str())
+                                    {
+                                        row.remove();
+                                    }
+                                }
+                            }
+                            let _ = rows.insert_adjacent_html("beforeend", &super::assignment_row(&team.value(), &name, &role.value()));
+                        }
+                    }
+                }
+                return;
+            }
+            if target.closest("#upload-button").ok().flatten().is_some() {
+                let files = document()
+                    .and_then(|d| d.get_element_by_id("upload"))
+                    .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+                    .and_then(|e| e.files());
+                if let Some(files) = files {
+                    let app = app.clone();
+                    spawn_local(async move {
+                        app.upload(files).await;
+                    });
+                }
+                return;
+            }
+            let Some(button) = target.closest("button[data-method]").ok().flatten() else { return };
+            event.prevent_default();
+            let app = app.clone();
+            spawn_local(async move {
+                app.run_action(button).await;
+            });
+        });
+        let _ = self.root.add_event_listener_with_callback("click", click.as_ref().unchecked_ref());
+        click.forget();
+        let app = self.clone();
+        let change = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Some(select) = event.target().and_then(|t| t.dyn_into::<HtmlSelectElement>().ok()) else { return };
+            if !select.has_attribute("data-team-choice") {
+                return;
+            }
+            let Some(picker) = select.closest("[data-team-picker]").ok().flatten() else { return };
+            let app = app.clone();
+            spawn_local(async move {
+                if let Err(e) = app.team_roles(picker, select).await {
+                    app.failure(&e);
+                }
+            });
+        });
+        let _ = self.root.add_event_listener_with_callback("change", change.as_ref().unchecked_ref());
+        change.forget();
+        let app = self.clone();
+        let keys = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |event: web_sys::KeyboardEvent| {
+            if event.key() == "Enter"
+                && let Some(input) = event.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+                && input.type_() == "checkbox"
+                && !input.disabled()
+            {
+                event.prevent_default();
+                input.set_checked(!input.checked());
+            }
+            if event.key() == "Escape" && document().and_then(|d| d.get_element_by_id("confirmation")).is_some() {
+                event.prevent_default();
+                app.cancel_confirmation();
+            } else if event.key() == "Escape"
+                && let Some(menu) = event.target().and_then(|t| t.dyn_into::<Element>().ok()).and_then(|e| e.closest("details[open]").ok().flatten())
+            {
+                event.prevent_default();
+                let _ = menu.remove_attribute("open");
+                if let Some(summary) = menu.query_selector("summary").ok().flatten().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+                    let _ = summary.focus();
+                }
+            }
+        });
+        let _ = self.root.add_event_listener_with_callback("keydown", keys.as_ref().unchecked_ref());
+        keys.forget();
+        let toggle = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Some(menu) =
+                event.target().and_then(|t| t.dyn_into::<Element>().ok()).filter(|e| e.has_attribute("data-item-menu") && e.has_attribute("open"))
+            else {
+                return;
+            };
+            let Some(path) = menu.get_attribute("data-item-menu") else { return };
+            spawn_local(async move {
+                let item = request("GET", &format!("/item/{}", path_url(&path)), None, None).await;
+                let allowed =
+                    item.ok().is_some_and(|item| ["share_view", "share_read", "share_write"].iter().any(|a| item["can"][a].as_bool() == Some(true)));
+                if let Some(share) = menu.query_selector("[data-row-share]").ok().flatten() {
+                    if allowed {
+                        let _ = share.remove_attribute("hidden");
+                    } else {
+                        let _ = share.set_attribute("hidden", "");
+                    }
+                }
+            });
+        });
+        let _ = self.root.add_event_listener_with_callback_and_bool("toggle", toggle.as_ref().unchecked_ref(), true);
+        toggle.forget();
+        let on_image_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Some(img) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
+            if img.tag_name() != "IMG" {
+                return;
+            }
+            if let Some(preview) = img.closest(".file-preview").ok().flatten() {
+                let _ = img.set_attribute("hidden", "");
+                if let Some(note) = preview.query_selector("p").ok().flatten() {
+                    note.set_text_content(Some(solidcraft_ui_egui::tr!("teams.no_thumbnail_is_available")));
+                }
+            }
+        });
+        let _ = self.root.add_event_listener_with_callback_and_bool("error", on_image_error.as_ref().unchecked_ref(), true);
+        on_image_error.forget();
+        for event_name in ["dragover", "dragleave", "drop"] {
+            let app = self.clone();
+            let listener = Closure::<dyn FnMut(web_sys::DragEvent)>::new(move |event: web_sys::DragEvent| {
+                let Some(zone) = event.target().and_then(|t| t.dyn_into::<Element>().ok()).and_then(|e| e.closest("[data-upload]").ok().flatten())
+                else {
+                    return;
+                };
+                event.prevent_default();
+                zone.set_class_name(if event.type_() == "dragover" { "dropzone dragover" } else { "dropzone" });
+                if event.type_() == "drop"
+                    && let Some(files) = event.data_transfer().and_then(|t| t.files())
+                {
+                    let app = app.clone();
+                    spawn_local(async move {
+                        app.upload(files).await;
+                    });
+                }
+            });
+            let _ = self.root.add_event_listener_with_callback(event_name, listener.as_ref().unchecked_ref());
+            listener.forget();
+        }
+    }
+    fn confirm(&self, action: Confirmation, message: &str, label: &str) {
+        if self.busy.get() {
+            return;
+        }
+        if let Ok(mut pending) = self.confirmation.try_borrow_mut() {
+            *pending = Some(action);
+        } else {
+            return;
+        }
+        if let Some(old) = document().and_then(|d| d.get_element_by_id("confirmation")) {
+            old.remove();
+        }
+        if let Some(main) = self.root.query_selector("main").ok().flatten() {
+            let _=main.insert_adjacent_html("afterbegin", &format!("<section id=\"confirmation\" class=\"confirmation\" role=\"alertdialog\" aria-labelledby=\"confirm-title\" aria-describedby=\"confirm-description\"><h2 id=\"confirm-title\">{}</h2><p id=\"confirm-description\">{}</p><div class=\"form-footer\"><button type=\"button\" data-cancel-confirm>{translated_0}</button><button type=\"button\" class=\"danger\" data-accept-confirm>{}</button></div></section>",escape(label),escape(message),escape(label), translated_0 = escape(solidcraft_ui_egui::tr!("teams.cancel"))));
+            if let Some(cancel) = main.query_selector("[data-cancel-confirm]").ok().flatten().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let _ = cancel.focus();
+            }
+        }
+    }
+    fn cancel_confirmation(&self) {
+        let pending = self.confirmation.try_borrow_mut().ok().and_then(|mut p| p.take());
+        if let Some(panel) = document().and_then(|d| d.get_element_by_id("confirmation")) {
+            panel.remove();
+        }
+        let origin = match pending {
+            Some(Confirmation::Action(b)) => Some(b),
+            Some(Confirmation::Form(f)) => f.query_selector("button[type=submit]").ok().flatten(),
+            None => None,
+        };
+        if let Some(origin) = origin.and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+            let _ = origin.focus();
+        }
+    }
+    async fn team_roles(&self, picker: Element, team: HtmlSelectElement) -> Result<(), String> {
+        let role = picker
+            .query_selector("[data-role-choice]")
+            .map_err(js_error)?
+            .ok_or(solidcraft_ui_egui::tr!("teams.missing_role_picker"))?
+            .dyn_into::<HtmlSelectElement>()
+            .map_err(|e| js_error(e.into()))?;
+        let add = picker.query_selector("[data-add-team]").map_err(js_error)?.ok_or(solidcraft_ui_egui::tr!("teams.missing_add_button"))?;
+        let status = picker.query_selector("[data-picker-status]").map_err(js_error)?;
+        role.set_disabled(true);
+        let _ = add.set_attribute("disabled", "");
+        role.set_inner_html(&format!(
+            "<option value=\"\">{translated_0}</option>",
+            translated_0 = escape(solidcraft_ui_egui::tr!("teams.choose_a_team_first"))
+        ));
+        let id = team.value();
+        if id.is_empty() {
+            return Ok(());
+        }
+        if let Some(status) = &status {
+            status.set_text_content(Some(solidcraft_ui_egui::tr!("teams.loading_team_permissions")));
+        }
+        let detail = request("GET", &format!("/teams/{}", segment(&id)), None, None).await?;
+        if team.value() != id {
+            return Ok(());
+        }
+        let catalog: Value = serde_json::from_str(&picker.get_attribute("data-catalog").unwrap_or_default())
+            .map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_ability_catalog"))?;
+        let roles = super::grantable_team_roles(
+            picker.get_attribute("data-admin").as_deref() == Some("true"),
+            picker.get_attribute("data-user-manager").as_deref() == Some("true"),
+            &detail,
+            &catalog,
+        );
+        let html = roles
+            .iter()
+            .map(|r| format!("<option value=\"{}\">{}</option>", escape(r), escape(&super::role_choice(r, &detail, &catalog))))
+            .collect::<String>();
+        role.set_inner_html(&html);
+        role.set_disabled(roles.is_empty());
+        if !roles.is_empty() {
+            let _ = add.remove_attribute("disabled");
+        }
+        if let Some(status) = status {
+            status.set_text_content(Some(if roles.is_empty() {
+                solidcraft_ui_egui::tr!("teams.you_cannot_assign_a_role_in_this_team")
+            } else {
+                solidcraft_ui_egui::tr!("teams.roles_follow_this_team_s_configured_permissions")
+            }));
+        }
+        Ok(())
+    }
+    fn begin(&self) -> bool {
+        if self.busy.replace(true) {
+            return false;
+        }
+        let _ = self.root.set_attribute("aria-busy", "true");
+        if let Ok(buttons) = self.root.query_selector_all("button") {
+            for i in 0..buttons.length() {
+                if let Some(button) = buttons.item(i).and_then(|e| e.dyn_into::<Element>().ok())
+                    && !button.has_attribute("disabled")
+                {
+                    let _ = button.set_attribute("data-busy-disabled", "");
+                    let _ = button.set_attribute("disabled", "");
+                }
+            }
+        }
+        true
+    }
+    fn end(&self) {
+        self.busy.set(false);
+        let _ = self.root.remove_attribute("aria-busy");
+        if let Ok(buttons) = self.root.query_selector_all("button[data-busy-disabled]") {
+            for i in 0..buttons.length() {
+                if let Some(button) = buttons.item(i).and_then(|e| e.dyn_into::<Element>().ok()) {
+                    let _ = button.remove_attribute("data-busy-disabled");
+                    let _ = button.remove_attribute("disabled");
+                }
+            }
+        }
+    }
+    async fn submit(&self, form: HtmlFormElement) {
+        if form.get_attribute("data-method").as_deref() == Some("DELETE")
+            && form.get_attribute("data-endpoint").is_some_and(|p| p.starts_with("/admin/users/"))
+        {
+            self.confirm(
+                Confirmation::Form(form),
+                solidcraft_ui_egui::tr!("teams.delete_this_disabled_user_and_move_their_home_using_the_selected_option_this_action_cannot_be"),
+                solidcraft_ui_egui::tr!("teams.delete_user"),
+            );
+            return;
+        }
+        self.submit_now(form).await;
+    }
+    async fn submit_now(&self, form: HtmlFormElement) {
+        if !self.begin() {
+            return;
+        }
+        let result = self.submit_inner(&form).await;
+        self.end();
+        if let Err(error) = result {
+            self.failure(&error);
+        }
+    }
+    async fn submit_inner(&self, form: &HtmlFormElement) -> Result<(), String> {
+        let elements = form.query_selector_all("input[name],select[name],textarea[name]").map_err(js_error)?;
+        let mut fields = Vec::new();
+        for i in 0..elements.length() {
+            let Some(el) = elements.item(i).and_then(|n| n.dyn_into::<Element>().ok()) else { continue };
+            let name = el.get_attribute("name").unwrap_or_default();
+            let (value, kind) = if let Some(input) = el.dyn_ref::<HtmlInputElement>() {
+                if input.type_() == "checkbox" {
+                    (input.checked().to_string(), "bool".into())
+                } else {
+                    (input.value(), if name == "expires" || name == "trash_days" { "number".into() } else { "text".into() })
+                }
+            } else if let Some(select) = el.dyn_ref::<HtmlSelectElement>() {
+                (select.value(), "text".into())
+            } else if let Some(area) = el.dyn_ref::<HtmlTextAreaElement>() {
+                (area.value(), el.get_attribute("data-kind").unwrap_or_default())
+            } else {
+                continue;
+            };
+            fields.push((name, value, kind));
+        }
+        let value = |key: &str| fields.iter().find(|(n, _, _)| n == key).map(|(_, v, _)| v.clone()).unwrap_or_default();
+        let method = form.get_attribute("data-method").unwrap_or_default();
+        let mut endpoint = form.get_attribute("data-endpoint").unwrap_or_default();
+        endpoint = endpoint.replace("{user}", &segment(&value("_user")));
+        if endpoint.contains("{folder}") {
+            let folder = value("_folder");
+            if folder.is_empty() || folder.contains(['/', '\\']) || folder == "." || folder == ".." {
+                return Err(solidcraft_ui_egui::tr!("teams.enter_one_folder_name").into());
+            }
+            endpoint = endpoint.replace("{folder}", &path_url(&crate::server::join(&self.page.path, &folder)));
+        }
+        if method == "DELETE" && !value("_home").is_empty() {
+            let home = if value("_home") == "transfer" { format!("transfer:{}", value("_transfer")) } else { value("_home") };
+            endpoint += &format!("?home={}", segment(&home));
+        }
+        let mut body = form_value(&fields)?;
+        if let Some(groups) = form.get_attribute("data-group-roles") {
+            let mut groups: Value = serde_json::from_str(&groups).map_err(|_| solidcraft_ui_egui::tr!("teams.expected_an_object_for_form_values"))?;
+            let group = value("_group");
+            let group = group.trim();
+            if group.is_empty() {
+                return Err(solidcraft_ui_egui::tr!("teams.enter_group_name").into());
+            }
+            set_field(&mut groups, group, serde_json::json!(value("role")))?;
+            body = serde_json::json!({"group_roles":groups});
+        }
+        if let Some(members) = form.get_attribute("data-project-members") {
+            let mut members: Value = serde_json::from_str(&members).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_ability_catalog"))?;
+            let user = value("_user");
+            if user.is_empty() {
+                return Err(solidcraft_ui_egui::tr!("teams.user_id").into());
+            }
+            set_field(&mut members, &user, serde_json::json!(value("role")))?;
+            body = serde_json::json!({"members":members});
+        }
+        if method == "GET" {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            for (key, value, _) in &fields {
+                if !value.is_empty() {
+                    query.append_pair(key, value);
+                }
+            }
+            let data = request("GET", &format!("{endpoint}?{}", query.finish()), None, None).await?;
+            if let Some(main) = self.root.query_selector("main").ok().flatten() {
+                // Only the result table changes: keep filter fields and keyboard focus in place.
+                if let Some(table) = main.query_selector(".table-wrap").ok().flatten() {
+                    table.remove();
+                }
+                let result = super::audit_table(&data);
+                main.insert_adjacent_html("beforeend", &result).map_err(js_error)?;
+            }
+            self.message(solidcraft_ui_egui::tr!("teams.filters_applied"), false);
+            return Ok(());
+        }
+        let version = form.get_attribute("data-version").and_then(|v| v.parse::<u64>().ok()).or(self.version.get());
+        let response = request(&method, &endpoint, Some(&body), version).await?;
+        if endpoint == "/tokens" && method == "POST" {
+            self.show_result(&response, solidcraft_ui_egui::tr!("teams.created_copy_the_token_before_leaving_this_page"));
+            return Ok(());
+        }
+        if method == "DELETE" && endpoint.starts_with("/admin/users/") {
+            return navigate("/teams/admin/users");
+        }
+        if endpoint.ends_with(":approve")
+            && let Some(id) = response.get("id").and_then(Value::as_str)
+            && id != self.page.user.as_str()
+        {
+            return navigate(&format!("/teams/admin/user?user={}", segment(id)));
+        }
+        if method == "POST" && endpoint.starts_with("/files/") && endpoint.ends_with(":move") {
+            let path = response
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or(solidcraft_ui_egui::tr!("teams.the_server_did_not_return_the_moved_item_s_path"))?;
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("path", path);
+            if !self.page.team.is_empty() && path.starts_with(&format!("teams/{}/", self.page.team)) {
+                query.append_pair("team", &self.page.team);
+            }
+            return navigate(&format!("/teams/{}?{}", if self.page.area == "file" { "file" } else { "folder" }, query.finish()));
+        }
+        self.load().await?;
+        self.show_result(&response, solidcraft_ui_egui::tr!("teams.saved"));
+        Ok(())
+    }
+    fn show_result(&self, result: &Value, success: &str) {
+        if let Some(secret) = result.get("token").and_then(Value::as_str).or_else(|| result.get("secret").and_then(Value::as_str)) {
+            self.message(&solidcraft_ui_egui::tr!("teams.copy_token", token = secret), false);
+        } else if result.get("pats_revoked").is_some() {
+            self.message(
+                &solidcraft_ui_egui::tr!(
+                    "teams.disabled_effects",
+                    tokens = &result["pats_revoked"].to_string(),
+                    sessions = &result["sessions_ended"].to_string(),
+                    shares = &result["shares_revoked"].to_string()
+                ),
+                false,
+            );
+        } else if success == solidcraft_ui_egui::tr!("teams.results") {
+            self.message(&format!("{success}\n{}", serde_json::to_string_pretty(result).unwrap_or_default()), false);
+        } else {
+            self.message(success, false);
+        }
+    }
+    async fn run_action(&self, button: Element) {
+        let confirm = button.get_attribute("data-confirm").unwrap_or_default();
+        if !confirm.is_empty() {
+            let label = button.text_content().unwrap_or_else(|| solidcraft_ui_egui::tr!("teams.continue").into());
+            self.confirm(Confirmation::Action(button), &confirm, &label);
+            return;
+        }
+        self.button_now(button).await;
+    }
+    async fn button_now(&self, button: Element) {
+        if !self.begin() {
+            return;
+        }
+        let method = button.get_attribute("data-method").unwrap_or_default();
+        let endpoint = button.get_attribute("data-endpoint").unwrap_or_default();
+        let body = if let Some(body) = button.get_attribute("data-body") {
+            match serde_json::from_str(&body) {
+                Ok(body) => Some(body),
+                Err(_) => {
+                    self.end();
+                    self.failure(solidcraft_ui_egui::tr!("teams.expected_an_object_for_form_values"));
+                    return;
+                }
+            }
+        } else if method == "POST" {
+            Some(serde_json::json!({}))
+        } else {
+            None
+        };
+        let etag = button.closest("[data-etag]").ok().flatten().and_then(|el| el.get_attribute("data-etag")).filter(|s| !s.is_empty());
+        let result = if etag.is_some() {
+            request_with_match(&method, &endpoint, body.as_ref(), etag.as_deref()).await
+        } else {
+            request(&method, &endpoint, body.as_ref(), self.version.get()).await
+        };
+        match result {
+            Ok(value) if method == "GET" => {
+                self.show_result(&value, solidcraft_ui_egui::tr!("teams.results"));
+                if endpoint.ends_with("/tokens")
+                    && let Some(el) = document().and_then(|d| d.get_element_by_id("message"))
+                {
+                    let mut html = String::new();
+                    for t in super::rows(&value["tokens"]) {
+                        html += &format!(
+                            "<p>{}: {}</p>",
+                            escape(super::text(t, "name")),
+                            super::action(
+                                solidcraft_ui_egui::tr!("teams.revoke_token"),
+                                "DELETE",
+                                &format!("/admin/tokens/{}", segment(super::text(t, "id"))),
+                                solidcraft_ui_egui::tr!("teams.revoke_this_token")
+                            )
+                        );
+                    }
+                    let _ = el.insert_adjacent_html("beforeend", &html);
+                }
+            }
+            Ok(_) if endpoint.starts_with("/admin/users/") && endpoint.ends_with(":reject") => {
+                if let Err(error) = navigate("/teams/admin/users") {
+                    self.failure(&error);
+                }
+            }
+            Ok(_) if method == "DELETE" && (endpoint.starts_with("/files/") || endpoint.starts_with("/folder/")) => {
+                let mut query = url::form_urlencoded::Serializer::new(String::new());
+                query.append_pair("path", &crate::server::parent(&self.page.path));
+                if !self.page.team.is_empty() {
+                    query.append_pair("team", &self.page.team);
+                }
+                if let Err(error) = navigate(&format!("/teams/folder?{}", query.finish())) {
+                    self.failure(&error);
+                }
+            }
+            Ok(_) if method == "DELETE" && endpoint == format!("/teams/{}", segment(&self.page.team)) => {
+                if let Err(error) = navigate("/teams") {
+                    self.failure(&error);
+                }
+            }
+            Ok(value) => match self.load().await {
+                Ok(()) => self.show_result(&value, solidcraft_ui_egui::tr!("teams.done")),
+                Err(e) => self.failure(&e),
+            },
+            Err(error) => self.failure(&error),
+        }
+        self.end();
+    }
+    async fn upload(&self, files: web_sys::FileList) {
+        if !self.begin() {
+            return;
+        }
+        let result = self.upload_inner(files).await;
+        self.end();
+        if let Err(e) = result {
+            self.failure(&e);
+        }
+    }
+    async fn upload_inner(&self, files: web_sys::FileList) -> Result<(), String> {
+        if files.length() == 0 {
+            return Err(solidcraft_ui_egui::tr!("teams.choose_files_to_upload").into());
+        }
+        if files.length() > 100 {
+            return Err(solidcraft_ui_egui::tr!("teams.upload_at_most_100_files_at_a_time").into());
+        }
+        let max = request("GET", "/info", None, None).await.ok().and_then(|v| v["max_upload"].as_u64()).unwrap_or(MAX_UPLOAD).min(MAX_UPLOAD);
+        let mut done = 0;
+        for i in 0..files.length() {
+            let Some(file) = files.get(i) else { continue };
+            if !super::visible_file(&file.name()) {
+                return Err(solidcraft_ui_egui::tr!("teams.this_file_type_is_not_available_in_teams").into());
+            }
+            let size = file.size();
+            if !size.is_finite() || size < 0.0 || size > max as f64 {
+                return Err(solidcraft_ui_egui::tr!("teams.upload_too_large", file = &file.name(), limit = &max.to_string()));
+            }
+            if file.name().contains(['/', '\\']) || file.name().starts_with('.') {
+                return Err(solidcraft_ui_egui::tr!("teams.file_names_must_not_start_with_a_dot_or_contain_path_separators").into());
+            }
+            let rel = crate::server::join(&self.page.path, &file.name());
+            let endpoint = format!("/api/v1/files/{}", path_url(&rel));
+            // Creation requires absence: another person's concurrent upload is preserved too.
+            let init = web_sys::RequestInit::new();
+            init.set_method("PUT");
+            init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+            init.set_redirect(web_sys::RequestRedirect::Error);
+            init.set_body(file.as_ref());
+            let headers = web_sys::Headers::new().map_err(js_error)?;
+            headers.set("If-None-Match", "*").map_err(js_error)?;
+            headers.set("Content-Type", "application/octet-stream").map_err(js_error)?;
+            init.set_headers(headers.as_ref());
+            self.message(
+                &solidcraft_ui_egui::tr!(
+                    "teams.upload_progress",
+                    file = &file.name(),
+                    current = &(i + 1).to_string(),
+                    total = &files.length().to_string()
+                ),
+                false,
+            );
+            let window = web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?;
+            let response = JsFuture::from(window.fetch_with_str_and_init(&endpoint, &init))
+                .await
+                .map_err(js_error)?
+                .dyn_into::<web_sys::Response>()
+                .map_err(js_error)?;
+            decode_response(response).await?;
+            done += 1;
+            if let Some(progress) = document().and_then(|d| d.get_element_by_id("upload-progress")) {
+                let _ = progress.remove_attribute("hidden");
+                let _ = progress.set_attribute("max", &files.length().to_string());
+                let _ = progress.set_attribute("value", &done.to_string());
+            }
+        }
+        self.load().await?;
+        self.message(&solidcraft_ui_egui::tr!("teams.uploaded_files", count = &done.to_string()), false);
+        Ok(())
+    }
+}
+
+fn navigate(path: &str) -> Result<(), String> {
+    web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?.location().assign(path).map_err(js_error)
+}
+
+fn set_field(value: &mut Value, key: &str, field: Value) -> Result<(), String> {
+    value.as_object_mut().ok_or(solidcraft_ui_egui::tr!("teams.the_server_returned_an_invalid_response_object"))?.insert(key.to_owned(), field);
+    Ok(())
+}
+
+async fn file_etag(path: &str) -> Result<String, String> {
+    let init = web_sys::RequestInit::new();
+    init.set_method("HEAD");
+    init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_cache(web_sys::RequestCache::NoStore);
+    let window = web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?;
+    let response = JsFuture::from(window.fetch_with_str_and_init(&format!("/api/v1/files/{}", path_url(path)), &init))
+        .await
+        .map_err(js_error)?
+        .dyn_into::<web_sys::Response>()
+        .map_err(js_error)?;
+    if !response.ok() {
+        return Err(solidcraft_ui_egui::tr!("teams.file_version_error", status = &response.status().to_string()));
+    }
+    response
+        .headers()
+        .get("ETag")
+        .map_err(js_error)?
+        .ok_or_else(|| solidcraft_ui_egui::tr!("teams.the_server_did_not_send_the_file_version_reload_before_deleting").into())
+}
+
+async fn request(method: &str, endpoint: &str, body: Option<&Value>, version: Option<u64>) -> Result<Value, String> {
+    if !endpoint.starts_with('/') || endpoint.starts_with("//") {
+        return Err("Invalid API path".into());
+    }
+    let directory = endpoint.starts_with("/teams") || endpoint.starts_with("/admin/users") || matches!(endpoint, "/admin/settings" | "/admin/grants");
+    let etag = version.filter(|_| directory).map(|v| format!("\"{v}\""));
+    request_with_match(method, endpoint, body, etag.as_deref()).await
+}
+
+async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, etag: Option<&str>) -> Result<Value, String> {
+    let init = web_sys::RequestInit::new();
+    init.set_method(method);
+    init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_cache(web_sys::RequestCache::NoStore);
+    let headers = web_sys::Headers::new().map_err(js_error)?;
+    headers.set("Accept", "application/json").map_err(js_error)?;
+    if let Some(body) = body {
+        init.set_body(&JsValue::from_str(&body.to_string()));
+        headers.set("Content-Type", "application/json").map_err(js_error)?;
+    }
+    if method != "GET"
+        && let Some(etag) = etag
+    {
+        headers.set("If-Match", etag).map_err(js_error)?;
+    }
+    init.set_headers(headers.as_ref());
+    let window = web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?;
+    let response = JsFuture::from(window.fetch_with_str_and_init(&format!("/api/v1{endpoint}"), &init))
+        .await
+        .map_err(js_error)?
+        .dyn_into::<web_sys::Response>()
+        .map_err(js_error)?;
+    decode_response(response).await
+}
+async fn decode_response(response: web_sys::Response) -> Result<Value, String> {
+    if response.status() == 204 {
+        return Ok(Value::Null);
+    }
+    // Check before reading when possible; the API owns the JSON size as well.
+    if response.headers().get("Content-Length").ok().flatten().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > MAX_JSON as u64) {
+        return Err(solidcraft_ui_egui::tr!("teams.the_server_reply_exceeds_16_mib").into());
+    }
+    let body = JsFuture::from(response.text().map_err(js_error)?).await.map_err(js_error)?.as_string().unwrap_or_default();
+    if body.len() > MAX_JSON {
+        return Err(solidcraft_ui_egui::tr!("teams.the_server_reply_exceeds_16_mib").into());
+    }
+    let value: Value =
+        serde_json::from_str(&body).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_reply", status = &response.status().to_string()))?;
+    if !response.ok() {
+        return Err(match response.status() {
+            412 => {
+                solidcraft_ui_egui::tr!("teams.this_page_is_out_of_date_because_someone_else_made_a_change_reload_the_page_review_the_changes").into()
+            }
+            403 if value["code"] == "pending" => {
+                solidcraft_ui_egui::tr!("teams.your_sign_in_is_waiting_for_approval_an_administrator_or_user_manager_needs_to_approve_your_ac").into()
+            }
+            403 if value["code"] == "disabled" => solidcraft_ui_egui::tr!("teams.your_account_is_disabled_contact_your_administrator").into(),
+            _ => solidcraft_ui_egui::tr!(
+                "teams.request_error",
+                status = &response.status().to_string(),
+                error = value["error"].as_str().unwrap_or(solidcraft_ui_egui::tr!("teams.request_refused"))
+            ),
+        });
+    }
+    Ok(value)
+}

@@ -1,0 +1,345 @@
+use super::*;
+
+fn me() -> Value {
+    json!({"id":"alice","name":"Alice","home":"users/alice","roles":["admin"],"version":7,"reach":{"write":["teams/fixtures","users/alice"],"read":[],"view":[]}})
+}
+fn team() -> Value {
+    json!({"id":"fixtures","name":"Workshop fixtures","role":"creator","version":7,"share_policy":"approval","default_role":"worker","members":{"alice":"creator","carol":"worker"},"projects":{"jigs":{"name":"Assembly jigs","private":false}},"abilities":{"creator":ABILITIES,"worker":["files.write","share.view"],"viewer":["files.view"],"manager":["members.manage","shares.approve"]}})
+}
+
+#[test]
+fn markup_escapes_user_content_and_keeps_links_inside_the_app() {
+    let p = Page::parse("/teams/admin/users", "");
+    let html = render(
+        &p,
+        &me(),
+        &json!([{"id":"a\"/><script>","name":"<img onerror=alert(1)>","emails":["a&b@example.org"],"state":"pending"}]),
+        &Value::Null,
+    );
+    assert!(!html.contains("<img onerror"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&lt;img onerror"));
+    assert!(html.contains("a&amp;b@example.org"));
+    assert!(html.contains("%3Cscript%3E"));
+}
+#[test]
+fn directory_forms_keep_version_and_nested_field_types() {
+    let html = render(&Page::parse("/teams/settings", "?team=fixtures"), &me(), &team(), &team());
+    assert!(html.contains("data-version=\"7\""));
+    assert!(html.contains("Permissions by role"));
+    let fields = vec![
+        ("signup.auto_accept_domains".into(), "example.org\nexample.net".into(), "list".into()),
+        ("signup.mode".into(), "approve".into(), "text".into()),
+        ("abilities.worker.share.view".into(), "true".into(), "bool".into()),
+        ("abilities.viewer.share.view".into(), "false".into(), "bool".into()),
+    ];
+    let value = form_value(&fields).unwrap();
+    assert_eq!(value["signup"]["auto_accept_domains"], json!(["example.org", "example.net"]));
+    assert_eq!(value["abilities"]["worker"], json!(["share.view"]));
+    assert_eq!(value["abilities"]["viewer"], json!([]));
+}
+#[test]
+fn custom_permissions_override_role_defaults_in_ui() {
+    let me = json!({"id":"carol","roles":[],"reach":{"view":["teams/fixtures"]}});
+    let mut team = team();
+    team["role"] = json!("worker");
+    team["abilities"]["worker"] = json!(["files.view"]);
+    let html = render(&Page::parse("/teams/shares", "?team=fixtures"), &me, &json!([]), &team);
+    assert!(!html.contains("Share item"));
+    let html = render(&Page::parse("/teams/members", "?team=fixtures"), &me, &team, &team);
+    assert!(!html.contains("Save member"));
+    assert!(!html.contains("href=\"/teams/admin"));
+    let html = render(&Page::parse("/teams/file", "?team=fixtures&path=teams/fixtures/plate.sc"), &me, &json!({"files":[]}), &team);
+    assert!(!html.contains("Download original"));
+    assert!(!html.contains("Move to trash"));
+    assert!(!html.contains("View design"));
+}
+#[test]
+fn routes_decode_once_and_never_send_query_values_as_html() {
+    let page = Page::parse("/teams/file", "?team=fixtures&path=teams%2Ffixtures%2Fa%2520b.sc");
+    assert_eq!(page.path, "teams/fixtures/a%20b.sc");
+    assert_eq!(page.endpoint(), "/item/teams/fixtures/a%2520b%2Esc");
+    assert_eq!(path_url(&page.path), "teams/fixtures/a%2520b%2Esc");
+}
+#[test]
+fn invalid_structured_form_values_are_errors() {
+    assert!(form_value(&[("teams".into(), "{invalid".into(), "json".into())]).is_err());
+    assert!(form_value(&[("expires".into(), "-12".into(), "number".into())]).is_err());
+}
+#[test]
+fn all_pages_render_and_can_write_public_safe_review_fixtures() {
+    let team = team();
+    let examples = [
+        ("", json!([{"id":"fixtures","name":"Workshop fixtures","role":"creator","members":2}])),
+        ("team", team.clone()),
+        ("members", team.clone()),
+        ("settings", team.clone()),
+        (
+            "folder",
+            json!({"folders":[{"name":"Assembly jigs","path":"teams/fixtures/jigs"}],"files":[{"name":"Mounting plate.sc","path":"teams/fixtures/Mounting plate.sc","size":24080,"etag":"abc"}]}),
+        ),
+        ("file", json!({"files":[{"name":"Mounting plate.sc","path":"teams/fixtures/Mounting plate.sc","size":24080,"etag":"abc"}]})),
+        (
+            "shares",
+            json!([{"id":"s1","path":"teams/fixtures/Mounting plate.sc","to":"user:bob","can":"view","by":"carol","state":"pending","time":1796688000,"expires":null}]),
+        ),
+        (
+            "approvals",
+            json!([{"id":"s1","team":"fixtures","path":"teams/fixtures/Mounting plate.sc","to":"user:bob","can":"view","by":"carol","state":"pending","time":1796688000}]),
+        ),
+        ("tokens", json!({"tokens":[{"id":"demo","name":"Workshop agent","created":1796688000,"expires":1804464000}]})),
+        ("trash", json!([{"id":"d1","path":"teams/fixtures/Old bracket.sc","by":"carol","time":1796688000}])),
+        (
+            "admin/users",
+            json!([{"id":"alice","name":"Alice","emails":["alice@example.org"],"state":"active","roles":["admin"]},{"id":"bob","name":"Bob","emails":["bob@example.org"],"state":"pending","roles":[]}]),
+        ),
+        ("admin/user", json!({"id":"bob","name":"Bob","emails":["bob@example.org"],"state":"pending","roles":[],"version":7})),
+        ("admin/settings", json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"group_roles":{},"trash_days":30,"version":7})),
+        ("admin/grants", json!([{"path":"shared","who":"user:alice","can":"read"}])),
+        ("admin/storage", json!({"teams":{"fixtures":24080},"users":{"alice":12300},"trash":4096})),
+        ("admin/audit", json!([{"time":1796688000,"actor":"alice","action":"user.approve","target":"bob","after":{"state":"active"}}])),
+        ("activity", json!([{"time":1796688000,"actor":"carol","action":"share.request","target":"s1","after":{"state":"pending"}}])),
+        ("admin/sessions", json!([{"id":"session-demo","user":"carol","idle":42}])),
+        ("admin/teams", json!([{"id":"fixtures","name":"Workshop fixtures","role":"creator","members":2}])),
+    ];
+    for (area, mut data) in examples {
+        if matches!(area, "file" | "folder") {
+            data["item"] = json!({"path":"teams/fixtures/Mounting plate.sc","kind":if area=="file"{"file"}else{"folder"},"team":"fixtures","owner":"alice","can":{"view":true,"download":true,"edit":true,"move":true,"delete":true,"share_view":true,"share_read":true,"share_write":true,"share_needs_approval":false,"transfer_owner":true},"etag":"file-v1"});
+        }
+        let page = Page {
+            area: area.into(),
+            team: if area.starts_with("admin") || matches!(area, "" | "approvals" | "tokens" | "trash") { String::new() } else { "fixtures".into() },
+            path: if area == "file" { "teams/fixtures/Mounting plate.sc".into() } else { "teams/fixtures".into() },
+            user: "bob".into(),
+        };
+        let html = render(&page, &me(), &data, &team);
+        assert!(html.contains("id=\"page-title\""), "{area}");
+        assert!(html.contains("Skip to content"), "{area}");
+        if let Ok(dir) = std::env::var("SOLIDCRAFT_TEAMS_REVIEW_DIR") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir).unwrap();
+            let name = if area.is_empty() { "teams".to_string() } else { area.replace('/', "-") };
+            std::fs::write(dir.join(format!("{name}.html")),format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SolidCraft Teams</title><style>{CSS}</style><body>{html}</body></html>")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fusion_backup_files_are_hidden_even_for_an_admin() {
+    let data = json!({"files":[{"name":"Hidden.f3d","path":"teams/fixtures/Hidden.f3d","size":10},{"name":"Hidden.F3Z","path":"teams/fixtures/Hidden.F3Z","size":10}]});
+    let html = render(&Page::parse("/teams/folder", "?team=fixtures&path=teams/fixtures"), &me(), &data, &team());
+    assert!(!html.contains("Hidden.f3d"));
+    assert!(!html.contains("Hidden.F3Z"));
+    let html = render(&Page::parse("/teams/file", "?team=fixtures&path=teams/fixtures/Hidden.f3d"), &me(), &data, &team());
+    assert!(!html.contains("Download original"));
+    assert!(!html.contains("/thumbnail/"));
+    let mut caller = me();
+    caller["shared"] = json!([{"path":"teams/fixtures/Hidden.f3d","can":"read","by":"carol"}]);
+    let html = render(&Page::parse("/teams", ""), &caller, &json!([]), &Value::Null);
+    assert!(!html.contains("Hidden.f3d"));
+}
+
+#[test]
+fn item_controls_follow_server_capabilities_including_share_levels() {
+    let p = Page::parse("/teams/file", "?team=fixtures&path=teams/fixtures/plate.sc");
+    let data = json!({"item":{"team":"fixtures","owner":"carol","can":{"view":true,"download":false,"edit":false,"move":false,"delete":false,"share_view":true,"share_read":false,"share_write":false,"share_needs_approval":true,"transfer_owner":false}}});
+    let html = render(&p, &me(), &data, &team());
+    assert!(!html.contains("Download original"));
+    assert!(!html.contains("Move to trash"));
+    assert!(!html.contains("Move file"));
+    assert!(!html.contains("Transfer ownership"));
+    assert!(html.contains("Share item"));
+    assert!(html.contains("value=\"view\""));
+    assert!(!html.contains("value=\"read\""));
+    assert!(!html.contains("value=\"write\""));
+    assert!(html.contains("request needs approval"));
+}
+
+#[test]
+fn effective_permissions_include_linked_roles_and_catalog_names_are_escaped() {
+    let mut team = team();
+    team["role"] = json!("worker");
+    team["effective_abilities"] = json!(["members.manage"]);
+    let me = json!({"id":"carol","roles":[]});
+    let html = render(&Page::parse("/teams/members", "?team=fixtures"), &me, &team, &team);
+    assert!(html.contains("Save member"));
+    let mut data = team.clone();
+    data["ability_catalog"] = json!([{"name":"x\" autofocus onfocus=alert(1)","meaning":"<b>Permission</b>"}]);
+    let html = ability_matrix(&data, "/teams/fixtures", true);
+    assert!(!html.contains("name=\"abilities.manager.x\" autofocus"));
+    assert!(!html.contains("<b>Permission</b>"));
+    assert!(html.contains("&lt;b&gt;Permission&lt;/b&gt;"));
+}
+
+#[test]
+fn conflicting_form_paths_are_refused_without_panicking() {
+    let fields = vec![("signup".into(), "text".into(), "text".into()), ("signup.mode".into(), "approve".into(), "text".into())];
+    assert!(form_value(&fields).is_err());
+    assert!(!ability_matrix(&json!([]), "/teams/fixtures", true).is_empty());
+}
+
+#[test]
+fn versioned_users_and_grants_match_the_server_envelopes() {
+    let users = json!({"users":[{"id":"imported","name":null,"emails":["person@example.org"],"roles":[],"state":"active"}],"version":19});
+    let html = render(&Page::parse("/teams/admin/users", ""), &me(), &users, &Value::Null);
+    assert!(html.contains(">imported</a>"));
+    assert!(html.contains("data-version=\"19\""));
+    let grants = json!({"grants":[{"path":"shared","who":["alice"],"can":"read"}],"version":20});
+    let html = render(&Page::parse("/teams/admin/grants", ""), &me(), &grants, &Value::Null);
+    assert!(html.contains("name=\"grants\""));
+    assert!(html.contains("data-version=\"20\""));
+    let body = form_value(&[("grants".into(), grants["grants"].to_string(), "json".into())]).unwrap();
+    assert_eq!(body["grants"], grants["grants"]);
+}
+#[test]
+fn empty_group_links_are_null_and_optional_names_are_omitted() {
+    let body = form_value(&[
+        ("link_group".into(), "".into(), "text".into()),
+        ("link_role".into(), "".into(), "text".into()),
+        ("name".into(), "  ".into(), "text".into()),
+    ])
+    .unwrap();
+    assert_eq!(body["link_group"], Value::Null);
+    assert_eq!(body["link_role"], Value::Null);
+    assert!(body.get("name").is_none());
+}
+
+#[test]
+fn approval_names_the_new_id_and_deleted_records_have_no_detail_link() {
+    let p = Page::parse("/teams/admin/user", "?user=pending");
+    let html = render(&p, &me(), &json!({"id":"pending","name":null,"roles":[],"state":"pending","version":8}), &Value::Null);
+    assert!(html.contains("name=\"new_id\""));
+    assert!(html.contains("Approved user ID"));
+    let html =
+        render(&Page::parse("/teams/admin/users", ""), &me(), &json!({"users":[{"id":"retired","state":"deleted"}],"version":8}), &Value::Null);
+    assert!(!html.contains("/teams/admin/user?user=retired"));
+}
+
+#[test]
+fn shared_items_open_without_requesting_hidden_team_metadata() {
+    let me = json!({"id":"visitor","roles":[],"shared":[{"team":"hidden","path":"teams/hidden/Shared.sc","can":"read","by":"carol"}]});
+    let html = render(&Page::parse("/teams", ""), &me, &json!([]), &Value::Null);
+    assert!(html.contains("Shared with you"));
+    assert!(html.contains("/teams/item?team=&amp;path=teams%2Fhidden%2FShared.sc"));
+    assert!(!html.contains("/teams/team?team=hidden"));
+    assert_eq!(Page::parse("/teams/item", "?path=teams%2Fhidden%2FShared.sc").endpoint(), "/item/teams/hidden/Shared%2Esc");
+}
+
+#[test]
+fn user_manager_cannot_edit_sign_up_settings_from_a_direct_link() {
+    let html = render(
+        &Page::parse("/teams/admin/settings", ""),
+        &json!({"id":"manager","roles":["user-manager"]}),
+        &json!({"signup":{"mode":"approve"},"version":7}),
+        &Value::Null,
+    );
+    assert!(html.contains("Only admins can change these settings."));
+    assert!(!html.contains("Save sign-up settings"));
+    assert!(!html.contains("data-method=\"PATCH\""));
+}
+
+#[test]
+fn global_role_controls_offer_only_grantable_roles_and_keep_existing_roles() {
+    solidcraft_ui_egui::i18n::install();
+    let manager = json!({"id":"manager","roles":["user-manager"]});
+    let user = json!({"id":"other","roles":["auditor"]});
+    let html = global_role_fields(&manager, &user);
+    assert!(html.contains("type=\"checkbox\" name=\"global_roles.user-manager\""));
+    assert!(!html.contains("type=\"checkbox\" name=\"global_roles.admin\""));
+    assert!(html.contains("type=\"hidden\" name=\"global_roles.auditor\" value=\"true\""));
+    let fields =
+        vec![("global_roles.user-manager".into(), "false".into(), "bool".into()), ("global_roles.auditor".into(), "true".into(), "text".into())];
+    assert_eq!(form_value(&fields).unwrap()["roles"], json!(["auditor"]));
+    assert_eq!(form_value(&fields[..1]).unwrap()["roles"], json!([]));
+    let own = global_role_fields(&me(), &me());
+    assert!(own.contains("name=\"global_roles.admin\" checked disabled"));
+}
+
+#[test]
+fn assignment_choices_follow_actual_team_overrides_including_custom_strong_roles() {
+    let team =
+        json!({"abilities":{"manager":[],"creator":["files.write"],"worker":["members.manage"],"viewer":["files.view"]},"effective_abilities":[]});
+    assert_eq!(grantable_team_roles(false, true, &team, &Value::Null), vec!["manager", "creator", "viewer"]);
+    assert_eq!(grantable_team_roles(true, false, &team, &Value::Null), vec!["manager", "creator", "worker", "viewer"]);
+    assert!(grantable_team_roles(false, false, &team, &Value::Null).is_empty());
+    let fields = vec![("teams.design.team".into(), "worker".into(), "text".into()), ("_team".into(), "ignored".into(), "text".into())];
+    assert_eq!(form_value(&fields).unwrap(), json!({"teams":{"design.team":"worker"}}));
+}
+
+#[test]
+fn active_user_has_disable_explanation_and_an_explicit_confirmation_request() {
+    let user = json!({"id":"carol","name":"Carol","state":"active","roles":[],"version":7});
+    let html = render(&Page::parse("/teams/admin/user", "?user=carol"), &me(), &user, &Value::Null);
+    assert!(html.contains(">Disable user</button>"));
+    assert!(html.contains("Revokes every personal access token."));
+    assert!(html.contains("Ends every agent session, including unsaved work."));
+    assert!(html.contains("Revokes the shares they created."));
+    assert!(html.contains("data-confirm=\"Disable this user?"));
+    let manager = json!({"id":"manager","roles":["user-manager"]});
+    let admin = render(&Page::parse("/teams/admin/user", "?user=alice"), &manager, &me(), &Value::Null);
+    assert!(!admin.contains("data-method=\"PATCH\""));
+    assert!(!admin.contains(">Disable user</button>"));
+}
+
+#[test]
+fn group_inheritance_is_explained_without_guessing_another_members_effective_role() {
+    let mut t = team();
+    t["link_group"] = json!("workshop");
+    t["link_role"] = json!("viewer");
+    let html = render(&Page::parse("/teams/members", "?team=fixtures"), &me(), &t, &t);
+    assert!(html.contains("Members of workshop get Viewer"));
+    assert!(html.contains("Direct role"));
+    assert!(html.contains("member-layout"));
+    assert!(html.contains("data-edit-member=\"carol\""));
+    assert!(!html.contains("Effective role for carol"));
+}
+#[test]
+fn readonly_permissions_use_the_same_matrix_without_save_actions() {
+    solidcraft_ui_egui::i18n::install();
+    let html = ability_matrix(&team(), "/teams/fixtures", false);
+    assert!(html.contains("disabled"));
+    assert!(html.contains("Permissions by role"));
+    assert!(!html.contains("data-method"));
+    assert!(!html.contains("Save permissions"));
+}
+#[test]
+fn role_descriptions_use_actual_overrides_instead_of_promising_default_permissions() {
+    solidcraft_ui_egui::i18n::install();
+    let t = json!({"abilities":{"viewer":["files.view"],"worker":["files.view","share.view"]}});
+    let catalog = json!([{"name":"files.view","meaning":"View previews"},{"name":"share.view","meaning":"Share previews"}]);
+    assert_eq!(role_choice("worker", &t, &catalog), "Worker — Viewer + Share previews");
+    assert!(!role_choice("worker", &t, &catalog).contains("write"));
+}
+#[test]
+fn project_members_keep_the_project_path_and_use_structured_fields() {
+    let mut t = team();
+    t["projects"]["jigs"]["members"] = json!({"carol":"worker"});
+    let html = render(&Page::parse("/teams/members", "?team=fixtures&path=teams/fixtures/jigs"), &me(), &t, &t);
+    assert!(html.contains("Project members"));
+    assert!(html.contains("data-project-members"));
+    assert!(html.contains("/teams/fixtures/projects/jigs"));
+    assert!(!html.contains("Project roles (JSON object)"));
+    assert!(html.contains("data-body="));
+}
+
+#[test]
+fn role_descriptions_include_lower_file_levels_without_claiming_unrelated_permissions() {
+    solidcraft_ui_egui::i18n::install();
+    let t = json!({"abilities":{"viewer":["files.view"],"worker":["files.write","share.view"]}});
+    let label = role_choice("worker", &t, &Value::Null);
+    assert!(label.starts_with("Worker — Viewer + "));
+    let restricted = json!({"abilities":{"viewer":["files.view"],"worker":["members.manage"]}});
+    assert!(!role_choice("worker", &restricted, &Value::Null).contains("Viewer +"));
+}
+
+#[test]
+fn sign_in_group_roles_use_structured_controls_and_keep_the_single_role_contract() {
+    let data = json!({"group_roles":{"workshop-auditors":"auditor"},"version":7});
+    let html = render(&Page::parse("/teams/admin/settings", ""), &me(), &data, &Value::Null);
+    assert!(html.contains("data-group-roles="));
+    assert!(html.contains("data-edit-group=\"workshop-auditors\""));
+    assert!(html.contains("data-group-role=\"auditor\""));
+    assert!(html.contains("name=\"role\""));
+    assert!(!html.contains("name=\"group_roles\""));
+    assert!(html.contains("&quot;group_roles&quot;:{}"));
+}

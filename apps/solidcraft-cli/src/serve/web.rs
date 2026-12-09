@@ -50,6 +50,24 @@ impl Site {
     }
 }
 
+impl Site {
+    /// The app's `index.html` for a Teams route (`/teams`, `/teams/…`): the app reads the path
+    /// and starts the Teams pages. A `<base href="/">` goes in after `<head>` when the page has
+    /// none, so the bundle's relative names load from `/` on nested routes.
+    pub fn teams_index(&self) -> Result<Response, HttpError> {
+        let page = std::fs::read_to_string(self.root.join("index.html")).map_err(|_| HttpError::new(404, "no such file"))?;
+        let page = if page.contains("<base") {
+            page
+        } else {
+            match page.find("<head>") {
+                Some(i) => format!("{}<head>\n  <base href=\"/\">{}", page.get(..i).unwrap_or(""), page.get(i + 6..).unwrap_or("")),
+                None => page,
+            }
+        };
+        Ok(Response::new(200, "text/html; charset=utf-8", page.into_bytes()).with("Cache-Control", "no-cache"))
+    }
+}
+
 fn content_type(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {

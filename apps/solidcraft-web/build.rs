@@ -9,6 +9,8 @@ mod build_stamp;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../solidcraft-cli/build_stamp.rs");
+    println!("cargo:rerun-if-changed=../../assets/locales");
+    println!("cargo:rerun-if-changed=../../crates/ui-text/locales");
     build_stamp::stamp();
     if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32") {
         println!("cargo:rustc-link-arg=-zstack-size=8388608");

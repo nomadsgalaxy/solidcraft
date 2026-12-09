@@ -289,6 +289,8 @@ pub struct PathScope {
     /// Folders only this module's reads may reach ([`PathScope::with_read_only`]): [`check`]
     /// refuses them, so a caller that checks and then writes on its own never writes there.
     read_only: Vec<std::path::PathBuf>,
+    /// Folders out of reach even inside the others ([`PathScope::with_denied`]).
+    denied: Vec<std::path::PathBuf>,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -574,6 +576,24 @@ impl PathScope {
         self
     }
 
+    /// Also `roots` out of reach, even inside the scope's folders, unless a folder of the scope
+    /// lies inside one or is it (a private project inside a team folder, reached only by its own members).
+    pub fn with_denied(mut self, roots: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        for r in roots {
+            let c = canonical(&r).unwrap_or(r);
+            if !self.denied.contains(&c) {
+                self.denied.push(c);
+            }
+        }
+        self
+    }
+
+    /// Whether the resolved path `p` is in a denied folder that no folder of the scope inside it
+    /// gives back.
+    fn denied_contains(&self, p: &std::path::Path) -> bool {
+        self.denied.iter().any(|d| p.starts_with(d) && !self.roots.iter().chain(&self.read_only).any(|r| r.starts_with(d) && p.starts_with(r)))
+    }
+
     /// The folders this scope may only read.
     pub fn read_only_roots(&self) -> &[std::path::PathBuf] {
         &self.read_only
@@ -712,7 +732,9 @@ impl PathScope {
         if cfg!(windows) && !local_drive_path(&resolved) {
             return Err(windows("only paths on a local drive"));
         }
-        if self.contains(&resolved) || (read && self.read_only_contains(&resolved)) {
+        if self.denied_contains(&resolved) {
+            Err(refused())
+        } else if self.contains(&resolved) || (read && self.read_only_contains(&resolved)) {
             Ok(())
         } else if self.read_only_contains(&resolved) {
             Err(Error::new(ErrorKind::PermissionDenied, format!("{path}: in a folder this agent may only read")))
@@ -1739,6 +1761,24 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn denied_folders_are_out_of_reach_unless_given_back_inside() {
+        let root = super::temp_dir().join(format!("solidcraft-vfs-denied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (team, secret) = (root.join("team"), root.join("team/secret"));
+        std::fs::create_dir_all(secret.join("inner")).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+        let scope = super::PathScope::new([team.clone()]).with_denied([secret.clone()]);
+        assert!(scope.check_new(&s(team.join("a.sc"))).is_ok());
+        assert!(scope.check_new(&s(secret.join("a.sc"))).is_err());
+        assert!(scope.check_read(&s(secret.join("inner/a.sc"))).is_err());
+        // A member of the private folder gets it back.
+        let member = super::PathScope::new([team.clone(), secret.clone()]).with_denied([secret.clone()]);
+        assert!(member.check_new(&s(secret.join("a.sc"))).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn read_only_folders_are_read_but_never_written() {
         let root = super::temp_dir().join(format!("solidcraft-vfs-read-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2071,6 +2111,7 @@ mod tests {
             roots_skip_hidden: false,
             follow_open_design: false,
             read_only: Vec::new(),
+            denied: Vec::new(),
         };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);

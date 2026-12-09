@@ -105,7 +105,8 @@ impl Reply {
 /// Send raw request bytes and read the whole reply (the server closes after each one).
 fn raw(addr: &str, request: &[u8]) -> Reply {
     let mut s = TcpStream::connect(addr).unwrap();
-    s.write_all(request).unwrap();
+    // serve may refuse and close before reading a big body (413): the reply still comes.
+    let _ = s.write_all(request);
     let mut out = Vec::new();
     s.read_to_end(&mut out).unwrap();
     let split = out.windows(4).position(|w| w == b"\r\n\r\n").expect("a reply head");
@@ -521,6 +522,13 @@ const PROXY_SECRET: &str = "fedcba9876543210fedcba9876543210-proxy-secret";
 /// serve with several people (`--auth proxy`) over a data folder `prepare` fills, with `access`
 /// as the access file and `more` arguments; the proxy's files sit beside the data folder.
 fn start_people(tag: &str, access: &str, more: &[&str], prepare: impl FnOnce(&std::path::Path)) -> Server {
+    // The users branch's behaviour, without Teams (tested below with `start_teams`).
+    let mut more = more.to_vec();
+    more.push("--no-teams");
+    start_people_with(tag, access, &more, prepare, None)
+}
+
+fn start_people_with(tag: &str, access: &str, more: &[&str], prepare: impl FnOnce(&std::path::Path), token: Option<&str>) -> Server {
     let dir = TempDir::new(tag);
     let data = dir.0.join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -535,7 +543,7 @@ fn start_people(tag: &str, access: &str, more: &[&str], prepare: impl FnOnce(&st
     args.push("--proxy-secret-file".into());
     args.push(secret.into());
     args.extend(more.iter().map(|a| a.into()));
-    launch(dir, data.clone(), data, &args, None)
+    launch(dir, data.clone(), data, &args, token)
 }
 
 /// A request as the proxy sends it for `user` (in `groups`).
@@ -788,4 +796,650 @@ fn several_people_need_the_proxys_settings() {
     assert!(run(&["--access", "x.toml"]).contains("--auth proxy"));
     assert!(run(&["--auth", "proxy", "--no-token"]).contains("--no-token"));
     assert!(run(&["--auth", "magic"]).contains("--auth magic"));
+}
+
+// SolidCraft Teams (docs/teams-api.md, docs/teams-permissions.md).
+
+const TEAMS_ACCESS: &str = r#"
+admins = ["user:alice"]
+
+[users.alice]
+name = "Alice"
+emails = ["alice@example.com", "alice@example.org"]
+
+[users.carol]
+emails = ["carol@example.org"]
+
+[users.ann]
+emails = ["ann@example.com"]
+
+[users.bob]
+emails = ["bob@example.com"]
+
+[users.vic]
+emails = ["vic@example.com"]
+
+[users.um]
+emails = ["um@example.com"]
+
+[users.aud]
+emails = ["aud@example.com"]
+
+[[grant]]
+path = "library"
+who = ["*"]
+can = "read"
+"#;
+
+fn start_teams(tag: &str, prepare: impl FnOnce(&std::path::Path)) -> Server {
+    start_people_with(tag, TEAMS_ACCESS, &["--all-tools"], prepare, None)
+}
+
+/// A request from a signed-in browser: the proxy's headers and this server's own Origin.
+fn web(s: &Server, email: &str, method: &str, path: &str, body: &Value) -> Reply {
+    web_groups(s, email, "", method, path, body)
+}
+
+fn web_groups(s: &Server, email: &str, groups: &str, method: &str, path: &str, body: &Value) -> Reply {
+    let origin = format!("http://{}", s.addr);
+    let bytes = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
+    request(
+        &s.addr,
+        method,
+        path,
+        &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", email), ("X-Forwarded-Groups", groups), ("Origin", &origin)],
+        &bytes,
+    )
+}
+
+/// A raw-bytes save from a browser.
+fn web_put(s: &Server, email: &str, path: &str, bytes: &[u8]) -> Reply {
+    let origin = format!("http://{}", s.addr);
+    request(&s.addr, "PUT", path, &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", email), ("Origin", &origin)], bytes)
+}
+
+fn ok(r: Reply, want: u16) -> Value {
+    assert_eq!(r.status, want, "{}", String::from_utf8_lossy(&r.body));
+    if r.body.is_empty() { Value::Null } else { r.json() }
+}
+
+const ADMIN: &str = "alice@example.com";
+
+/// Team `fixtures` with ann a worker, vic a viewer and carol its manager; `teams/fixtures/a.sc`.
+fn fixtures(s: &Server) {
+    ok(web(s, ADMIN, "POST", "/api/v1/teams", &json!({"id": "fixtures", "name": "Fixtures"})), 201);
+    for (user, role) in [("ann", "worker"), ("vic", "viewer"), ("carol", "manager")] {
+        ok(web(s, ADMIN, "PUT", &format!("/api/v1/teams/fixtures/members/{user}"), &json!({"role": role})), 200);
+    }
+    ok(web_put(s, "ann@example.com", "/api/v1/files/teams/fixtures/a.sc", b"design a"), 200);
+}
+
+/// A personal token for `email`, with admin tools or not.
+fn pat(s: &Server, email: &str, admin_tools: bool) -> String {
+    let made = ok(web(s, email, "POST", "/api/v1/tokens", &json!({"name": "agent", "admin_tools": admin_tools})), 201);
+    format!("Bearer {}", made["token"].as_str().unwrap())
+}
+
+fn audit_lines(s: &Server) -> Vec<Value> {
+    std::fs::read_to_string(s.data.parent().unwrap().join("state/audit.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn teams_aliases_resolve_to_one_user() {
+    let s = start_teams("teams-alias", |_| {});
+    for email in ["alice@example.com", "Alice@Example.org"] {
+        let me = ok(web(&s, email, "GET", "/api/v1/me", &Value::Null), 200);
+        assert_eq!((&me["id"], &me["roles"]), (&json!("alice"), &json!(["admin"])), "{me}");
+    }
+    let taken = web(&s, ADMIN, "PATCH", "/api/v1/admin/users/ann", &json!({"emails": ["ann@example.com", "alice@example.org"]}));
+    assert_eq!((taken.status, taken.json()["code"].as_str()), (409, Some("conflict")));
+    let pre = ok(web(&s, ADMIN, "POST", "/api/v1/admin/users", &json!({"id": "zed", "emails": ["zed@example.org"]})), 201);
+    assert_eq!(pre["id"], "zed");
+    assert_eq!(ok(web(&s, "zed@example.org", "GET", "/api/v1/me", &Value::Null), 200)["id"], "zed", "pre-provisioned, so active at once");
+}
+
+#[test]
+fn teams_sign_up_by_domain() {
+    let s = start_teams("teams-signup", |_| {});
+    // No domain is accepted until the site says so.
+    let first = web(&s, "first@example.org", "GET", "/api/v1/me", &Value::Null);
+    assert_eq!((first.status, first.json()["code"].as_str()), (403, Some("pending")));
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/admin/settings", &json!({"signup": {"auto_accept_domains": ["example.org"], "mode": "approve"}})), 200);
+    let me = ok(web(&s, "new.person@example.org", "GET", "/api/v1/me", &Value::Null), 200);
+    assert_eq!((&me["id"], &me["state"]), (&json!("new.person"), &json!("active")));
+    let pending = web(&s, "stranger@example.com", "GET", "/api/v1/me", &Value::Null);
+    assert_eq!((pending.status, pending.json()["code"].as_str()), (403, Some("pending")));
+    assert_eq!(web(&s, "stranger@example.com", "GET", "/api/v1/files/library/x.sc", &Value::Null).status, 403);
+    assert_eq!(web(&s, "stranger@example.com", "GET", "/api/v1/folder", &Value::Null).status, 403);
+    let users = ok(web(&s, ADMIN, "GET", "/api/v1/admin/users?state=pending", &Value::Null), 200);
+    assert!(users["users"].as_array().unwrap().iter().any(|u| u["id"] == "stranger"), "{users}");
+    ok(web(&s, ADMIN, "POST", "/api/v1/admin/users/stranger:approve", &json!({"new_id": "stan"})), 200);
+    assert_eq!(ok(web(&s, "stranger@example.com", "GET", "/api/v1/me", &Value::Null), 200)["id"], "stan");
+    // Closed: refused, and no record.
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/admin/settings", &json!({"signup": {"auto_accept_domains": ["example.com"], "mode": "closed"}})), 200);
+    let closed = web(&s, "other@example.org", "GET", "/api/v1/me", &Value::Null);
+    assert_eq!((closed.status, closed.json()["code"].as_str()), (403, Some("closed")));
+    let all = ok(web(&s, ADMIN, "GET", "/api/v1/admin/users?q=other", &Value::Null), 200);
+    assert_eq!(all["users"], json!([]));
+}
+
+#[test]
+fn teams_disable_revokes_everything_at_once() {
+    let s = start_teams("teams-disable", |_| {});
+    fixtures(&s);
+    let ann_pat = pat(&s, "ann@example.com", false);
+    let session = initialize_as(&s.addr, &ann_pat);
+    ok(
+        web(&s, "ann@example.com", "POST", "/api/v1/teams/fixtures/shares", &json!({"path": "teams/fixtures/a.sc", "to": "user:bob", "can": "view"})),
+        201,
+    );
+    assert_eq!(ok(web(&s, "bob@example.com", "GET", "/api/v1/item/teams/fixtures/a.sc", &Value::Null), 200)["can"]["view"], true);
+    let effects = ok(web(&s, ADMIN, "POST", "/api/v1/admin/users/ann:disable", &Value::Null), 200);
+    assert_eq!(effects, json!({"pats_revoked": 1, "sessions_ended": 1, "shares_revoked": 1}));
+    let refused = web(&s, "ann@example.com", "GET", "/api/v1/me", &Value::Null);
+    assert_eq!((refused.status, refused.json()["code"].as_str()), (403, Some("disabled")), "the very next request, cookie or not");
+    assert_eq!(request(&s.addr, "GET", "/api/v1/me", &[("Authorization", &ann_pat)], b"").status, 401);
+    assert_eq!(mcp_as(&s.addr, &ann_pat, Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).status, 401);
+    assert_eq!(ok(web(&s, ADMIN, "GET", "/api/v1/admin/sessions", &Value::Null), 200), json!([]), "her session ended");
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/item/teams/fixtures/a.sc", &Value::Null).status, 404, "her share stopped working");
+    let line = audit_lines(&s).into_iter().find(|l| l["action"] == "user.disable").unwrap();
+    assert_eq!(line["effects"], effects);
+    assert_eq!((&line["actor"], &line["target"]), (&json!("alice"), &json!("ann")));
+    // Enabling gives the login back, not the tokens.
+    ok(web(&s, ADMIN, "POST", "/api/v1/admin/users/ann:enable", &Value::Null), 200);
+    assert_eq!(web(&s, "ann@example.com", "GET", "/api/v1/me", &Value::Null).status, 200);
+    assert_eq!(request(&s.addr, "GET", "/api/v1/me", &[("Authorization", &ann_pat)], b"").status, 401);
+}
+
+#[test]
+fn teams_delete_moves_the_home_and_never_reuses_the_id() {
+    let s = start_teams("teams-delete", |_| {});
+    for (who, email) in [("ann", "ann@example.com"), ("bob", "bob@example.com"), ("vic", "vic@example.com")] {
+        ok(web_put(&s, email, &format!("/api/v1/files/users/{who}/mine.sc"), who.as_bytes()), 200);
+        assert_eq!(web(&s, ADMIN, "DELETE", &format!("/api/v1/admin/users/{who}?home=archive"), &Value::Null).status, 409, "disable first");
+        ok(web(&s, ADMIN, "POST", &format!("/api/v1/admin/users/{who}:disable"), &Value::Null), 200);
+    }
+    // A home choice that's missing, unreadable or unknown moves nothing.
+    for bad in ["", "?home=transfer:a%00b", "?home=elsewhere", "?home=transfer:nobody"] {
+        let r = web(&s, ADMIN, "DELETE", &format!("/api/v1/admin/users/ann{bad}"), &Value::Null);
+        assert!(r.status == 400 || r.status == 404, "{bad}: {}", r.status);
+        assert!(s.data.join("users/ann/mine.sc").is_file(), "{bad}");
+    }
+    ok(web(&s, ADMIN, "DELETE", "/api/v1/admin/users/ann?home=transfer:carol", &Value::Null), 200);
+    assert_eq!(std::fs::read(s.data.join("users/carol/from-ann/mine.sc")).unwrap(), b"ann");
+    ok(web(&s, ADMIN, "DELETE", "/api/v1/admin/users/bob?home=archive", &Value::Null), 200);
+    assert_eq!(std::fs::read(s.data.join("archive/users/bob/mine.sc")).unwrap(), b"bob");
+    ok(web(&s, ADMIN, "DELETE", "/api/v1/admin/users/vic?home=trash", &Value::Null), 200);
+    assert!(!s.data.join("users/vic").exists());
+    let trash = ok(web(&s, ADMIN, "GET", "/api/v1/trash", &Value::Null), 200);
+    assert!(trash.as_array().unwrap().iter().any(|t| t["path"] == "users/vic"), "{trash}");
+    let again = web(&s, ADMIN, "POST", "/api/v1/admin/users", &json!({"id": "ann", "emails": ["ann2@example.com"]}));
+    assert_eq!(again.status, 409, "ids are never reused");
+    // The tombstone's emails are free; signing in with one makes a new person.
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/admin/settings", &json!({"signup": {"auto_accept_domains": ["example.com"]}})), 200);
+    let me = ok(web(&s, "ann@example.com", "GET", "/api/v1/me", &Value::Null), 200);
+    assert_eq!(me["id"], "ann2");
+}
+
+#[test]
+fn teams_last_admin_and_own_roles_are_protected() {
+    let s = start_teams("teams-last-admin", |_| {});
+    let me = web(&s, ADMIN, "PATCH", "/api/v1/admin/users/alice", &json!({"roles": []}));
+    assert_eq!(me.status, 409, "{}", String::from_utf8_lossy(&me.body));
+    assert_eq!(web(&s, ADMIN, "POST", "/api/v1/admin/users/alice:disable", &Value::Null).status, 409);
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/admin/users/carol", &json!({"roles": ["admin", "auditor"]})), 200);
+    // With two admins, one may demote the other, but nobody their own.
+    assert_eq!(web(&s, ADMIN, "PATCH", "/api/v1/admin/users/alice", &json!({"roles": []})).status, 409);
+    ok(web(&s, "carol@example.org", "PATCH", "/api/v1/admin/users/alice", &json!({"roles": ["auditor"]})), 200);
+    assert_eq!(web(&s, "carol@example.org", "POST", "/api/v1/admin/users/carol:disable", &Value::Null).status, 409);
+}
+
+#[test]
+fn teams_user_manager_cannot_escalate() {
+    let s = start_teams("teams-um", |_| {});
+    fixtures(&s);
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/admin/users/um", &json!({"roles": ["user-manager"]})), 200);
+    let um = |method: &str, path: &str, body: Value| web(&s, "um@example.com", method, path, &body);
+    assert_eq!(um("PUT", "/api/v1/teams/fixtures/members/um", json!({"role": "worker"})).status, 403, "not themselves");
+    assert_eq!(um("PUT", "/api/v1/teams/fixtures/members/bob", json!({"role": "manager"})).status, 403, "not a managing role");
+    ok(um("PUT", "/api/v1/teams/fixtures/members/bob", json!({"role": "worker"})), 200);
+    assert_eq!(um("PATCH", "/api/v1/admin/users/alice", json!({"emails": ["um2@example.com"]})).status, 403, "not an admin's emails");
+    assert_eq!(um("POST", "/api/v1/admin/users/alice:disable", Value::Null).status, 403);
+    assert_eq!(um("PATCH", "/api/v1/admin/users/um", json!({"roles": ["user-manager", "auditor"]})).status, 403);
+    assert_eq!(um("PATCH", "/api/v1/admin/users/bob", json!({"roles": ["auditor"]})).status, 403);
+    assert_eq!(um("POST", "/api/v1/admin/users", json!({"id": "x", "emails": ["x@example.com"], "roles": ["admin"]})).status, 403);
+    assert_eq!(um("POST", "/api/v1/admin/users", json!({"id": "y", "emails": ["y@example.com"], "teams": {"fixtures": "manager"}})).status, 403);
+    ok(um("POST", "/api/v1/admin/users", json!({"id": "z", "emails": ["z@example.com"], "teams": {"fixtures": "viewer"}})), 201);
+    // No files from the role.
+    assert_eq!(um("GET", "/api/v1/files/teams/fixtures/a.sc", Value::Null).status, 403);
+    assert_eq!(um("PATCH", "/api/v1/admin/settings", json!({"default_others": "read"})).status, 403);
+    // A token without admin tools can't reach the admin calls, over REST or MCP.
+    let plain = pat(&s, "um@example.com", false);
+    assert_eq!(request(&s.addr, "GET", "/api/v1/admin/users", &[("Authorization", &plain)], b"").status, 403);
+    let session = initialize_as(&s.addr, &plain);
+    let listed = tool_as(&s.addr, &plain, &session, "users_list", json!({}));
+    assert_eq!(listed["isError"], true, "{listed}");
+    let tools = mcp_as(&s.addr, &plain, Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json();
+    assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "teams_list"), "{tools}");
+    let admin_tools = pat(&s, "um@example.com", true);
+    assert_eq!(request(&s.addr, "GET", "/api/v1/admin/users", &[("Authorization", &admin_tools)], b"").status, 200);
+    let session = initialize_as(&s.addr, &admin_tools);
+    let whoami = tool_as(&s.addr, &admin_tools, &session, "teams_whoami", json!({}));
+    assert!(tool_text(&whoami).contains("\"id\":\"um\""), "{whoami}");
+    let listed = tool_as(&s.addr, &admin_tools, &session, "users_list", json!({}));
+    assert_ne!(listed["isError"], true, "{listed}");
+    let line = audit_lines(&s).into_iter().rev().find(|l| l["action"] == "user.create").unwrap();
+    assert_eq!(line["via"], "web");
+}
+
+#[test]
+fn teams_auditor_reads_everything_and_writes_nothing() {
+    let s = start_teams("teams-auditor", |_| {});
+    fixtures(&s);
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/admin/users/aud", &json!({"roles": ["auditor"]})), 200);
+    assert_eq!(web(&s, "aud@example.com", "GET", "/api/v1/files/teams/fixtures/a.sc", &Value::Null).body, b"design a");
+    assert_eq!(web_put(&s, "aud@example.com", "/api/v1/files/teams/fixtures/a.sc", b"x").status, 403);
+    assert_eq!(web(&s, "aud@example.com", "GET", "/api/v1/admin/audit?action=team.create", &Value::Null).json().as_array().unwrap().len(), 1);
+    let token = pat(&s, "aud@example.com", false);
+    let session = initialize_as(&s.addr, &token);
+    tool_as(&s.addr, &token, &session, "execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}));
+    let saved = tool_as(&s.addr, &token, &session, "save", json!({"path": s.data.join("teams/fixtures/aud.sc")}));
+    assert_eq!(saved["isError"], true, "{saved}");
+    assert!(!s.data.join("teams/fixtures/aud.sc").exists());
+}
+
+#[test]
+fn teams_roles_over_http_and_mcp() {
+    let s = start_teams("teams-roles", |_| {});
+    fixtures(&s);
+    // The admin saves a real design (with a preview) into the team over MCP.
+    let admin = pat(&s, ADMIN, true);
+    let session = initialize_as(&s.addr, &admin);
+    tool_as(&s.addr, &admin, &session, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    let saved = tool_as(&s.addr, &admin, &session, "save", json!({"path": s.data.join("teams/fixtures/box.sc")}));
+    assert_ne!(saved["isError"], true, "{saved}");
+    // A worker saves into the team folder.
+    ok(web_put(&s, "ann@example.com", "/api/v1/files/teams/fixtures/b.sc", b"b"), 200);
+    // A viewer lists and previews, never reads.
+    assert_eq!(web(&s, "vic@example.com", "GET", "/api/v1/files/teams/fixtures/box.sc", &Value::Null).status, 403);
+    let listed = ok(web(&s, "vic@example.com", "GET", "/api/v1/folder/teams/fixtures", &Value::Null), 200);
+    assert!(listed["files"].as_array().unwrap().iter().any(|f| f["name"] == "box.sc"), "{listed}");
+    let preview = web(&s, "vic@example.com", "GET", "/api/v1/preview/teams/fixtures/box.sc", &Value::Null);
+    assert_eq!(preview.status, 200, "{}", String::from_utf8_lossy(&preview.body));
+    assert!(preview.json()["meshes"].is_array());
+    let thumb = web(&s, "vic@example.com", "GET", "/api/v1/thumbnail/teams/fixtures/box.sc", &Value::Null);
+    assert!(thumb.status == 200 || thumb.status == 404, "{}", thumb.status);
+    if thumb.status == 200 {
+        assert_eq!(thumb.header("Content-Type"), Some("image/png"));
+    }
+    let vic = pat(&s, "vic@example.com", false);
+    let vs = initialize_as(&s.addr, &vic);
+    let opened = tool_as(&s.addr, &vic, &vs, "open", json!({"path": s.data.join("teams/fixtures/box.sc")}));
+    assert_eq!(opened["isError"], true, "a viewer can't open the design: {opened}");
+    // Outsiders: hidden by default, and a hidden item is 404, not 403.
+    let teams = ok(web(&s, "bob@example.com", "GET", "/api/v1/teams", &Value::Null), 200);
+    assert_eq!(teams, json!([]));
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/teams/fixtures", &Value::Null).status, 404);
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/thumbnail/teams/fixtures/box.sc", &Value::Null).status, 404);
+    let top = ok(web(&s, "bob@example.com", "GET", "/api/v1/folder", &Value::Null), 200);
+    assert!(!top["folders"].as_array().unwrap().iter().any(|f| f["name"] == "teams"), "{top}");
+    // others = read: an outsider opens but can't save.
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/teams/fixtures", &json!({"others": "read"})), 200);
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/files/teams/fixtures/a.sc", &Value::Null).body, b"design a");
+    assert_eq!(web_put(&s, "bob@example.com", "/api/v1/files/teams/fixtures/a.sc", b"x").status, 403);
+    // A private project hides from the team and from outsiders.
+    ok(web(&s, "carol@example.org", "POST", "/api/v1/teams/fixtures/projects", &json!({"id": "secret", "private": true})), 201);
+    ok(web_put(&s, ADMIN, "/api/v1/files/teams/fixtures/secret/x.sc", b"x"), 200);
+    for who in ["ann@example.com", "bob@example.com"] {
+        assert_eq!(web(&s, who, "GET", "/api/v1/files/teams/fixtures/secret/x.sc", &Value::Null).status, 403, "{who}");
+        let listed = ok(web(&s, who, "GET", "/api/v1/folder/teams/fixtures", &Value::Null), 200);
+        assert!(!listed["folders"].as_array().unwrap().iter().any(|f| f["name"] == "secret"), "{who}: {listed}");
+    }
+    ok(web(&s, "carol@example.org", "PATCH", "/api/v1/teams/fixtures/projects/secret", &json!({"members": {"ann": "worker"}})), 200);
+    ok(web_put(&s, "ann@example.com", "/api/v1/files/teams/fixtures/secret/y.sc", b"y"), 200);
+    // Back to none: the team hides from listings again.
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/teams/fixtures", &json!({"others": "none"})), 200);
+    assert_eq!(ok(web(&s, "bob@example.com", "GET", "/api/v1/teams", &Value::Null), 200), json!([]));
+}
+
+#[test]
+fn teams_group_linked_roles_follow_the_header() {
+    let s = start_teams("teams-groups", |_| {});
+    fixtures(&s);
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/teams/fixtures", &json!({"link_group": "cad:fixtures", "link_role": "worker"})), 200);
+    let put = |groups: &str| {
+        let origin = format!("http://{}", s.addr);
+        request(
+            &s.addr,
+            "PUT",
+            "/api/v1/files/teams/fixtures/g.sc",
+            &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "bob@example.com"), ("X-Forwarded-Groups", groups), ("Origin", &origin)],
+            b"g",
+        )
+        .status
+    };
+    assert_eq!(put("cad:fixtures"), 200);
+    assert_eq!(put("cad:other"), 403, "out of the group, out of the team on the next request");
+    ok(web(&s, ADMIN, "PATCH", "/api/v1/admin/settings", &json!({"group_roles": {"cad:admins": "admin"}})), 200);
+    assert_eq!(web_groups(&s, "bob@example.com", "cad:admins", "GET", "/api/v1/me", &Value::Null).json()["roles"], json!(["admin"]));
+    assert_eq!(web_groups(&s, "bob@example.com", "", "GET", "/api/v1/me", &Value::Null).json()["roles"], json!([]));
+}
+
+#[test]
+fn teams_import_keeps_the_access_files_reach() {
+    let access = r#"
+admins = ["boss@example.com"]
+[users.carol]
+emails = ["carol@example.org", "carol@example.com"]
+[groups]
+editors = ["ed@example.com", "user:carol"]
+[[grant]]
+path = "library"
+who = ["*"]
+can = "read"
+[[grant]]
+path = "library"
+who = ["group:editors"]
+can = "write"
+[[grant]]
+path = "projects/case"
+who = ["ann@example.com"]
+can = "write"
+"#;
+    let prepare = |data: &std::path::Path| {
+        for path in ["library/part.sc", "projects/case/c.sc", "users/ann@example.com/a.sc", "users/carol/m.sc", "users/ed@example.com/e.sc"] {
+            std::fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            std::fs::write(data.join(path), path).unwrap();
+        }
+    };
+    let before = start_people("teams-import-before", access, &[], prepare);
+    let after = start_people_with("teams-import-after", access, &[], prepare, None);
+    let people = ["boss@example.com", "carol@example.com", "carol@example.org", "ed@example.com", "ann@example.com"];
+    let paths = ["library/part.sc", "projects/case/c.sc", "users/ann@example.com/a.sc", "users/carol/m.sc", "users/ed@example.com/e.sc", "top.sc"];
+    for who in people {
+        for path in paths {
+            let get = |s: &Server| as_person(&s.addr, who, "", "GET", &format!("/api/v1/files/{path}"), b"").status;
+            assert_eq!(get(&before), get(&after), "GET {path} as {who}");
+            let put = |s: &Server| web_put(s, who, &format!("/api/v1/files/{path}.new.sc"), b"x").status;
+            assert_eq!(put(&before), put(&after), "PUT {path} as {who}");
+        }
+    }
+    // Someone who signed in before Teams, named nowhere, keeps their folder.
+    ok(web(&after, "boss@example.com", "PATCH", "/api/v1/admin/settings", &json!({"signup": {"auto_accept_domains": ["example.com"]}})), 200);
+    std::fs::create_dir_all(after.data.join("users/zoe@example.com")).unwrap();
+    std::fs::write(after.data.join("users/zoe@example.com/z.sc"), b"z").unwrap();
+    let zoe = ok(web(&after, "zoe@example.com", "GET", "/api/v1/me", &Value::Null), 200);
+    assert_eq!((&zoe["id"], &zoe["home"]), (&json!("zoe"), &json!("users/zoe@example.com")));
+    assert_eq!(web(&after, "zoe@example.com", "GET", "/api/v1/files/users/zoe@example.com/z.sc", &Value::Null).body, b"z");
+    let me = ok(web(&after, "boss@example.com", "GET", "/api/v1/me", &Value::Null), 200);
+    assert_eq!((&me["id"], &me["roles"], &me["home"]), (&json!("boss"), &json!(["admin"]), &json!("users/boss@example.com")));
+    assert!(audit_lines(&after).iter().any(|l| l["action"] == "directory.import" && l["via"] == "import"));
+    // A changed access file isn't applied: a second server on the same state keeps the directory.
+    let state = after.data.parent().unwrap().join("state");
+    let changed = after.data.parent().unwrap().join("access2.toml");
+    std::fs::write(&changed, "admins = [\"ann@example.com\"]\n").unwrap();
+    let secret = after.data.parent().unwrap().join("proxy-secret");
+    let args: Vec<std::ffi::OsString> = vec![
+        "--auth".into(),
+        "proxy".into(),
+        "--access".into(),
+        changed.into(),
+        "--state".into(),
+        state.into(),
+        "--proxy-secret-file".into(),
+        secret.into(),
+    ];
+    let second = launch(TempDir::new("teams-import-second"), after.data.clone(), after.data.clone(), &args, None);
+    assert_eq!(ok(web(&second, "ann@example.com", "GET", "/api/v1/me", &Value::Null), 200)["roles"], json!([]));
+    assert_eq!(ok(web(&second, "boss@example.com", "GET", "/api/v1/me", &Value::Null), 200)["roles"], json!(["admin"]));
+}
+
+#[test]
+fn teams_audit_chain_shows_an_edit() {
+    let s = start_teams("teams-audit", |_| {});
+    fixtures(&s);
+    assert_eq!(ok(web(&s, ADMIN, "GET", "/api/v1/admin/audit/verify", &Value::Null), 200)["ok"], true);
+    let state = s.data.parent().unwrap().join("state");
+    let verify = || {
+        Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .args(["serve", "admin", "verify-audit", "--state"])
+            .arg(&state)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(verify());
+    let file = state.join("audit.jsonl");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("\"vic\"", "\"bob\"", 1)).unwrap();
+    assert!(!verify(), "an edited line breaks the chain");
+    assert_eq!(ok(web(&s, ADMIN, "GET", "/api/v1/admin/audit/verify", &Value::Null), 200)["ok"], false);
+    let lines: Vec<&str> = text.lines().collect();
+    std::fs::write(&file, lines.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, l)| format!("{l}\n")).collect::<String>()).unwrap();
+    assert!(!verify(), "a removed line breaks the chain");
+}
+
+#[test]
+fn teams_changes_from_a_browser_need_its_origin() {
+    let s = start_teams("teams-csrf", |_| {});
+    let body = json!({"id": "csrf"}).to_string();
+    let send = |extra: &[(&str, &str)]| {
+        let mut headers = vec![("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", ADMIN)];
+        headers.extend_from_slice(extra);
+        request(&s.addr, "POST", "/api/v1/teams", &headers, body.as_bytes())
+    };
+    let none = send(&[]);
+    assert_eq!((none.status, none.json()["code"].as_str()), (403, Some("origin")));
+    let foreign = send(&[("Origin", "https://evil.example")]);
+    assert_eq!((foreign.status, foreign.json()["code"].as_str()), (403, Some("origin")));
+    assert_eq!(send(&[("Sec-Fetch-Site", "same-origin")]).status, 201);
+    // A bearer token isn't sent by a browser on its own: no Origin needed.
+    let token = pat(&s, ADMIN, true);
+    assert_eq!(request(&s.addr, "POST", "/api/v1/teams", &[("Authorization", &token)], br#"{"id": "agents"}"#).status, 201);
+}
+
+#[test]
+fn teams_trash_restore_and_purge() {
+    let s = start_teams("teams-trash", |_| {});
+    fixtures(&s);
+    ok(web(&s, "ann@example.com", "DELETE", "/api/v1/files/teams/fixtures/a.sc", &Value::Null), 204);
+    assert!(!s.data.join("teams/fixtures/a.sc").exists());
+    let trash = ok(web(&s, "ann@example.com", "GET", "/api/v1/trash", &Value::Null), 200);
+    let id = trash[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(trash[0]["path"], "teams/fixtures/a.sc");
+    assert_eq!(ok(web(&s, "bob@example.com", "GET", "/api/v1/trash", &Value::Null), 200), json!([]), "not his");
+    assert_eq!(web(&s, "ann@example.com", "DELETE", &format!("/api/v1/trash/{id}"), &Value::Null).status, 403, "a worker can't purge");
+    let back = ok(web(&s, "ann@example.com", "POST", &format!("/api/v1/trash/{id}:restore"), &Value::Null), 200);
+    assert_eq!(back["path"], "teams/fixtures/a.sc");
+    assert_eq!(std::fs::read(s.data.join("teams/fixtures/a.sc")).unwrap(), b"design a");
+    // Restoring onto a taken name puts it beside.
+    ok(web(&s, "ann@example.com", "DELETE", "/api/v1/files/teams/fixtures/a.sc", &Value::Null), 204);
+    ok(web_put(&s, "ann@example.com", "/api/v1/files/teams/fixtures/a.sc", b"new a"), 200);
+    let id = ok(web(&s, "ann@example.com", "GET", "/api/v1/trash", &Value::Null), 200)[0]["id"].as_str().unwrap().to_string();
+    let back = ok(web(&s, "ann@example.com", "POST", &format!("/api/v1/trash/{id}:restore"), &Value::Null), 200);
+    assert_eq!(back["path"], "teams/fixtures/a (restored).sc");
+    assert_eq!(std::fs::read(s.data.join("teams/fixtures/a (restored).sc")).unwrap(), b"design a");
+    // A folder, renamed, moved, deleted and purged by the manager.
+    ok(web_put(&s, "ann@example.com", "/api/v1/files/teams/fixtures/sub/p.sc", b"p"), 200);
+    ok(web(&s, "ann@example.com", "POST", "/api/v1/files/teams/fixtures/sub:move", &json!({"to": "teams/fixtures/renamed"})), 200);
+    assert!(s.data.join("teams/fixtures/renamed/p.sc").is_file());
+    assert_eq!(web(&s, "ann@example.com", "POST", "/api/v1/files/teams/fixtures/renamed:move", &json!({"to": "users/bob/x"})).status, 403);
+    ok(web(&s, "carol@example.org", "POST", "/api/v1/teams/fixtures/projects", &json!({"id": "proj"})), 201);
+    assert_eq!(web(&s, "ann@example.com", "DELETE", "/api/v1/folder/teams/fixtures/proj", &Value::Null).status, 403, "a project's folder stays");
+    // A writer adds to a team root, a home and a project folder, but doesn't move or remove them.
+    for path in ["teams/fixtures", "users/ann", "teams/fixtures/proj"] {
+        let can = ok(web(&s, "ann@example.com", "GET", &format!("/api/v1/item/{path}"), &Value::Null), 200)["can"].clone();
+        assert_eq!((&can["edit"], &can["move"], &can["delete"]), (&json!(true), &json!(false), &json!(false)), "{path}: {can}");
+    }
+    ok(web(&s, "ann@example.com", "DELETE", "/api/v1/folder/teams/fixtures/renamed", &Value::Null), 204);
+    assert_eq!(web(&s, "ann@example.com", "DELETE", "/api/v1/folder/teams/fixtures", &Value::Null).status, 403, "the team's folder stays");
+    let id = ok(web(&s, "carol@example.org", "GET", "/api/v1/trash", &Value::Null), 200)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["path"] == "teams/fixtures/renamed")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(web(&s, "carol@example.org", "DELETE", &format!("/api/v1/trash/{id}"), &Value::Null), 204);
+    assert!(audit_lines(&s).iter().any(|l| l["action"] == "trash.purge" && l["actor"] == "carol"));
+}
+
+#[test]
+fn teams_share_rules() {
+    let s = start_teams("teams-shares", |_| {});
+    fixtures(&s);
+    let share = |who: &str, body: Value| web(&s, who, "POST", "/api/v1/teams/fixtures/shares", &body);
+    let a = |to: &str, can: &str| json!({"path": "teams/fixtures/a.sc", "to": to, "can": can});
+    assert_eq!(share("vic@example.com", a("user:bob", "view")).status, 403, "a viewer can't share");
+    assert_eq!(share("ann@example.com", a("user:bob", "read")).status, 403, "a worker shares view only");
+    assert_eq!(share("ann@example.com", a("user:bob", "write")).status, 403);
+    let item = ok(web(&s, "ann@example.com", "GET", "/api/v1/item/teams/fixtures/a.sc", &Value::Null), 200);
+    assert_eq!((&item["owner"], &item["can"]["share_view"], &item["can"]["share_read"]), (&json!("ann"), &json!(true), &json!(false)));
+    assert_eq!(ok(web(&s, "vic@example.com", "GET", "/api/v1/item/teams/fixtures/a.sc", &Value::Null), 200)["can"]["share_view"], false);
+    let made = ok(share("ann@example.com", a("user:bob", "view")), 201);
+    assert_eq!(made["state"], "active", "open is the new team's policy");
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/files/teams/fixtures/a.sc", &Value::Null).status, 403, "view, not read");
+    assert_eq!(ok(web(&s, "bob@example.com", "GET", "/api/v1/me", &Value::Null), 200)["shared"][0]["path"], "teams/fixtures/a.sc");
+    // The manager shares at any level.
+    let read = ok(share("carol@example.org", a("user:bob", "read")), 201);
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/files/teams/fixtures/a.sc", &Value::Null).body, b"design a");
+    // An agent's session ends when its person's reach narrows: a revoked share stops it at once.
+    let bob = pat(&s, "bob@example.com", false);
+    let session = initialize_as(&s.addr, &bob);
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    assert_eq!(mcp_as(&s.addr, &bob, Some(&session), &list).status, 200);
+    ok(web(&s, "carol@example.org", "DELETE", &format!("/api/v1/teams/fixtures/shares/{}", read["id"].as_str().unwrap()), &Value::Null), 200);
+    assert_eq!(mcp_as(&s.addr, &bob, Some(&session), &list).status, 404);
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/files/teams/fixtures/a.sc", &Value::Null).status, 403);
+    ok(share("carol@example.org", a("user:bob", "read")), 201);
+    // A plain token can't give access away.
+    let given = request(&s.addr, "POST", "/api/v1/teams/fixtures/shares", &[("Authorization", &bob)], a("user:vic", "view").to_string().as_bytes());
+    assert_eq!(given.status, 403);
+    // Paths outside the team, and hidden teams, are refused the same as missing ones.
+    let out = share("carol@example.org", json!({"path": "library", "to": "user:bob", "can": "view"}));
+    assert_eq!(out.status, 400);
+    let dots = share("carol@example.org", json!({"path": "teams/fixtures/../other", "to": "user:bob", "can": "view"}));
+    assert_eq!(dots.status, 400);
+    ok(web(&s, ADMIN, "POST", "/api/v1/teams", &json!({"id": "hidden"})), 201);
+    let hidden = share("carol@example.org", a("team:hidden", "view"));
+    let nothing = share("carol@example.org", a("team:nothing", "view"));
+    assert_eq!((hidden.status, nothing.status), (404, 404));
+    assert_eq!(hidden.json()["error"].as_str().unwrap().replace("hidden", "X"), nothing.json()["error"].as_str().unwrap().replace("nothing", "X"));
+    let probe =
+        |path: &str| web(&s, "bob@example.com", "POST", "/api/v1/teams/hidden/shares", &json!({"path": path, "to": "user:vic", "can": "view"}));
+    let (there, absent) = (probe("teams/hidden"), probe("teams/hidden/nope.sc"));
+    assert_eq!((there.status, there.body), (absent.status, absent.body), "a hidden team's file names don't leak");
+    // Ownership moves with owner.transfer only.
+    assert_eq!(web(&s, "ann@example.com", "PUT", "/api/v1/owners/teams/fixtures/a.sc", &json!({"user": "carol"})).status, 403);
+    ok(web(&s, "carol@example.org", "PUT", "/api/v1/owners/teams/fixtures/a.sc", &json!({"user": "vic"})), 200);
+    assert_eq!(ok(web(&s, "vic@example.com", "GET", "/api/v1/item/teams/fixtures/a.sc", &Value::Null), 200)["owner"], "vic");
+    // The manager's settings change what a role may do.
+    let team = ok(web(&s, "carol@example.org", "GET", "/api/v1/teams/fixtures", &Value::Null), 200);
+    assert!(team["effective_abilities"].as_array().unwrap().contains(&json!("shares.approve")), "{team}");
+    ok(web(&s, "carol@example.org", "PATCH", "/api/v1/teams/fixtures", &json!({"abilities": {"worker": ["files.write"]}})), 200);
+    assert_eq!(share("ann@example.com", a("user:bob", "view")).status, 403);
+    assert_eq!(web(&s, "ann@example.com", "PATCH", "/api/v1/teams/fixtures", &json!({"name": "Mine"})).status, 403, "settings.manage only");
+}
+
+#[test]
+fn teams_share_approval() {
+    let s = start_teams("teams-approval", |_| {});
+    fixtures(&s);
+    ok(web(&s, "carol@example.org", "PATCH", "/api/v1/teams/fixtures", &json!({"share_policy": "approval"})), 200);
+    ok(web(&s, ADMIN, "PUT", "/api/v1/teams/fixtures/members/bob", &json!({"role": "worker"})), 200);
+    let made = ok(
+        web(&s, "ann@example.com", "POST", "/api/v1/teams/fixtures/shares", &json!({"path": "teams/fixtures/a.sc", "to": "user:vic", "can": "view"})),
+        201,
+    );
+    assert_eq!(made["state"], "pending");
+    let id = made["id"].as_str().unwrap().to_string();
+    // Another worker doesn't see it, nor in the activity.
+    assert_eq!(ok(web(&s, "bob@example.com", "GET", "/api/v1/teams/fixtures/shares", &Value::Null), 200), json!([]));
+    let activity = ok(web(&s, "bob@example.com", "GET", "/api/v1/teams/fixtures/activity", &Value::Null), 200);
+    assert!(!activity.as_array().unwrap().iter().any(|l| l["action"].as_str().unwrap().starts_with("share.")), "{activity}");
+    assert_eq!(web(&s, "ann@example.com", "POST", &format!("/api/v1/teams/fixtures/shares/{id}:approve"), &Value::Null).status, 403);
+    let queue = ok(web(&s, "carol@example.org", "GET", "/api/v1/shares/pending", &Value::Null), 200);
+    assert_eq!(queue[0]["id"], json!(id));
+    ok(web(&s, "carol@example.org", "POST", &format!("/api/v1/teams/fixtures/shares/{id}:approve"), &Value::Null), 200);
+    let listed = ok(web(&s, "carol@example.org", "GET", "/api/v1/teams/fixtures/shares?state=active", &Value::Null), 200);
+    assert_eq!((listed[0]["decided_by"].as_str(), listed[0]["by"].as_str()), (Some("carol"), Some("ann")));
+    ok(web(&s, "carol@example.org", "DELETE", &format!("/api/v1/teams/fixtures/shares/{id}"), &Value::Null), 200);
+    let actions: Vec<String> =
+        audit_lines(&s).iter().filter_map(|l| l["action"].as_str().filter(|a| a.starts_with("share.")).map(str::to_string)).collect();
+    assert_eq!(actions, ["share.request", "share.approve", "share.revoke"]);
+    // Off: nobody but an admin shares.
+    ok(web(&s, "carol@example.org", "PATCH", "/api/v1/teams/fixtures", &json!({"share_policy": "off"})), 200);
+    let off = web(
+        &s,
+        "carol@example.org",
+        "POST",
+        "/api/v1/teams/fixtures/shares",
+        &json!({"path": "teams/fixtures/a.sc", "to": "user:bob", "can": "view"}),
+    );
+    assert_eq!(off.status, 403);
+}
+
+#[test]
+fn teams_hostile_input_never_panics() {
+    let s = start_teams("teams-hostile", |_| {});
+    fixtures(&s);
+    let long = "a".repeat(10_000);
+    let bad_ids = ["..", "a/b", "a\u{0}b", "../../etc", long.as_str(), "", " ", "UPPER/..", "x@y"];
+    for id in bad_ids {
+        for (method, path, body) in [
+            ("POST", "/api/v1/teams".to_string(), json!({"id": id, "name": id})),
+            ("POST", "/api/v1/admin/users".to_string(), json!({"id": id, "emails": [id]})),
+            ("POST", "/api/v1/teams/fixtures/projects".to_string(), json!({"id": id})),
+            ("POST", "/api/v1/teams/fixtures/shares".to_string(), json!({"path": id, "to": format!("user:{id}"), "can": "view"})),
+            ("PATCH", "/api/v1/teams/fixtures".to_string(), json!({"link_group": id, "abilities": {"worker": [id]}})),
+            ("PUT", "/api/v1/admin/grants".to_string(), json!({"grants": [{"path": id, "who": [id], "can": "read"}]})),
+        ] {
+            let r = web(&s, ADMIN, method, &path, &body);
+            // `x@y` is a fine grant (a user and a folder name); everything else is refused.
+            let fine = path.ends_with("grants") && id == "x@y";
+            assert!(fine || (400..500).contains(&r.status), "{method} {path} {id:?}: {}", r.status);
+        }
+    }
+    let many: Vec<String> = (0..10_000).map(|n| format!("user{n}")).collect();
+    let r = web(
+        &s,
+        ADMIN,
+        "PATCH",
+        "/api/v1/teams/fixtures/projects/none",
+        &json!({"members": many.iter().map(|u| (u.clone(), json!("worker"))).collect::<serde_json::Map<_, _>>()}),
+    );
+    assert!(r.status == 400 || r.status == 404 || r.status == 413, "{}", r.status);
+    let big_grants: Vec<Value> = (0..5000).map(|n| json!({"path": format!("g{n}"), "who": ["*"], "can": "read"})).collect();
+    let r = web(&s, ADMIN, "PUT", "/api/v1/admin/grants", &json!({"grants": big_grants}));
+    assert!(r.status == 400 || r.status == 413, "{}", r.status);
+    for path in ["/api/v1/teams/..", "/api/v1/teams/%00", "/api/v1/admin/users/..:disable", "/api/v1/trash/../x:restore", "/api/v1/files/a.sc:move"] {
+        let r = web(&s, ADMIN, "POST", path, &json!({"to": "../x"}));
+        assert!(r.status >= 400 && r.status < 500, "{path}: {}", r.status);
+    }
+    assert_eq!(request(&s.addr, "GET", "/api/v1/health", &[], b"").status, 200, "still up");
+}
+
+#[test]
+fn teams_pages_answer_the_apps_index() {
+    let dir = TempDir::new("teams-web");
+    let web_dir = dir.0.join("web");
+    std::fs::create_dir_all(&web_dir).unwrap();
+    std::fs::write(web_dir.join("index.html"), "<!doctype html><html><head><title>x</title></head></html>").unwrap();
+    let w = web_dir.to_string_lossy().to_string();
+    let s = start_people_with("teams-web-run", TEAMS_ACCESS, &["--web", &w], |_| {}, None);
+    for path in ["/teams", "/teams/fixtures/a/b"] {
+        let r = request(&s.addr, "GET", path, &[], b"");
+        assert_eq!(r.status, 200, "{path}");
+        let page = String::from_utf8_lossy(&r.body);
+        assert!(page.contains("<head>\n  <base href=\"/\"><title>"), "{page}");
+    }
+    let plain = start_people("teams-web-off", TEAMS_ACCESS, &["--web", &w], |_| {});
+    assert_eq!(request(&plain.addr, "GET", "/teams", &[], b"").status, 404, "no Teams, no pages");
 }

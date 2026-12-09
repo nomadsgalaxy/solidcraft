@@ -28,7 +28,10 @@ name = "solidcraft-cli-bundle"
 path = "src/bundle_stub.rs"
 
 [features]
-default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore"]
+default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore", "teams"]
+# SolidCraft Teams in `serve --auth proxy` (docs/teams-api.md): users, teams, shares, the trash and
+# the audit log. Off: serve keeps the access file only.
+teams = []
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-engine/solidcore"]

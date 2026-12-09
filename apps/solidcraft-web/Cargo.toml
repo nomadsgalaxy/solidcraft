@@ -44,6 +44,7 @@ solidcraft-ui-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 # SolidCraft's look (icons, glyphs, built-in themes), installed at startup.
 solidcraft-look = { workspace = true }
+solidcraft-theme = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 egui = { workspace = true }
 log = { workspace = true }
@@ -59,7 +60,7 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
-    "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Location", "Navigator", "StorageManager",
+    "Window", "Document", "HtmlHeadElement", "HtmlCollection", "HtmlFormElement", "HtmlSelectElement", "HtmlTextAreaElement", "NodeList", "DragEvent", "DataTransfer", "Element", "HtmlElement", "HtmlCanvasElement", "Location", "Navigator", "StorageManager",
     "FileSystemHandle", "FileSystemDirectoryHandle", "FileSystemFileHandle", "FileSystemGetFileOptions", "FileSystemGetDirectoryOptions", "FileSystemWritableFileStream",
     "WritableStream", "File", "FileList", "Blob", "BlobPropertyBag", "Url", "HtmlAnchorElement", "HtmlInputElement", "Storage", "StorageEvent",
     "IdbFactory", "IdbDatabase", "IdbObjectStore", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode",
