@@ -1640,6 +1640,19 @@ fn teams_refused_links_look_alike_and_wait() {
     let held = pw("correct horse");
     assert_eq!(held.status, 429, "locked, even for the right password");
     assert!(held.header("Retry-After").is_some());
+    // Any password a link takes can be sent: percent-encoded UTF-8, said so in a header.
+    let (odd, _) = make_link(&s, "carol@example.org", body(json!({"password": " pässwörd 🔒 "})));
+    let enc = |p: &str, how: Option<&str>| {
+        let mut h = vec![("X-Link-Password", p)];
+        h.extend(how.map(|e| ("X-Link-Password-Encoding", e)));
+        anon(&s, &format!("{odd}/info"), "198.51.100.30", &h).status
+    };
+    let encoded = "%20p%C3%A4ssw%C3%B6rd%20%F0%9F%94%92%20";
+    assert_eq!(enc(encoded, Some("percent")), 200);
+    assert_eq!(enc(encoded, None), 401, "without the header it's the password as sent");
+    assert_eq!(enc("%20p%C3%A4ssw%C3%B6rd%F0%9F%94%92", Some("percent")), 401, "the spaces count");
+    assert_eq!(enc("%zz", Some("percent")), 401);
+    assert_eq!(enc(encoded, Some("base64")), 401);
 }
 
 #[test]
