@@ -375,8 +375,10 @@ A comment:
  "parent": null, "resolved": false, "resolved_by": null, "resolved_at": null, "mentions": ["bob"]}
 ```
 
-- `text` is plain text, 1 to 4000 characters; control characters other than newline and tab are
-  400. The server never renders it: clients show it as text and never as HTML or Markdown.
+- `text` is plain text, 1 to 4000 characters (longer is 400); control characters other than
+  newline and tab are 400. The server never renders it: it's only ever sent inside JSON
+  (`application/json`, `X-Content-Type-Options: nosniff`), and clients show it as text, never as
+  HTML or Markdown.
 - `pin` is optional: a world point in millimetres (the same kind of point an MCP pick uses), with
   an optional surface `normal` and camera `view`. Every number is finite and at most 1e7 in size.
 - A reply names its thread's first comment as `parent` (one level; a reply to a reply is 400).
@@ -409,7 +411,9 @@ read only list links; a link exists after an explicit "Create link" and not befo
 - `mode`: `view` or `download`. `view` needs `share.view` and `links.create`; `download` needs
   `share.read` and `links.create`. Only the item's owner, an editor of it, or an approver may make
   one (as for shares).
-- `expires`: seconds since 1970. Default 14 days from now, at most 90 days; a link always expires.
+- `expires`: seconds since 1970. Default 14 days from now. A link always expires: one in the past
+  (or now) is 400, and one more than 90 days ahead is 400 (not clamped). A link is expired once
+  `now >= expires`.
 - `password`: optional, 8 to 256 characters. Kept as a salted, stretched SHA-256.
 - The team's `share_policy` applies: `open` makes it active; `approval` makes it `pending` until
   someone with `shares.approve` approves it (their own links are active at once); `off` refuses
@@ -470,12 +474,18 @@ Refusals, all after the same 250 ms wait as a refused token:
 
 | Status | `code` | When |
 |---|---|---|
-| 404 | | no such link, revoked, denied, its maker can't share any more, or `path` is outside the target |
-| 410 | `expired` | the link expired |
-| 403 | `pending` | the link waits for approval |
+| 404 | | no such token, revoked, denied, pending, expired, or its maker can't share any more. These answers are byte-for-byte the same, so a holder can't tell them apart. |
+| 404 | | `path` outside the target: `..`, encoded or not, a backslash, an absolute path, a sibling, the parent, or a symbolic link leading out. The answer names no path. |
 | 401 | `password` | the link has a password and none or a wrong one was sent |
 | 403 | `view_only` | `download` on a `view` link |
-| 429 | `rate_limited` | too many requests (below); `Retry-After` says when to try again |
+| 429 | `rate_limited` | too many requests (below); `Retry-After` (seconds) says when to try again |
+
+Revoking, expiry and a maker's lost role apply on the very next request, `preview`, `thumbnail`
+and `download` included; there's no cache and no session.
+
+Only a path that starts with exactly `/s/` and has a token after it is a link request. `/s`, `/s/`,
+`/sx`, `/S/...`, `//s/...`, `/api/v1/s/...` and `/api/v1/../s/...` are ordinary requests and go
+through sign-in.
 
 Limits, per client address (the last `X-Forwarded-For` entry when the request comes from a
 `--trusted-proxy`, else the connection's address):
@@ -483,7 +493,7 @@ Limits, per client address (the last `X-Forwarded-For` entry when the request co
 - 20 refused `/s/` requests (unknown token, wrong password, expired) per 10 minutes, after which
   every `/s/` request from that address is 429 until the window ends;
 - per link, 10 wrong passwords per 10 minutes, after which that link answers 429 to everyone until
-  the window ends.
+  the window ends (a right password then too, so guessing can't continue).
 
 ## The meshes-only viewer
 
@@ -510,7 +520,8 @@ change, and for each share decision, in `--state/activity.jsonl`:
 of a `move`. `notify` is who it's for.
 
 **What a reader sees:** a line only when they can see its `path` now (view reach), and for a move,
-both ends. The check runs at read time, so a lost membership hides old lines too. Admins see
+both ends. A line they can't see is left out whole, so its team id, project name and path never
+reach them. The check runs at read time, so a lost membership hides old lines too. Admins see
 everything; auditors see everything read-only.
 
 | Call | Does |
@@ -540,7 +551,7 @@ A **guest** of a team is someone with a role on one of its projects (`PATCH
 
 | Call | Does | Who |
 |---|---|---|
-| `GET /teams/{team}/members/effective?project=` | `[{user, name, state, role, guest, from: [{kind, role, group?, project?}], abilities}]` | who can see the team (not guests) |
+| `GET /teams/{team}/members/effective?project=` | `[{user, name, state, role, guest, from: [{kind, role, group?, project?, abilities}], abilities: {ability: [source kind, ...]}}]` | who can see the team (not guests) |
 
 One row per person with any role in the team: stored members, members through the linked sign-in
 group (known from static groups and each person's last sign-in), and project members. `role` is
@@ -550,7 +561,9 @@ the highest that applies (to `project`, when given); `from` lists each source:
 - `{"kind": "project", "role": "creator", "project": "jig-2027"}`: a project role (overrides the
   team's on that project; with `private`, it's the only role there).
 
-`abilities` is the union for that scope. Global roles (`admin`, `auditor`) show as `{"kind":
+Each `from` entry carries the abilities that source gives, and the row's `abilities` maps each
+ability the person has to the kinds of source it comes from (`{"files.write": ["direct",
+"project"]}`), so a page can say why someone may do something. Global roles (`admin`, `auditor`) show as `{"kind":
 "global", "role": "admin"}`.
 
 ## Review follow-ups
