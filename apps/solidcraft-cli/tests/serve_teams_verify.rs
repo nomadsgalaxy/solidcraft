@@ -1345,16 +1345,13 @@ fn share_links_reach_only_their_target() {
         assert!(matches!(r.status, 404 | 405), "{path}: {} {}", r.status, r.text());
     }
 
-    // A team's private project inside a linked folder is left out.
-    let team_link = f.link("boss", "alpha", json!({"path": "teams/alpha", "mode": "download"}));
-    let t2 = team_link["token"].as_str().unwrap();
-    let top = names(&f.anon(&format!("/s/{t2}/folder?path="), &[]));
-    assert!(top.contains(&"p1".to_string()), "{top:?}");
-    assert!(!top.contains(&"priv".to_string()), "the private project is listed through a link: {top:?}");
-    for bad in ["priv/z-secret.sc", "priv", "p1/../priv/z-secret.sc"] {
-        for call in ["download", "folder", "preview"] {
-            assert_eq!(f.anon(&format!("/s/{t2}/{call}?path={}", enc(bad)), &[]).status, 404, "{call} {bad}");
-        }
+    // A team's folder itself can't be linked, so no link ever holds a private project (they sit
+    // directly in it); someone outside the private project can't link into it either.
+    let r = f.call("boss", "POST", "/api/v1/teams/alpha/links", json!({"path": "teams/alpha", "mode": "download"}));
+    assert_eq!(r.status, 400, "a link to the whole team folder: {}", r.text());
+    for path in ["teams/alpha/priv", "teams/alpha/priv/z-secret.sc"] {
+        let r = f.call("wkr", "POST", "/api/v1/teams/alpha/links", json!({"path": path, "mode": "view"}));
+        assert!(matches!(r.status, 403 | 404), "a non-member links {path}: {} {}", r.status, r.text());
     }
 
     // The page and the app's files, without sign-in; never a file next to the web folder.
@@ -1397,7 +1394,11 @@ fn refused_links_look_alike_and_wait() {
         assert_eq!(f.anon(&format!("/s/{}/{call}", token(&revoked)), &[]).status, 404, "{call} after the revoke");
     }
     // Revoking it again, or someone else's as a worker, or another team's: no.
-    assert_eq!(f.call("wkr", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&f.link("ann", "alpha", doc("view")))), Value::Null).status, 403);
+    // A worker can't see another's link, so revoking it is refused like a missing one, and it still works.
+    let anns = f.link("ann", "alpha", doc("view"));
+    let r = f.call("wkr", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&anns)), Value::Null);
+    assert!(matches!(r.status, 403 | 404), "a worker revokes another's link: {} {}", r.status, r.text());
+    assert_eq!(f.anon(&format!("/s/{}/info", token(&anns)), &[]).status, 200);
     assert_eq!(f.call("out", "DELETE", &format!("/api/v1/teams/alpha/links/{}", id(&revoked)), Value::Null).status, 404);
 
     // Expired: a link is expired once now >= expires.
