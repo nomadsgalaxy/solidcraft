@@ -623,3 +623,329 @@ ability the person has to the kinds of source it comes from (`{"files.write": ["
 - a guest sees one project only, and a second project in the same team is 409;
 - abuse: random tokens, a burst of wrong passwords and a request flood get 404, 401 then 429, and the
   server keeps answering signed-in people.
+
+# Phase 3a: the Parts library and desktop sign-in
+
+Everything above still holds. Phase 3a is what the [Parts library design](design/teams-parts-library.md)
+needs from the server ([API addendum](design/teams-parts-library-api.md)): desktop sign-in with a
+per-device token, one listing call shaped for a library provider, Recent, Shared with me, and an
+attention summary. It's built for the desktop app and the web app alike: the web app keeps using
+its same-origin sign-in and calls the same `/api/v1/` routes; only the desktop app uses `/oauth/`.
+
+New state is new files in `--state` (`recent.json`); device tokens live in `tokens.json` next to
+personal tokens. A phase-2 build ignores the new fields.
+
+## What the server supports: `GET /api/v1/info`
+
+`info` (already there, signed in) gains:
+
+```json
+"api": 3,
+"capabilities": {
+  "native_sign_in": true,
+  "library": {"identity": "path", "max_limit": 200, "sorts": ["name", "modified"]},
+  "recent": true,
+  "attention": true,
+  "comments": {"max_text": 4000, "max_reply": 4000, "max_per_file": 1000,
+               "states": ["open", "resolved"], "pins": true, "attachments": false}
+}
+```
+
+- `api` is 3 from this phase on; a server without it is phase 2 or older.
+- `library.identity` is `"path"`: an item's `id` is its path today, so a rename or move changes it
+  (the old id answers 404). A later server that keeps ids through moves says `"stable"`.
+- A reply is a comment, so its limit is the same 4,000 characters as a note. Nothing else about
+  comments changes.
+- `attachments: false`: comments have no attachments yet; leave that action out.
+
+## Desktop sign-in (OAuth 2.0 for a native app)
+
+The desktop app signs in the way RFC 8252 describes: it opens the system browser at the server,
+the person signs in there as they do for the web app, approves this device, and the browser
+hands a one-use code to a listener the app runs on `127.0.0.1` (or `[::1]`). The app trades the
+code for tokens with PKCE (RFC 7636, S256 only). There's no client secret, no embedded web view,
+and the server never sees the person's password.
+
+Desktop sign-in needs `--auth proxy` (people) and works with Teams on or off.
+
+### Discovery: `GET /.well-known/oauth-authorization-server`
+
+No sign-in. RFC 8414 metadata:
+
+```json
+{"issuer": "https://cad.example.com",
+ "authorization_endpoint": "https://cad.example.com/oauth/authorize",
+ "token_endpoint": "https://cad.example.com/oauth/token",
+ "revocation_endpoint": "https://cad.example.com/oauth/revoke",
+ "response_types_supported": ["code"],
+ "grant_types_supported": ["authorization_code", "refresh_token"],
+ "code_challenge_methods_supported": ["S256"],
+ "token_endpoint_auth_methods_supported": ["none"],
+ "revocation_endpoint_auth_methods_supported": ["none"],
+ "scopes_supported": ["files"],
+ "client_id": "solidcraft-native"}
+```
+
+`issuer` is the origin the request came to (`https://` plus `Host`; `http://` only for a loopback
+host). The app checks that `issuer` is exactly the origin the person typed, and that every
+endpoint is on that origin; anything else is "this server doesn't support desktop sign-in". So is
+a 404, a non-JSON answer or a redirect (an old server, or a sign-in proxy that wasn't told to let
+this path through).
+
+### 1. `GET /oauth/authorize` (in the browser, signed in)
+
+| Parameter | Rule |
+|---|---|
+| `response_type` | `code` |
+| `client_id` | `solidcraft-native` |
+| `redirect_uri` | `http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>`: an IP literal, any port 1 to 65535, a path, no query, no fragment, no user info. `localhost` and every other host are refused. |
+| `state` | 16 to 256 visible ASCII characters; returned unchanged |
+| `code_challenge` | base64url SHA-256 of the verifier, 43 characters |
+| `code_challenge_method` | `S256` (`plain` is refused) |
+| `nonce` | optional, up to 256 visible ASCII characters; returned in the token answer |
+| `device_name` | optional, the device's label as the person will see it in their tokens (1 to 64 characters, no control characters); default "SolidCraft desktop" |
+| `scope` | optional; `files` is the only one and the default |
+
+This route sits behind the same sign-in as the web app, so a pending or disabled person gets the
+same refusal (as a page). A bad `client_id` or `redirect_uri` is an error page and never a
+redirect. Any other bad parameter redirects back with `error=invalid_request` and the `state`.
+
+Otherwise it answers a page (`text/html`, `X-Frame-Options: DENY`, `Content-Security-Policy:
+default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`,
+`Cache-Control: no-store`) naming the account, the device and the loopback port, with Allow and
+Deny. The page holds a one-use request id that expires with the code's 2 minutes.
+
+### 2. `POST /oauth/authorize` (the page's form)
+
+Form fields `request` and `decision` (`allow` or `deny`). It's a browser change, so the Origin
+rule applies, and the request must belong to the person signed in now. Answers `303 See Other` to:
+- allow: `redirect_uri?code=<code>&state=<state>`;
+- deny: `redirect_uri?error=access_denied&state=<state>`.
+
+A code is 32 random bytes in hex, works once and only for 2 minutes, and is bound to the person,
+`client_id`, `redirect_uri`, `code_challenge`, `nonce` and `device_name`. Only its SHA-256 is kept,
+in memory: a server restart drops pending codes.
+
+### 3. `POST /oauth/token` (from the app, no sign-in)
+
+`application/x-www-form-urlencoded` (RFC 6749), at most 4 KB. No cookie, no `Authorization`.
+
+Code exchange: `grant_type=authorization_code&code=…&redirect_uri=…&client_id=solidcraft-native&code_verifier=…`.
+`redirect_uri` must be byte-for-byte the one sent to `/oauth/authorize`; the verifier is 43 to 128
+characters of `[A-Za-z0-9-._~]` and its S256 must match the challenge. The person must still be
+active. A code used a second time is refused, and the device the first use made is revoked
+(RFC 6749 §10.5).
+
+Refresh: `grant_type=refresh_token&refresh_token=…&client_id=solidcraft-native`.
+
+Both answer 200 with `Cache-Control: no-store`:
+
+```json
+{"access_token": "scdev_…", "token_type": "Bearer", "expires_in": 300,
+ "refresh_token": "scdrt_…", "scope": "files", "device_id": "3f9a1c2b7d4e",
+ "user": "alice", "nonce": "…"}
+```
+
+`nonce` is there only when the authorize request had one, and only on the code exchange.
+
+- The access token lasts 5 minutes. Send it as `Authorization: Bearer scdev_…` to `/api/v1/` and
+  `/mcp`, the way a personal token is sent.
+- Every refresh gives a new refresh token and ends the old one. Sending an old refresh token again
+  is taken as theft: the device is revoked, and the app must sign in again (RFC 9700 §4.14). The
+  app refreshes one call at a time. If a refresh's answer is lost (the network dropped), the app
+  doesn't retry it: it signs in again.
+- A device ends 30 days after its last refresh, or 90 days after sign-in, whichever comes first.
+
+Errors are RFC 6749's shape, `{"error": "...", "error_description": "..."}`, after the same 250 ms
+wait as a refused token:
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_request` | a missing or repeated parameter, a body that isn't a form, a verifier of the wrong shape |
+| 400 | `unsupported_grant_type` | another `grant_type` |
+| 400 | `invalid_grant` | an unknown, expired or used code; a redirect URI, client or verifier that doesn't match; an unknown, ended or reused refresh token; a disabled or pending person |
+| 401 | `invalid_client` | a `client_id` other than `solidcraft-native` |
+| 429 | `slow_down` | more than 20 refused calls from one address in 10 minutes (counted as `/s/` counts) |
+
+### 4. `POST /oauth/revoke` (from the app, no sign-in)
+
+RFC 7009: `token=<access or refresh token>` (and optional `token_type_hint`). Revokes the whole
+device. Always 200 with an empty body, whether the token was known or not.
+
+### What a device is
+
+A device is a kind of personal token (`"kind": "device"`). Its tokens act exactly like a personal
+token made without admin tools: same reach, same live role checks, same 403 on calls that change
+or read access, and a device can't make or revoke tokens. Audit lines from it say `via: "app"`.
+
+It's listed and revoked where personal tokens are:
+- `GET /api/v1/tokens` lists both kinds: `{"tokens": [{id, kind: "pat"|"device", name, created,
+  expires, last_used, admin_tools}]}`. For a device, `name` is its `device_name`, `expires` is
+  when it ends if it isn't refreshed, and `last_used` is the last time any of its tokens was used
+  (to within a minute; `null` if never).
+- `DELETE /api/v1/tokens/{id}` revokes either kind. The next call with that device's access or
+  refresh token is 401 (REST) or `invalid_grant` (refresh).
+- `GET /admin/users/{id}/tokens` and `DELETE /admin/tokens/{id}` cover devices too, and `GET
+  /admin/users/{id}`'s `tokens` count includes them.
+- Disabling a user (`:disable`) deletes their devices with their tokens; `pats_revoked` counts both.
+  Deleting a user does the same.
+
+Making a device (the code exchange) and revoking one are audit lines (`device.create`,
+`device.revoke`).
+
+### Behind a sign-in proxy
+
+The app's calls carry no cookie, so the proxy must let these through without signing in:
+
+- **oauth2-proxy:** `--skip-auth-route` for `^/\.well-known/oauth-authorization-server$`,
+  `^/oauth/token$` and `^/oauth/revoke$`. `/oauth/authorize` stays behind sign-in: that's where
+  the person signs in. For the app's bearer calls, send requests that carry `Authorization:
+  Bearer` past oauth2-proxy straight to serve (in Caddy, a `header Authorization "Bearer *"`
+  matcher), or add `--skip-auth-route '^/api/v1/'`. serve refuses a request with neither a token
+  nor the proxy's identity headers, so skipping is safe; the proxy must still strip identity
+  headers a client sends.
+- **`--auth oidc`** (when serve signs people in itself): the same routes skip sign-in, the same way.
+
+## The library: `GET /api/v1/library`
+
+One call per page of a library location, with every row's abilities, so a panel never asks once
+per card. The older calls (`/me`, `/teams`, `/folder?with=can`, `/item`, `/thumbnail`) stay as they
+are.
+
+### Sources (no `location`)
+
+`GET /api/v1/library` answers what a source menu needs:
+
+```json
+{"account": {"id": "alice", "name": "Alice"},
+ "sources": [
+   {"location": "path:teams/fixtures", "kind": "team", "name": "Fixtures", "team": "fixtures",
+    "guest": false, "role": "worker",
+    "projects": [{"location": "path:teams/fixtures/jig-2027", "name": "Jig 2027", "private": false}]},
+   {"location": "path:users/alice", "kind": "home", "name": null},
+   {"location": "recent", "kind": "recent", "name": null},
+   {"location": "shared", "kind": "shared", "name": null}],
+ "unread": 3}
+```
+
+- Teams are the ones `GET /teams` lists, in name order. `projects` lists only those the caller can
+  open (a private project they're not on is left out). A guest's team has `guest: true` and its
+  `location` is their project's, with `projects` empty.
+- `name: null` means "the client names it" (Home, Recent, Shared with me), in its own language.
+- `unread` is the same count as `GET /attention`.
+
+### A location's page
+
+`GET /api/v1/library?location=<location>&limit=100&sort=name&order=asc&filter=<text>&cursor=<cursor>`
+
+| Parameter | Rule |
+|---|---|
+| `location` | `path:<folder>` (any folder the caller can list), `recent` or `shared`. At most 1024 bytes. |
+| `limit` | 1 to 200, default 100 |
+| `sort`, `order` | `name` (default) or `modified`; `asc` (default) or `desc`. Folders come before files either way; ties break by path. |
+| `filter` | optional, at most 256 characters: keeps rows whose name contains it, ignoring case. It narrows this location only; it's not a search. |
+| `cursor` | the `next_cursor` of the page before |
+
+```json
+{"location": {"location": "path:teams/fixtures/jig-2027/Parts", "kind": "folder", "name": "Parts"},
+ "ancestors": [
+   {"location": "path:teams/fixtures", "name": "Fixtures"},
+   {"location": "path:teams/fixtures/jig-2027", "name": "Jig 2027"},
+   {"location": "path:teams/fixtures/jig-2027/Parts", "name": "Parts"}],
+ "can": {"list": true, "save": true, "create_folder": true},
+ "entries": [
+   {"id": "teams/fixtures/jig-2027/Parts/Bracket.solidcraft", "name": "Bracket.solidcraft",
+    "kind": "file", "path": "teams/fixtures/jig-2027/Parts/Bracket.solidcraft",
+    "modified": 1796731512, "size": 4096, "etag": "\"…\"", "owner": "alice",
+    "thumbnail": true, "can": {"view": true, "download": true, "edit": true, "comment": true, "…": "…"}},
+   {"id": "teams/fixtures/jig-2027/Parts/Fasteners", "name": "Fasteners", "kind": "folder",
+    "path": "teams/fixtures/jig-2027/Parts/Fasteners", "owner": null, "can": {"…": "…"}}],
+ "total": 2,
+ "next_cursor": null,
+ "revision": "9c41d0a2e7b35f18"}
+```
+
+- `entries[].can` is the object `GET /item` gives. `owner` is who first saved it, not who saved it
+  last; there's no last-editor field. A missing size, time or owner is `null`.
+- `thumbnail` is whether `GET /thumbnail/{path}` has a picture. Key a cached picture by `etag`:
+  the picture changes only when the file does.
+- `ancestors` are the breadcrumbs from the top the caller may list down to this location (a guest's
+  start at their project; nothing above a share). Each one's `name` is the team's or project's
+  display name where there is one, else the folder name.
+- `can` is for this location: `save` and `create_folder` are write reach here.
+- `total` counts the rows after `filter`, across all pages.
+- `revision` changes whenever any row (name, size, time, etag, owner or abilities) or the filter,
+  sort or order does. It's sent as the `ETag` header too; `If-None-Match: "<revision>"` answers 304
+  with no body when nothing changed, which is how a client polls cheaply.
+- `next_cursor` is opaque and bound to the caller, location, filter, sort, order and `revision`.
+  When the location changed under it, the next page is 409 `stale_cursor`: start again from the
+  first page. Pages never skip or repeat a row silently.
+- A location the caller can't list is 404, the same as one that doesn't exist.
+
+`location=shared` lists, once each, the active shares the caller gets from someone else (`/me`'s
+`shared`): each row is the shared file or folder, with `"shared": {"team": "<team name>", "by":
+"<user>", "can": "view|read|write"}`. Opening a shared folder is `path:<its path>`, whose
+`ancestors` start at the shared folder: the parents stay hidden. A share whose maker can't share
+any more is left out ("Deny wins").
+
+`location=recent` lists the caller's Recent files on this server, newest first (`sort` and `order`
+are ignored), each with `"opened": <time>`. A file they can't see any more, or that's gone, is left
+out; a moved one drops off (its old path is gone).
+
+### Recent: `POST /api/v1/me/recent`
+
+`{"path": "<file>"}`. The app calls this after it opened a file successfully (not for browsing,
+selecting or a thumbnail). Needs view reach on an existing file; 404 otherwise. Answers 204. It's
+idempotent: the same file moves to the top with the new time. Each person keeps their 50 latest,
+in `--state/recent.json`. `DELETE /api/v1/me/recent` clears the caller's list (204).
+
+## Attention: `GET /api/v1/attention`
+
+What the library button and source menu need for their marks, in one small call:
+
+```json
+{"unread": 3, "seq": 812,
+ "locations": [{"location": "path:teams/fixtures", "unread": 2},
+               {"location": "shared", "unread": 1}]}
+```
+
+- `unread` is `GET /notifications`' unread count. `seq` is the newest unread notification's (or
+  `0`); pass it to `POST /notifications:read` to mark them all read.
+- `locations` splits the count by the source a notification's file belongs to: its team's
+  `location` (a guest's project's), `path:users/<id>` for a home, or `shared` for a file the caller
+  reaches only through a share. Locations without unread notifications are left out.
+- The answer has an `ETag`; `If-None-Match` gives 304 when nothing changed. Poll it no more than
+  every 30 seconds, backing off while nothing changes.
+- The notifications themselves, and marking them read, are the phase-2 calls.
+
+## The new operations
+
+They follow "Every operation is classified": each is a row in the operation table.
+
+| Operation | REST | MCP tool | Gate |
+|---|---|---|---|
+| `library` | `GET /library` | `library` `{location?, limit?, sort?, order?, filter?, cursor?}` | anyone; narrowed by reach |
+| `recent.add` | `POST /me/recent` | | anyone; view reach on the file |
+| `recent.clear` | `DELETE /me/recent` | | anyone (their own) |
+| `attention` | `GET /attention` | `attention` | anyone |
+
+None of them needs admin tools.
+
+## Phase-3a tests (`apps/solidcraft-cli/tests/`)
+
+- sign-in end to end: authorize, allow, code exchange, a call with the access token, refresh,
+  revoke;
+- a redirect URI that isn't a loopback IP literal (`localhost`, another host, `https`, user info, a
+  fragment, a query) is an error page, never a redirect;
+- the code exchange with another redirect URI, another client, a wrong verifier or a `plain`
+  challenge is `invalid_grant`; a code used twice is refused and its device revoked; an expired code
+  is refused;
+- a reused refresh token revokes the device; a revoked device's access token is 401 on its very next
+  call; disabling the person ends their devices;
+- devices are listed with the person's tokens and in the admin console, and a device token can't
+  make tokens or call admin-tools operations;
+- `/oauth/authorize` without sign-in is refused, and its form needs the Origin rule and the same
+  person;
+- the library never lists a hidden team, a private project the caller isn't on, or a shared item's
+  parents; a stale cursor is 409; `If-None-Match` is 304;
+- Recent drops a file the caller can't see any more; attention counts only visible notifications.

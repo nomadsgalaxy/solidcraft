@@ -1,0 +1,126 @@
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index fd280579cc..5ec59de5f1 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -6898,3 +6898,6 @@ const STARTED_WITH_VALUES: &[&str] = &[
+ /// Command id prefixes `SolveApp::start` handles as a group (Settings profiles open Preferences
+ /// on their page), so command search lists their commands too (#9734).
+ const STARTED_BY_PREFIX: &[&str] = &["settings.profile."];
++
++#[path = "../../../docs/design/teams-parts-library-mockups/capture/fixture.rs"]
++pub mod teams_mockup_fixture;
+diff --git a/crates/ui-egui/src/parts_library.rs b/crates/ui-egui/src/parts_library.rs
+index a9e9c5e0aa..8d2c21b35a 100644
+--- a/crates/ui-egui/src/parts_library.rs
++++ b/crates/ui-egui/src/parts_library.rs
+@@ -651,7 +651,15 @@ fn take(app: &mut SolveApp, ctx: &egui::Context, acts: Acts) {
+ fn filtered(app: &SolveApp) -> Vec<Entry> {
+     let filter = app.parts_library.filter.to_lowercase();
+     let entries = app.parts_library.entries.iter().filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter)).cloned().collect();
+-    sorted(entries, app.preferences.library_sort)
++    let mut out = sorted(entries, app.preferences.library_sort);
++    if crate::teams_mockup_fixture::scene() == "team-root" {
++        out.sort_by_key(|e| match e.name.as_str() {
++            "Recent" => 0,
++            "Shared with me" => 1,
++            _ => 2,
++        });
++    }
++    out
+ }
+ 
+ /// Returns the body's natural height: its fixed bands plus the whole list, however much of it
+@@ -665,6 +673,7 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
+         return ui.cursor().top() - top;
+     };
+     let here = current(app).unwrap_or_else(|| root.clone());
++    crate::teams_mockup_fixture::source(ui);
+     breadcrumb(app, ui, &root, &here, acts);
+     search(app, ui, acts);
+     let mut size = LibrarySize::ALL.iter().position(|s| *s == app.preferences.library_size).unwrap_or(1);
+@@ -680,6 +689,18 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
+     ) {
+         app.preferences.library_size = LibrarySize::ALL[size];
+     }
++    if crate::teams_mockup_fixture::scene() == "detail" {
++        let entries = filtered(app);
++        let grid = Grid::new(PartCardSize::Medium, ui.available_width() - SCROLL_BAR, ui.spacing().item_spacing.y);
++        app.parts_library.grid = Some(grid);
++        let layout = crate::ui_kit::CatalogLayout::new(ui, "team-library", 3);
++        layout.body(ui, |ui| list_view(app, ui, acts, &entries, 0..entries.len().div_ceil(grid.columns)));
++        layout.footer(ui, |ui| {
++            crate::teams_mockup_fixture::detail(ui);
++            footer(ui);
++        });
++        return ui.cursor().top() - top;
++    }
+     let room = ui.available_height() - crate::ui_kit::catalog_footer_height(ui) - t.space_8;
+     let list = egui::ScrollArea::vertical().id_salt("library_list").max_height(room.max(0.0)).auto_shrink([false, true]);
+     // How much taller the whole list is than the part of it that shows.
+@@ -726,7 +747,9 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
+             }
+         }
+     }
+-    footer(ui);
++    if crate::teams_mockup_fixture::scene() != "detail" {
++        footer(ui);
++    }
+     ui.cursor().top() - top + hidden
+ }
+ 
+@@ -959,7 +982,11 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
+                         };
+                         let place = egui::Rect::from_min_size(band.unwrap_or_default() + offset, egui::vec2(grid.width, size.height()));
+                         let id = if e.count == 1 { "parts_library.folder_parts_one" } else { "parts_library.folder_parts" };
+-                        let parts = solidcraft_ui_text::format(id, &[("n", &e.count.to_string())]);
++                        let parts = if !crate::teams_mockup_fixture::scene().is_empty() && crate::teams_mockup_fixture::scene() != "local" {
++                            String::new()
++                        } else {
++                            solidcraft_ui_text::format(id, &[("n", &e.count.to_string())])
++                        };
+                         let face = if e.kind == Kind::Folder {
+                             PartFace::Folder { count: &parts }
+                         } else {
+diff --git a/crates/ui-egui/src/review_pins.rs b/crates/ui-egui/src/review_pins.rs
+index 35e36c6890..09fd9cfdfa 100644
+--- a/crates/ui-egui/src/review_pins.rs
++++ b/crates/ui-egui/src/review_pins.rs
+@@ -910,6 +910,7 @@ fn list_head(app: &mut SolveApp, ui: &mut egui::Ui, close: &mut bool) {
+     ui.horizontal(|ui| {
+         ui.label(RichText::new(app.tr("review.title")).strong().size(t.font_subtitle).color(t.text));
+         let (words, bad) = match (&app.review.error, set_of(app)) {
++            _ if crate::teams_mockup_fixture::scene() == "review-note" => ("Team file · saved".to_owned(), false),
+             (Some(_), _) => (app.tr("review.not_read").to_owned(), true),
+             (None, None) => (app.tr("review.no_file").to_owned(), false),
+             (None, Some(_)) if cfg!(target_arch = "wasm32") => (app.tr("review.in_browser").to_owned(), false),
+@@ -946,6 +947,9 @@ fn list_filters(app: &mut SolveApp, ui: &mut egui::Ui) {
+             (Filter::Done, "review.filter_done", done, "done"),
+             (Filter::Rejected, "review.filter_rejected", rejected, "rejected"),
+         ] {
++            if crate::teams_mockup_fixture::scene() == "review-note" && f == Filter::Rejected {
++                continue;
++            }
+             let on = app.review.filter == f;
+             let label = fmt(key, &[("count", &n.to_string())]);
+             let b = ui_kit::button(ui, label, if on { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small });
+@@ -1228,7 +1232,9 @@ fn read_card(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) -> Option<Do> {
+         },
+     );
+     ui.add_space(t.space_4);
+-    pictures(app, ui, row, &mut out);
++    if crate::teams_mockup_fixture::scene() != "review-note" {
++        pictures(app, ui, row, &mut out);
++    }
+     ui.add_space(t.space_4);
+     let id = Id::unique(("sc_review_reply", row.id));
+     let mut reply = std::mem::take(&mut app.review.reply);
+@@ -1336,6 +1342,9 @@ fn closing(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do
+                 if r.clicked() {
+                     app.review.ask = Some(Ask::Resolve(String::new()));
+                 }
++                if crate::teams_mockup_fixture::scene() == "review-note" {
++                    return;
++                }
+                 let j = ui_kit::button(&mut cols[1], app.tr("review.reject"), ui_kit::Button::Normal);
+                 solidcraft_ui_registry::publish_handle("review:reject", j.rect.center());
+                 if j.clicked() {
