@@ -33,6 +33,14 @@ const MAX_TOKENS: usize = 10_000;
 const MAX_TOKEN_NAME: usize = 64;
 /// The token file's name in `--state`.
 const TOKENS_FILE: &str = "tokens.json";
+/// How long a device's access token lasts (docs/teams-api.md, "Desktop sign-in").
+pub const ACCESS_SECS: u64 = 300;
+/// A device ends this long after its last refresh...
+const DEVICE_IDLE_SECS: u64 = 30 * 24 * 3600;
+/// ...or this long after it signed in, whichever comes first.
+const DEVICE_MAX_SECS: u64 = 90 * 24 * 3600;
+/// How stale a kept `last_used` may get before a use writes the file.
+const LAST_USED_EVERY: u64 = 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -42,6 +50,8 @@ pub enum Source {
     Proxy,
     /// A personal access token.
     Pat,
+    /// A desktop app's device token (`/oauth/token`).
+    Device,
 }
 
 impl Source {
@@ -50,6 +60,7 @@ impl Source {
             Source::Token => "token",
             Source::Proxy => "proxy",
             Source::Pat => "personal-token",
+            Source::Device => "device",
         }
     }
 }
@@ -154,6 +165,52 @@ struct Pat {
     /// Made with admin tools ticked: may change access (Teams).
     #[serde(default)]
     admin_tools: bool,
+    /// When any of its tokens was last used, in seconds since 1970.
+    #[serde(default)]
+    last_used: Option<u64>,
+    /// A desktop app's device (`digest` is then its current access token's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<Device>,
+}
+
+/// What a device keeps besides a token's fields: its refresh token and when it signed in.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Device {
+    /// When the current access token stops working.
+    access_expires: u64,
+    /// The current refresh token's SHA-256, in hex.
+    refresh: String,
+    /// The refresh token before it: sent again, it's a stolen one (RFC 9700).
+    #[serde(default)]
+    previous: Option<String>,
+    /// When the person signed it in.
+    signed_in: u64,
+}
+
+impl Pat {
+    fn kind(&self) -> &'static str {
+        if self.device.is_some() { "device" } else { "pat" }
+    }
+    fn source(&self) -> Source {
+        if self.device.is_some() { Source::Device } else { Source::Pat }
+    }
+}
+
+/// A device's new pair of tokens.
+pub struct Issued {
+    pub id: String,
+    pub user: String,
+    pub access: String,
+    pub refresh: String,
+}
+
+/// Why a refresh token was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Not one of this server's, or its device ended.
+    Unknown,
+    /// An old refresh token sent again: its device `(user, id)` is now revoked.
+    Reused(String, String),
 }
 
 /// The personal access tokens, kept in `--state DIR/tokens.json` (digests only).
@@ -212,14 +269,114 @@ impl Tokens {
     /// Who `token` is, while it lasts. Every kept token is compared, without an early exit.
     pub fn find(&self, token: &str) -> Option<Identity> {
         let given = digest(token);
-        let list = self.list.lock().ok()?;
+        let mut list = self.list.lock().ok()?;
+        let t = now();
         let mut found = None;
-        for p in list.iter() {
+        for (i, p) in list.iter().enumerate() {
             if unhex(&p.digest).is_some_and(|d| same(&d, &given)) {
-                found = Some(p);
+                found = Some(i);
             }
         }
-        found.filter(|p| p.expires > now()).map(|p| Identity { id: p.user.clone(), email: None, source: Source::Pat, groups: p.groups.clone() })
+        let p = list.get_mut(found?)?;
+        if p.expires <= t || p.device.as_ref().is_some_and(|d| d.access_expires <= t) {
+            return None;
+        }
+        let who = Identity { id: p.user.clone(), email: None, source: p.source(), groups: p.groups.clone() };
+        let kept = p.last_used.unwrap_or(0);
+        p.last_used = Some(t);
+        // Written now and then, not on every call.
+        if t.saturating_sub(kept) >= LAST_USED_EVERY {
+            let _ = self.save(&list);
+        }
+        Some(who)
+    }
+
+    /// A new device for `who` (signed in at the browser just now), named `name`.
+    pub fn create_device(&self, who: &Identity, name: &str) -> Result<Issued, HttpError> {
+        let random = || solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers for a token"));
+        let (access, refresh) = (format!("scdev_{}", random()?), format!("scdrt_{}", random()?));
+        let id = random()?.chars().take(12).collect::<String>();
+        let t = now();
+        let pat = Pat {
+            id: id.clone(),
+            user: who.id.clone(),
+            name: name.to_string(),
+            digest: hex(&digest(&access)),
+            created: t,
+            expires: t + DEVICE_IDLE_SECS,
+            groups: who.groups.clone(),
+            admin_tools: false,
+            last_used: None,
+            device: Some(Device { access_expires: t + ACCESS_SECS, refresh: hex(&digest(&refresh)), previous: None, signed_in: t }),
+        };
+        let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
+        list.retain(|p| p.expires > t);
+        if list.iter().filter(|p| p.user == who.id && p.device.is_some()).count() >= MAX_TOKENS_PER_USER {
+            return Err(HttpError::new(
+                409,
+                format!("you have {MAX_TOKENS_PER_USER} devices signed in, the most one person may; sign one out first"),
+            ));
+        }
+        if list.len() >= MAX_TOKENS {
+            return Err(HttpError::new(507, "this server keeps no more tokens"));
+        }
+        list.push(pat);
+        self.save(&list)?;
+        Ok(Issued { id, user: who.id.clone(), access, refresh })
+    }
+
+    /// New tokens for the device whose refresh token is `refresh`; the old ones stop working.
+    /// `active` says whether its person may still sign in.
+    pub fn refresh(&self, refresh: &str, active: impl Fn(&str) -> bool) -> Result<Issued, Refused> {
+        let given = digest(refresh);
+        let mut list = self.list.lock().map_err(|_| Refused::Unknown)?;
+        let t = now();
+        let (mut current, mut reused) = (None, None);
+        for (i, p) in list.iter().enumerate() {
+            let Some(d) = &p.device else { continue };
+            if unhex(&d.refresh).is_some_and(|x| same(&x, &given)) {
+                current = Some(i);
+            }
+            if d.previous.as_deref().and_then(unhex).is_some_and(|x| same(&x, &given)) {
+                reused = Some(i);
+            }
+        }
+        if let Some(i) = reused {
+            let p = list.remove(i);
+            let _ = self.save(&list);
+            return Err(Refused::Reused(p.user, p.id));
+        }
+        let i = current.ok_or(Refused::Unknown)?;
+        let p = list.get_mut(i).ok_or(Refused::Unknown)?;
+        let signed_in = p.device.as_ref().map_or(0, |d| d.signed_in);
+        if p.expires <= t || !active(&p.user) {
+            list.remove(i);
+            let _ = self.save(&list);
+            return Err(Refused::Unknown);
+        }
+        let random = || solidcraft_control::server::new_token().ok_or(Refused::Unknown);
+        let (access, new_refresh) = (format!("scdev_{}", random()?), format!("scdrt_{}", random()?));
+        p.digest = hex(&digest(&access));
+        p.expires = (t + DEVICE_IDLE_SECS).min(signed_in + DEVICE_MAX_SECS);
+        p.last_used = Some(t);
+        p.device = Some(Device { access_expires: t + ACCESS_SECS, refresh: hex(&digest(&new_refresh)), previous: Some(hex(&given)), signed_in });
+        let issued = Issued { id: p.id.clone(), user: p.user.clone(), access, refresh: new_refresh };
+        self.save(&list).map_err(|_| Refused::Unknown)?;
+        Ok(issued)
+    }
+
+    /// Revoke the device any of whose tokens (access, refresh or the refresh before) is `token`;
+    /// its `(user, id)`, or `None` when no device has it.
+    pub fn revoke_device_token(&self, token: &str) -> Option<(String, String)> {
+        let given = digest(token);
+        let mut list = self.list.lock().ok()?;
+        let hit = |h: &str| unhex(h).is_some_and(|x| same(&x, &given));
+        let i = list
+            .iter()
+            .position(|p| p.device.as_ref().is_some_and(|d| hit(&p.digest) || hit(&d.refresh) || d.previous.as_deref().is_some_and(hit)))?;
+        let p = list.remove(i);
+        let _ = self.save(&list);
+        Some((p.user, p.id))
     }
 
     /// Whether `token` was made with admin tools.
@@ -254,7 +411,7 @@ impl Tokens {
         let list = self.list.lock().map(|l| {
             l.iter()
                 .filter(|p| p.user == user)
-                .map(|p| json!({"id": p.id, "name": p.name, "created": p.created, "expires": p.expires, "admin_tools": p.admin_tools}))
+                .map(|p| json!({"id": p.id, "kind": p.kind(), "name": p.name, "created": p.created, "expires": p.expires, "last_used": p.last_used, "admin_tools": p.admin_tools}))
                 .collect::<Vec<_>>()
         });
         json!({"tokens": list.unwrap_or_default()})
@@ -281,9 +438,11 @@ impl Tokens {
             expires,
             groups: who.groups.clone(),
             admin_tools,
+            last_used: None,
+            device: None,
         };
         let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
-        if list.iter().filter(|p| p.user == user).count() >= MAX_TOKENS_PER_USER {
+        if list.iter().filter(|p| p.user == user && p.device.is_none()).count() >= MAX_TOKENS_PER_USER {
             return Err(HttpError::new(409, format!("you have {MAX_TOKENS_PER_USER} tokens, the most one person may; revoke one first")));
         }
         if list.len() >= MAX_TOKENS {

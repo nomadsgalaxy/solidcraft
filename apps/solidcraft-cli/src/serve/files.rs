@@ -301,7 +301,7 @@ pub fn etag(meta: &std::fs::Metadata) -> String {
     format!("\"{:x}-{:x}\"", meta.len(), t)
 }
 
-fn describe(rel: &str, meta: &std::fs::Metadata) -> Value {
+pub fn describe(rel: &str, meta: &std::fs::Metadata) -> Value {
     let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
     json!({"path": rel, "size": meta.len(), "modified": modified, "etag": etag(meta)})
 }
