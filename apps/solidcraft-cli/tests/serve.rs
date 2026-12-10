@@ -1570,7 +1570,7 @@ fn teams_links_reach_only_their_target_and_never_give_a_view_link_the_file() {
     );
     assert_eq!(as_vic.status, 404);
     // Made, then revoked: gone on the very next request.
-    ok(web(&s, "ann@example.com", "DELETE", &format!("/api/v1/teams/fixtures/links/{}", link["id"].as_str().unwrap()), &Value::Null), 200);
+    ok(web(&s, "ann@example.com", "DELETE", &format!("/api/v1/teams/fixtures/links/{}", link["id"].as_str().unwrap()), &Value::Null), 204);
     assert_eq!(anon(&s, &format!("{url}/preview"), from, &[]).status, 404);
     let actions: Vec<String> =
         audit_lines(&s).iter().filter_map(|l| l["action"].as_str().filter(|a| a.starts_with("link.")).map(str::to_string)).collect();
@@ -1594,7 +1594,7 @@ fn teams_refused_links_look_alike_and_wait() {
     assert_eq!(create("ann@example.com", json!({"password": "short"})).status, 400);
     let (soon, _) = make_link(&s, "ann@example.com", body(json!({"expires": now + 2})));
     let (revoked, r) = make_link(&s, "ann@example.com", body(json!({})));
-    ok(web(&s, "carol@example.org", "DELETE", &format!("/api/v1/teams/fixtures/links/{}", r["id"].as_str().unwrap()), &Value::Null), 200);
+    ok(web(&s, "carol@example.org", "DELETE", &format!("/api/v1/teams/fixtures/links/{}", r["id"].as_str().unwrap()), &Value::Null), 204);
     ok(web(&s, "carol@example.org", "PATCH", "/api/v1/teams/fixtures", &json!({"share_policy": "approval"})), 200);
     let (pending, p) = make_link(&s, "ann@example.com", body(json!({})));
     assert_eq!(p["state"], "pending");
