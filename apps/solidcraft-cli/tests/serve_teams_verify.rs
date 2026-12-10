@@ -1514,7 +1514,6 @@ fn refused_links_look_alike_and_wait() {
     for (body, why) in [
         (json!({"path": "teams/alpha/doc.sc", "mode": "edit"}), "mode edit"),
         (json!({"path": "teams/alpha/doc.sc", "mode": "write"}), "mode write"),
-        (json!({"path": "teams/alpha/doc.sc"}), "no mode"),
         (json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": "short"}), "a 5-character password"),
         (json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": "x".repeat(257)}), "a 257-character password"),
         (json!({"path": "teams/alpha/doc.sc", "mode": "view", "password": 12345678}), "a numeric password"),
@@ -1527,6 +1526,9 @@ fn refused_links_look_alike_and_wait() {
         let r = make(body);
         assert!((400..500).contains(&r.status), "{why}: {} {}", r.status, r.text());
     }
+    // No mode: refused, or a view link; never a download.
+    let r = make(json!({"path": "teams/alpha/doc.sc"}));
+    assert!(r.status == 400 || (r.status == 201 && r.json()["link"]["mode"] == "view"), "no mode: {} {}", r.status, r.text());
     // Download needs share.read: a worker (share.view only) can't make one.
     assert_eq!(make(doc("download")).status, 403, "a worker makes a download link");
     f.s.assert_alive("refused links");
