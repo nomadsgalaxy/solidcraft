@@ -323,6 +323,10 @@ pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
     if audit {
         admin_nav += &link(solidcraft_ui_egui::tr!("teams.audit"), "admin/audit", "", "");
     }
+    // In the side navigation, under its own heading: a menu in the top bar hid them.
+    if !admin_nav.is_empty() {
+        nav += &format!("<h2 class=\"nav-heading\">{}</h2>{admin_nav}", escape(solidcraft_ui_egui::tr!("teams.administration")));
+    }
     nav = nav.replace(&format!("href=\"/teams/{}?", page.area), &format!("aria-current=\"page\" href=\"/teams/{}?", page.area));
     let body = content(page, me, data, team);
     let notification_icon =
@@ -330,15 +334,34 @@ pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
     let unread = me["notifications"]["unread"].as_u64().unwrap_or(0);
     let notification_label = escape(solidcraft_ui_egui::tr!("teams.notifications"));
     format!(
-        "<a class=\"skip\" href=\"#page-title\">{translated_0}</a><header class=\"topbar\"><a class=\"brand\" href=\"/teams\">{translated_1}<span>{translated_2}</span></a><a class=\"notification-bell\" href=\"/teams/notifications\" aria-label=\"{notification_label} ({unread})\">{notification_icon}<span>{unread}</span></a><details class=\"account-menu\"><summary>{}</summary><nav aria-label=\"{account_label}\">{admin_nav}</nav></details><a href=\"/\">{translated_3}</a></header><div class=\"layout\"><nav aria-label=\"{translated_4}\">{nav}</nav><main><div id=\"message\" role=\"status\" aria-live=\"polite\"></div>{body}</main></div>",
+        "<a class=\"skip\" href=\"#page-title\">{translated_0}</a><header class=\"topbar\"><a class=\"brand\" href=\"/teams\">{translated_1}<span>{translated_2}</span></a><a class=\"notification-bell\" href=\"/teams/notifications\" aria-label=\"{notification_label} ({unread})\">{notification_icon}<span>{unread}</span></a><span class=\"account\">{}</span><a href=\"/\">{translated_3}</a></header><div class=\"layout\"><nav aria-label=\"{translated_4}\">{nav}</nav><main><div id=\"message\" role=\"status\" aria-live=\"polite\"></div>{body}</main></div>",
         escape(caption(me)),
-        account_label = escape(solidcraft_ui_egui::tr!("teams.account")),
         translated_4 = escape(solidcraft_ui_egui::tr!("teams.main_navigation")),
         translated_3 = escape(solidcraft_ui_egui::tr!("teams.open_cad")),
         translated_2 = escape(solidcraft_ui_egui::tr!("teams.teams")),
         translated_1 = escape(solidcraft_ui_egui::tr!("teams.solidcraft")),
         translated_0 = escape(solidcraft_ui_egui::tr!("teams.skip_to_content"))
     )
+}
+
+/// Folders reached outside teams and the person's own folder (an admin's whole tree, a group's
+/// grants), so they can be opened from the Teams page.
+fn granted_folders(me: &Value) -> String {
+    let home = text(me, "home");
+    let rows: Vec<Vec<String>> = ["write", "read", "view"]
+        .into_iter()
+        .flat_map(|can| rows(&me["reach"][can]).iter().filter_map(Value::as_str).map(move |path| (path, can)))
+        .filter(|(path, _)| *path != home && *path != "teams" && !path.starts_with("teams/"))
+        .map(|(path, can)| {
+            let label = if path.is_empty() { solidcraft_ui_egui::tr!("teams.files") } else { path };
+            vec![link(label, "folder", "", path), badge(can)]
+        })
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!("<h2>{}</h2>", escape(solidcraft_ui_egui::tr!("teams.folder_grants")))
+        + table(&[solidcraft_ui_egui::tr!("teams.folder"), solidcraft_ui_egui::tr!("teams.permission")], rows).as_str()
 }
 
 fn team_nav(page: &Page) -> String {
@@ -394,6 +417,9 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                     })
                     .collect(),
             );
+            if p.area.is_empty() {
+                out += &granted_folders(me);
+            }
             if p.area.is_empty() && !rows(&me["shared"]).is_empty() {
                 out += &format!("<h2>{translated_0}</h2>", translated_0 = escape(solidcraft_ui_egui::tr!("teams.shared_with_you")));
                 out += &table(

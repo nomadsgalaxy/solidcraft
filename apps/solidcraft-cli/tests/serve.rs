@@ -900,6 +900,13 @@ fn teams_aliases_resolve_to_one_user() {
     let pre = ok(web(&s, ADMIN, "POST", "/api/v1/admin/users", &json!({"id": "zed", "emails": ["zed@example.org"]})), 201);
     assert_eq!(pre["id"], "zed");
     assert_eq!(ok(web(&s, "zed@example.org", "GET", "/api/v1/me", &Value::Null), 200)["id"], "zed", "pre-provisioned, so active at once");
+    // Imported from the access file with nothing saved yet, so no folder on disk: their own still
+    // lists (empty), someone else's doesn't.
+    assert!(!s.data.join("users/bob").exists());
+    let mine = ok(web(&s, "bob@example.com", "GET", "/api/v1/folder/users/bob", &Value::Null), 200);
+    assert_eq!((&mine["folders"], &mine["files"]), (&json!([]), &json!([])), "{mine}");
+    assert_eq!(web(&s, "bob@example.com", "GET", "/api/v1/folder/users/ann", &Value::Null).status, 403);
+    assert!(!s.data.join("users/ann").exists());
 }
 
 #[test]

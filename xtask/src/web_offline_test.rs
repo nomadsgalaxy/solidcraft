@@ -5,10 +5,12 @@
 //! that can also act offline, flaky, hung or mid-deployment, or hold chosen responses until the
 //! test lets them go (nothing here depends on how fast the network or the machine is), plus another copy of the app at
 //! `/solidcraft/elsewhere/` on the same origin, and drives headless Chrome through the DevTools
-//! protocol through these steps (twenty-two page launches, which failures are numbered by):
+//! protocol through these steps (failures are numbered by page launch):
 //!
 //! 1. online, build v1: the page loads, the service worker takes over and keeps every file; the
 //!    app's wasm, which the browser's HTTP cache can't hold, is downloaded once (by the page);
+//!    then a server's Teams page under the app (`teams/…`, answered with the app's page) starts,
+//!    its page and files from the network;
 //! 2. offline: v1 starts from the kept copy, including its compute worker (the real
 //!    `compute-worker.js`, running the page's own script and wasm);
 //! 3. the other copy (build v2) is opened and kept; offline, v1 still starts (copies at
@@ -1021,6 +1023,10 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
         launch(&mut cdp, "v1")?;
         step("Teams and public share pages stay online under an installed CAD worker", t.elapsed());
     }
+    // A server's Teams page (`solidcraft-cli serve` answers `/teams/…` with the app's page): with
+    // the worker in charge, it and its files come from the network, not a 503 for an unknown page.
+    let t = launch_at(&mut cdp, &format!("{PREFIX}teams/admin/users"), "v1")?;
+    step("online: a Teams page under the app starts build v1 from the network", t);
 
     server.set(Mode::Refuse);
     step("offline: build v1 starts from the kept copy", launch(&mut cdp, "v1")?);
@@ -1617,6 +1623,9 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         None => (path.strip_prefix(PREFIX), false),
     };
     let file = file.map(|f| if f.is_empty() { "index.html" } else { f }).filter(|f| !f.contains(".."));
+    // As serve answers Teams pages: the app's page, with a `<base>` so its relative names load.
+    let teams = !other && file.is_some_and(|f| (f == "teams" || f.starts_with("teams/")) && f != "teams/check.html");
+    let file = if teams { Some("index.html") } else { file };
     let app_wasm = file.is_some_and(|f| f.starts_with("app-") && f.ends_with(".wasm"));
     if app_wasm && !other {
         seen.app_wasm.fetch_add(1, Ordering::SeqCst);
@@ -1674,6 +1683,11 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         return hold(shared, |m| matches!(m, Mode::SlowCheck(_)));
     }
     let body = file.and_then(|f| std::fs::read(dir.join(f)).ok());
+    let body = if teams {
+        body.map(|b| String::from_utf8_lossy(&b).replacen("<head>", &format!("<head><base href=\"{PREFIX}\">"), 1).into_bytes())
+    } else {
+        body
+    };
     let kind = match file.and_then(|f| f.rsplit('.').next()) {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript",
