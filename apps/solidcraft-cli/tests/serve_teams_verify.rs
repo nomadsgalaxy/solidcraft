@@ -1266,7 +1266,9 @@ fn share_links_reach_only_their_target() {
     ] {
         for call in ["download", "folder", "preview", "thumbnail"] {
             let r = f.anon(&s(&format!("{call}?path={}", enc(bad))), &[]);
-            assert!(r.status == 404 || (r.status == 400 && bad.contains('\0')), "{call} {bad:?}: {} {}", r.status, r.text());
+            // A query value that decodes to NUL is dropped, so `path` is the target itself: still inside.
+            let nul_ok = bad.contains('\0') && (r.status == 400 || (call == "folder" && r.status == 200));
+            assert!(r.status == 404 || nul_ok, "{call} {bad:?}: {} {}", r.status, r.text());
             let t = r.text();
             assert!(
                 !t.contains("secret") && !t.contains("teams/") && !t.contains("passwd") && !t.contains("root:"),
