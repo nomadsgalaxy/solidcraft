@@ -127,6 +127,7 @@ Every error is JSON:
 | 404 | | no such thing, or one the caller can't see |
 | 409 | `conflict` | a taken id, email or path; the last admin; a non-empty team |
 | 412 | `stale` | `If-Match` names an older directory version |
+| 409 | `account_changed` | `X-SolidCraft-Subject` names someone other than who is signed in (phase 3a) |
 
 ## The Origin rule
 
@@ -658,6 +659,15 @@ personal tokens. A phase-2 build ignores the new fields.
   comments changes.
 - `attachments: false`: comments have no attachments yet; leave that action out.
 
+## The account a call is for: `X-SolidCraft-Subject`
+
+Any `/api/v1/` request may carry `X-SolidCraft-Subject: <user id>`, the account the client believes
+it's acting as (the `id` from `/me`). When it's there and isn't who the request is signed in as,
+serve answers 409 `account_changed` and does nothing: no change, no audit line. The answer doesn't
+name who is signed in. Without the header there's no check. A browser tab sends it so a write it
+started as one person can't land as another after the sign-in changed in another tab; a device
+token is bound to one person anyway, but the header is checked the same way.
+
 ## Desktop sign-in (OAuth 2.0 for a native app)
 
 The desktop app signs in the way RFC 8252 describes: it opens the system browser at the server,
@@ -761,7 +771,7 @@ wait as a refused token:
 
 | Status | `error` | When |
 |---|---|---|
-| 400 | `invalid_request` | a missing or repeated parameter, a body that isn't a form, a verifier of the wrong shape |
+| 400 | `invalid_request` | a missing or repeated parameter, a body that isn't a form, a verifier of the wrong shape (checked before the code) |
 | 400 | `unsupported_grant_type` | another `grant_type` |
 | 400 | `invalid_grant` | an unknown, expired or used code; a redirect URI, client or verifier that doesn't match; an unknown, ended or reused refresh token; a disabled or pending person |
 | 401 | `invalid_client` | a `client_id` other than `solidcraft-native` |
@@ -856,27 +866,31 @@ are.
  "entries": [
    {"id": "teams/fixtures/jig-2027/Parts/Bracket.solidcraft", "name": "Bracket.solidcraft",
     "kind": "file", "path": "teams/fixtures/jig-2027/Parts/Bracket.solidcraft",
-    "modified": 1796731512, "size": 4096, "etag": "\"…\"", "owner": "alice",
-    "thumbnail": true, "can": {"view": true, "download": true, "edit": true, "comment": true, "…": "…"}},
+    "modified": 1796731512000, "size": 4096, "etag": "\"…\"", "owner": "alice",
+    "can": {"view": true, "download": true, "edit": true, "comment": true, "…": "…"}},
    {"id": "teams/fixtures/jig-2027/Parts/Fasteners", "name": "Fasteners", "kind": "folder",
-    "path": "teams/fixtures/jig-2027/Parts/Fasteners", "owner": null, "can": {"…": "…"}}],
+    "path": "teams/fixtures/jig-2027/Parts/Fasteners", "modified": null, "size": null, "etag": null,
+    "owner": null, "can": {"…": "…"}}],
  "total": 2,
  "next_cursor": null,
  "revision": "9c41d0a2e7b35f18"}
 ```
 
+- `kind` is `folder` or `file`. `modified` is milliseconds since 1970 and `etag` the file's, both as
+  in `GET /folder`; a folder has neither, nor a `size`.
 - `entries[].can` is the object `GET /item` gives. `owner` is who first saved it, not who saved it
   last; there's no last-editor field. A missing size, time or owner is `null`.
-- `thumbnail` is whether `GET /thumbnail/{path}` has a picture. Key a cached picture by `etag`:
-  the picture changes only when the file does.
+- A file's picture is `GET /thumbnail/{path}`; 404 means it has none. Key a cached picture (and a
+  404) by `etag`: it changes only when the file does, so don't ask again for the same `etag`.
 - `ancestors` are the breadcrumbs from the top the caller may list down to this location (a guest's
   start at their project; nothing above a share). Each one's `name` is the team's or project's
   display name where there is one, else the folder name.
 - `can` is for this location: `save` and `create_folder` are write reach here.
 - `total` counts the rows after `filter`, across all pages.
 - `revision` changes whenever any row (name, size, time, etag, owner or abilities) or the filter,
-  sort or order does. It's sent as the `ETag` header too; `If-None-Match: "<revision>"` answers 304
-  with no body when nothing changed, which is how a client polls cheaply.
+  sort or order does. The first page (no `cursor`) sends it as the `ETag` header too, and
+  `If-None-Match: "<revision>"` answers 304 with no body when nothing changed, which is how a client
+  polls cheaply. A later page has no `ETag`. The sources answer (no `location`) has an `ETag` of its own.
 - `next_cursor` is opaque and bound to the caller, location, filter, sort, order and `revision`.
   When the location changed under it, the next page is 409 `stale_cursor`: start again from the
   first page. Pages never skip or repeat a row silently.
@@ -889,7 +903,7 @@ are.
 any more is left out ("Deny wins").
 
 `location=recent` lists the caller's Recent files on this server, newest first (`sort` and `order`
-are ignored), each with `"opened": <time>`. A file they can't see any more, or that's gone, is left
+are ignored), each with `"opened"` in seconds since 1970. A file they can't see any more, or that's gone, is left
 out; a moved one drops off (its old path is gone).
 
 ### Recent: `POST /api/v1/me/recent`

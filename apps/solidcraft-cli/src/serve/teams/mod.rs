@@ -10,6 +10,7 @@ pub mod audit;
 mod collab;
 pub mod comments;
 pub mod directory;
+mod library;
 pub mod links;
 mod public;
 pub mod trash;
@@ -72,6 +73,7 @@ pub struct Teams {
     links: links::Links,
     comments: comments::Comments,
     activity: activity::Activity,
+    recent: library::Recent,
 }
 
 fn bad(msg: impl Into<String>) -> HttpError {
@@ -186,6 +188,10 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("audit.query", Gate::Global, true),
     ("audit.verify", Gate::Global, true),
     ("storage", Gate::Global, true),
+    ("library", Gate::Any, false),
+    ("recent.add", Gate::Any, false),
+    ("recent.clear", Gate::Any, false),
+    ("attention", Gate::Any, false),
 ];
 
 impl Teams {
@@ -238,6 +244,7 @@ impl Teams {
             links: links::Links::open(state)?,
             comments: comments::Comments::open(state)?,
             activity: activity::Activity::open(state),
+            recent: library::Recent::open(state),
         })
     }
 
@@ -467,6 +474,10 @@ impl Teams {
             "trash.restore" => ok(self.trash_restore(env, c, need(args, "id")?)?),
             "trash.purge" => self.trash_purge(c, need(args, "id")?).map(|()| (204, Value::Null)),
             "preview" => ok(preview(env, c, need(args, "path")?)?),
+            "library" => ok(self.library(env, c, args)?),
+            "recent.add" => self.recent_add(env, c, args).map(|()| (204, Value::Null)),
+            "recent.clear" => self.recent_clear(c).map(|()| (204, Value::Null)),
+            "attention" => ok(self.attention(c)?),
             "item" => ok(self.item(env, c, need(args, "path")?)?),
             "owners.get" => ok(self.owners_get(env, c, arg(args, "path").unwrap_or(""))?),
             "owners.set" => ok(self.owner_set(c, need(args, "path")?, need(args, "user")?)?),
@@ -1838,6 +1849,10 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
             }
         }
         ("GET", ["activity"]) => "activity",
+        ("GET", ["library"]) => "library",
+        ("GET", ["attention"]) => "attention",
+        ("POST", ["me", "recent"]) => "recent.add",
+        ("DELETE", ["me", "recent"]) => "recent.clear",
         ("GET", ["notifications"]) => "notifications",
         ("POST", ["notifications:read"]) => "notifications.read",
         (m, ["comments", ..]) => {
@@ -2046,6 +2061,12 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("notifications", "notifications", "Your notifications {all?}."),
     ("notifications_read", "notifications.read", "Mark your notifications read {seq?}."),
     ("preview", "preview", "A design's display meshes, never its file {path}."),
+    (
+        "library",
+        "library",
+        "The Parts library: with no location, the sources you can pick; else one page {location: path:<folder>|recent|shared, limit?, sort?: name|modified, order?: asc|desc, filter?, cursor?}.",
+    ),
+    ("attention", "attention", "Your unread notifications, counted by library source."),
 ];
 
 /// The MCP tool definitions (`tools/list`).
@@ -2101,6 +2122,10 @@ mod tests {
             ("GET", "me"),
             ("DELETE", "teams/t/members/u"),
             ("GET", "admin/audit/verify"),
+            ("GET", "library"),
+            ("GET", "attention"),
+            ("POST", "me/recent"),
+            ("DELETE", "me/recent"),
         ];
         for (m, p) in routes {
             let (op, _) = route(m, p, &[], json!({})).unwrap_or_else(|| panic!("{m} {p}: no route"));
@@ -2145,6 +2170,10 @@ mod tests {
                 "preview",
                 "item",
                 "owners.get",
+                "library",
+                "recent.add",
+                "recent.clear",
+                "attention",
             ],
             "what a Viewer may run changed: decide it here"
         );

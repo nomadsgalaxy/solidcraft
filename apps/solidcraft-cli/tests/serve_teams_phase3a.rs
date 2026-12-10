@@ -1,0 +1,558 @@
+//! Phase 3a of Teams (docs/teams-api.md, "Phase 3a"), from the outside: desktop sign-in with a
+//! per-device token, and the Parts library's listing, Recent and attention calls. Each abuse case
+//! the contract names has a check here: redirect URI spoofing, a replayed code, a PKCE mismatch, a
+//! reused refresh token and a revoked device on its very next request.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use serde_json::{Value, json};
+
+const PROXY_SECRET: &str = "proxy-secret-proxy-secret-proxy-secret-0123";
+const REDIRECT: &str = "http://127.0.0.1:53682/oauth/callback";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const STATE: &str = "state-0123456789abcdef";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("solidcraft-p3a-{tag}-{}-{seed:x}", std::process::id()));
+        std::fs::create_dir_all(d.join("data")).unwrap();
+        TempDir(std::fs::canonicalize(&d).unwrap())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Server {
+    child: Child,
+    addr: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start(root: &Path) -> Server {
+    std::fs::write(root.join("access.toml"), "admins = [\"boss@example.com\"]\n").unwrap();
+    std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--auth", "proxy"])
+        .arg("--dir")
+        .arg(root.join("data"))
+        .arg("--access")
+        .arg(root.join("access.toml"))
+        .arg("--state")
+        .arg(root.join("state"))
+        .arg("--proxy-secret-file")
+        .arg(root.join("proxy-secret"))
+        .env_remove("SOLIDCRAFT_SERVE_TOKEN")
+        .env("SOLIDCRAFT_GPU", "cpu")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut line = String::new();
+        assert_ne!(err.read_line(&mut line).unwrap(), 0, "serve stopped before listening");
+        if let Some(rest) = line.split("listening on http://").nth(1) {
+            break rest.split_whitespace().next().unwrap().to_string();
+        }
+    };
+    std::thread::spawn(move || for _ in err.lines() {});
+    Server { child, addr }
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    fn header(&self, name: &str) -> Option<String> {
+        self.head
+            .lines()
+            .skip(1)
+            .find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+    }
+}
+
+fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+    let mut r = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n", body.len());
+    for (n, v) in headers {
+        r.push_str(&format!("{n}: {v}\r\n"));
+    }
+    r.push_str("\r\n");
+    let mut bytes = r.into_bytes();
+    bytes.extend_from_slice(body);
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    let _ = s.write_all(&bytes);
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(out.len());
+    let head = String::from_utf8_lossy(&out[..split]).into_owned();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Reply { status, head, body: out.get(split + 4..).unwrap_or(&[]).to_vec() }
+}
+
+/// A request as the sign-in proxy sends it for `user`, from the server's own origin.
+fn as_person(addr: &str, user: &str, method: &str, path: &str, body: &[u8], content_type: &str) -> Reply {
+    let origin = format!("http://{addr}");
+    let email = format!("{user}@example.com");
+    let headers =
+        [("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", email.as_str()), ("Origin", &origin), ("Content-Type", content_type)];
+    request(addr, method, path, &headers, body)
+}
+
+fn call(addr: &str, user: &str, method: &str, path: &str, body: Value) -> Reply {
+    let bytes = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
+    as_person(addr, user, method, path, &bytes, "application/json")
+}
+
+fn ok(r: &Reply, what: &str) {
+    assert_eq!(r.status / 100, 2, "{what}: {} {}", r.status, r.text());
+}
+
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
+    pairs.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect::<Vec<_>>().join("&").into_bytes()
+}
+
+/// The app's call to `/oauth/token` or `/oauth/revoke`, from its own client address.
+fn app_post(addr: &str, path: &str, pairs: &[(&str, &str)], client: &str) -> Reply {
+    request(addr, "POST", path, &[("Content-Type", "application/x-www-form-urlencoded"), ("X-Forwarded-For", client)], &form(pairs))
+}
+
+fn fresh_client() -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("10.9.{}.{}", (n >> 8) & 255, n & 255)
+}
+
+fn authorize_query(redirect: &str, extra: &[(&str, &str)]) -> String {
+    let mut pairs = vec![
+        ("response_type", "code"),
+        ("client_id", "solidcraft-native"),
+        ("redirect_uri", redirect),
+        ("state", STATE),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("device_name", "test laptop"),
+    ];
+    for (k, v) in extra {
+        pairs.retain(|(n, _)| n != k);
+        pairs.push((k, v));
+    }
+    format!("/oauth/authorize?{}", String::from_utf8(form(&pairs)).unwrap())
+}
+
+/// `user` approves a sign-in in the browser: the code the browser hands back to the app.
+fn approve(addr: &str, user: &str, extra: &[(&str, &str)]) -> String {
+    let page = call(addr, user, "GET", &authorize_query(REDIRECT, extra), Value::Null);
+    assert_eq!(page.status, 200, "{}", page.text());
+    assert_eq!(page.header("X-Frame-Options").as_deref(), Some("DENY"));
+    let html = page.text();
+    let id = html.split("name=\"request\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let r = as_person(addr, user, "POST", "/oauth/authorize", &form(&[("request", &id), ("decision", "allow")]), "application/x-www-form-urlencoded");
+    assert_eq!(r.status, 303, "{}", r.text());
+    let to = r.header("Location").unwrap();
+    assert!(to.starts_with(&format!("{REDIRECT}?code=")), "{to}");
+    assert!(to.ends_with(&format!("&state={}", enc(STATE))), "{to}");
+    to.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string()
+}
+
+fn exchange(addr: &str, code: &str, redirect: &str, verifier: &str) -> Reply {
+    let pairs = [
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect),
+        ("client_id", "solidcraft-native"),
+        ("code_verifier", verifier),
+    ];
+    app_post(addr, "/oauth/token", &pairs, &fresh_client())
+}
+
+/// A full desktop sign-in for `user`: `(access, refresh, device id)`.
+fn sign_in(addr: &str, user: &str) -> (String, String, String) {
+    let r = exchange(addr, &approve(addr, user, &[]), REDIRECT, VERIFIER);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    (v["access_token"].as_str().unwrap().into(), v["refresh_token"].as_str().unwrap().into(), v["device_id"].as_str().unwrap().into())
+}
+
+fn refresh(addr: &str, token: &str) -> Reply {
+    app_post(addr, "/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", token), ("client_id", "solidcraft-native")], &fresh_client())
+}
+
+fn bearer(addr: &str, token: &str, method: &str, path: &str) -> Reply {
+    request(addr, method, path, &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")], b"{\"name\":\"x\"}")
+}
+
+fn people(addr: &str) {
+    ok(&call(addr, "boss", "POST", "/api/v1/teams", json!({"id": "alpha", "name": "Alpha Team"})), "alpha");
+    ok(&call(addr, "boss", "POST", "/api/v1/teams", json!({"id": "bravo", "name": "Bravo"})), "bravo");
+    for (id, teams) in [("ann", json!({"alpha": "worker"})), ("cat", json!({"alpha": "viewer"})), ("gus", json!({})), ("zed", json!({}))] {
+        ok(
+            &call(
+                addr,
+                "boss",
+                "POST",
+                "/api/v1/admin/users",
+                json!({"id": id, "name": id.to_uppercase(), "emails": [format!("{id}@example.com")], "teams": teams}),
+            ),
+            id,
+        );
+    }
+}
+
+#[test]
+fn desktop_sign_in_issues_a_device_that_acts_like_a_personal_token_and_dies_when_revoked() {
+    let dir = TempDir::new("signin");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+
+    // Discovery, with no sign-in.
+    let meta = request(a, "GET", "/.well-known/oauth-authorization-server", &[], b"");
+    assert_eq!(meta.status, 200, "{}", meta.text());
+    let issuer = format!("http://{a}");
+    assert_eq!(meta.json()["issuer"], json!(issuer));
+    assert_eq!(meta.json()["token_endpoint"], json!(format!("{issuer}/oauth/token")));
+    assert_eq!(meta.json()["code_challenge_methods_supported"], json!(["S256"]));
+    let info = call(a, "ann", "GET", "/api/v1/info", Value::Null).json();
+    assert_eq!((info["api"].clone(), info["capabilities"]["native_sign_in"].clone()), (json!(3), json!(true)));
+    assert_eq!(info["capabilities"]["comments"]["max_reply"], json!(4000));
+
+    // The approval page needs a browser sign-in, and never redirects for a bad client or address.
+    let anon = request(a, "GET", &authorize_query(REDIRECT, &[]), &[], b"");
+    assert_eq!((anon.status, anon.header("Location")), (401, None), "{}", anon.text());
+    for spoof in [
+        "http://localhost:53682/cb",
+        "https://127.0.0.1:53682/cb",
+        "http://evil.example/cb",
+        "http://127.0.0.1:53682@evil.example/cb",
+        "http://user@127.0.0.1:53682/cb",
+        "http://127.0.0.1:53682/cb#frag",
+        "http://127.0.0.1:53682/cb?next=http://evil.example",
+        "http://127.0.0.1/cb",
+        "http://10.0.0.1:53682/cb",
+    ] {
+        let r = call(a, "ann", "GET", &authorize_query(spoof, &[]), Value::Null);
+        assert_eq!((r.status, r.header("Location")), (400, None), "{spoof}: {}", r.text());
+    }
+    let r = call(a, "ann", "GET", &authorize_query(REDIRECT, &[("client_id", "someone-else")]), Value::Null);
+    assert_eq!((r.status, r.header("Location")), (400, None));
+    // A plain challenge goes back to the app as an error, with the state.
+    let r = call(a, "ann", "GET", &authorize_query(REDIRECT, &[("code_challenge_method", "plain")]), Value::Null);
+    assert_eq!(r.status, 303);
+    assert!(r.header("Location").unwrap().starts_with(&format!("{REDIRECT}?error=invalid_request")));
+    // A bearer token isn't a browser sign-in.
+    let token = call(a, "ann", "POST", "/api/v1/tokens", json!({"name": "agent"})).json()["token"].as_str().unwrap().to_string();
+    let r = request(a, "GET", &authorize_query(REDIRECT, &[]), &[("Authorization", &format!("Bearer {token}"))], b"");
+    assert_eq!(r.status, 403);
+
+    // The approval: the same person, from the server's own page.
+    let page = call(a, "ann", "GET", &authorize_query(REDIRECT, &[]), Value::Null);
+    let id = page.text().split("name=\"request\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let answer = form(&[("request", &id), ("decision", "allow")]);
+    let no_origin = request(
+        a,
+        "POST",
+        "/oauth/authorize",
+        &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "ann@example.com"), ("Content-Type", "application/x-www-form-urlencoded")],
+        &answer,
+    );
+    assert_eq!(no_origin.status, 403, "{}", no_origin.text());
+    let other = as_person(a, "cat", "POST", "/oauth/authorize", &answer, "application/x-www-form-urlencoded");
+    assert_eq!((other.status, other.header("Location")), (400, None), "someone else can't answer ann's sign-in");
+    let denied =
+        as_person(a, "ann", "POST", "/oauth/authorize", &form(&[("request", &id), ("decision", "deny")]), "application/x-www-form-urlencoded");
+    assert_eq!(denied.header("Location").as_deref(), Some(format!("{REDIRECT}?error=access_denied&state={}", enc(STATE)).as_str()));
+
+    // The code exchange: the redirect, the client and the verifier must all match.
+    let code = approve(a, "ann", &[("nonce", "n-0S6_WzA2Mj")]);
+    let r = exchange(a, &code, "http://127.0.0.1:53683/oauth/callback", VERIFIER);
+    assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_grant")), "another redirect URI");
+    let r = exchange(a, &code, REDIRECT, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXX");
+    assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_grant")), "a PKCE mismatch");
+    let r = exchange(a, &code, REDIRECT, "too-short-for-a-verifier");
+    assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_request")), "a verifier of the wrong shape");
+    let r = app_post(
+        a,
+        "/oauth/token",
+        &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", REDIRECT), ("client_id", "other"), ("code_verifier", VERIFIER)],
+        &fresh_client(),
+    );
+    assert_eq!((r.status, r.json()["error"].clone()), (401, json!("invalid_client")));
+    let r = exchange(a, &code, REDIRECT, VERIFIER);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.header("Cache-Control").as_deref(), Some("no-store"));
+    let v = r.json();
+    assert_eq!(
+        (v["token_type"].clone(), v["expires_in"].clone(), v["user"].clone(), v["nonce"].clone()),
+        (json!("Bearer"), json!(300), json!("ann"), json!("n-0S6_WzA2Mj"))
+    );
+    let access = v["access_token"].as_str().unwrap().to_string();
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").json()["id"], json!("ann"));
+    // A replayed code is refused, and the device its first use made is signed out.
+    let r = exchange(a, &code, REDIRECT, VERIFIER);
+    assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_grant")));
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 401, "the replayed code's device is revoked");
+
+    // A device acts like a personal token without admin tools.
+    let (access, refresh_token, device) = sign_in(a, "ann");
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/library").status, 200);
+    assert_eq!(bearer(a, &access, "POST", "/api/v1/tokens").status, 403, "a device can't make tokens");
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/admin/users").status, 403);
+    let listed = call(a, "ann", "GET", "/api/v1/tokens", Value::Null).json();
+    let mine = listed["tokens"].as_array().unwrap().iter().find(|t| t["id"] == json!(device)).cloned().unwrap();
+    assert_eq!((mine["kind"].clone(), mine["name"].clone()), (json!("device"), json!("test laptop")));
+    assert!(mine["last_used"].as_u64().is_some());
+    let admin_view = call(a, "boss", "GET", "/api/v1/admin/users/ann/tokens", Value::Null).json();
+    assert!(admin_view["tokens"].as_array().unwrap().iter().any(|t| t["id"] == json!(device)), "{admin_view}");
+
+    // Refresh rotates both tokens; a reused refresh token ends the device.
+    let r = refresh(a, &refresh_token);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let (access2, refresh2) = (r.json()["access_token"].as_str().unwrap().to_string(), r.json()["refresh_token"].as_str().unwrap().to_string());
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 401, "the old access token ends with the refresh");
+    assert_eq!(bearer(a, &access2, "GET", "/api/v1/me").status, 200);
+    let r = refresh(a, &refresh_token);
+    assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_grant")), "a reused refresh token");
+    assert_eq!(bearer(a, &access2, "GET", "/api/v1/me").status, 401, "reuse revokes the device");
+    assert_eq!(refresh(a, &refresh2).status, 400, "the whole device");
+
+    // Sign out from the app.
+    let (access, refresh_token, _) = sign_in(a, "ann");
+    let r = app_post(a, "/oauth/revoke", &[("token", &refresh_token)], &fresh_client());
+    assert_eq!(r.status, 200);
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 401);
+    assert_eq!(app_post(a, "/oauth/revoke", &[("token", "scdrt_unknown")], &fresh_client()).status, 200, "unknown is fine too");
+
+    // Revoked from the browser's token page: refused on the very next request.
+    let (access, _, device) = sign_in(a, "ann");
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 200);
+    assert_eq!(call(a, "ann", "DELETE", &format!("/api/v1/tokens/{device}"), Value::Null).status, 204);
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 401);
+
+    // Revoked by an admin.
+    let (access, _, device) = sign_in(a, "ann");
+    assert_eq!(call(a, "boss", "DELETE", &format!("/api/v1/admin/tokens/{device}"), Value::Null).status, 204);
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 401);
+
+    // Offboarding ends every device.
+    let (access, refresh_token, _) = sign_in(a, "ann");
+    let off = call(a, "boss", "POST", "/api/v1/admin/users/ann:disable", Value::Null);
+    ok(&off, "disable");
+    assert!(off.json()["pats_revoked"].as_u64().unwrap() >= 2, "{}", off.text());
+    assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 401);
+    assert_eq!(refresh(a, &refresh_token).status, 400);
+    let page = call(a, "ann", "GET", &authorize_query(REDIRECT, &[]), Value::Null);
+    assert_eq!((page.status, page.header("Location")), (403, None), "a disabled person can't approve a device");
+
+    // Guessing codes from one address gets slowed down.
+    let mut last = 0;
+    for _ in 0..22 {
+        let pairs = [
+            ("grant_type", "authorization_code"),
+            ("code", "nope"),
+            ("redirect_uri", REDIRECT),
+            ("client_id", "solidcraft-native"),
+            ("code_verifier", VERIFIER),
+        ];
+        last = app_post(a, "/oauth/token", &pairs, "10.200.0.1").status;
+    }
+    assert_eq!(last, 429);
+    assert_eq!(bearer(a, &token, "GET", "/api/v1/health").status, 200, "the server still answers");
+}
+
+#[test]
+fn the_library_lists_only_what_the_caller_reaches() {
+    let dir = TempDir::new("library");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+    for (id, private) in [("p1", false), ("priv", true)] {
+        ok(&call(a, "boss", "POST", "/api/v1/teams/alpha/projects", json!({"id": id, "name": format!("Project {id}"), "private": private})), id);
+    }
+    ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {"ann": "worker"}})), "priv");
+    ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha/projects/p1", json!({"members": {"gus": "worker"}})), "guest");
+    for file in [
+        "teams/alpha/b.sc",
+        "teams/alpha/a.sc",
+        "teams/alpha/c.sc",
+        "teams/alpha/p1/g.sc",
+        "teams/alpha/priv/z.sc",
+        "teams/bravo/hidden.sc",
+        "teams/bravo/out/shared.sc",
+    ] {
+        ok(&call(a, "boss", "PUT", &format!("/api/v1/files/{file}"), json!(file)), file);
+    }
+
+    // Sources.
+    let src = call(a, "ann", "GET", "/api/v1/library", Value::Null).json();
+    let locs: Vec<&str> = src["sources"].as_array().unwrap().iter().map(|s| s["location"].as_str().unwrap()).collect();
+    assert_eq!(locs, ["path:teams/alpha", "path:users/ann", "recent", "shared"], "{src}");
+    let projects: Vec<&str> = src["sources"][0]["projects"].as_array().unwrap().iter().map(|p| p["location"].as_str().unwrap()).collect();
+    assert_eq!(projects, ["path:teams/alpha/p1", "path:teams/alpha/priv"]);
+    let cat = call(a, "cat", "GET", "/api/v1/library", Value::Null).json();
+    assert_eq!(cat["sources"][0]["projects"].as_array().unwrap().len(), 1, "a private project cat isn't on: {cat}");
+    let gus = call(a, "gus", "GET", "/api/v1/library", Value::Null).json();
+    assert_eq!((gus["sources"][0]["location"].clone(), gus["sources"][0]["guest"].clone()), (json!("path:teams/alpha/p1"), json!(true)), "{gus}");
+    assert!(!gus.to_string().contains("priv") && !gus.to_string().contains("bravo"));
+
+    // A page, its cursor and its revision.
+    let page = call(a, "ann", "GET", "/api/v1/library?location=path:teams/alpha&limit=3", Value::Null);
+    ok(&page, "page 1");
+    let v = page.json();
+    let names: Vec<&str> = v["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["p1", "priv", "a.sc"], "folders first, then by name");
+    assert_eq!((v["total"].clone(), v["ancestors"][0]["name"].clone()), (json!(5), json!("Alpha Team")));
+    assert_eq!(v["entries"][2]["can"]["edit"], json!(true));
+    let tag = page.header("ETag").unwrap();
+    assert_eq!(tag, format!("\"{}\"", v["revision"].as_str().unwrap()));
+    let again = as_person(a, "ann", "GET", "/api/v1/library?location=path:teams/alpha&limit=3", b"", "application/json");
+    assert_eq!(again.json()["revision"], v["revision"]);
+    let not_modified = request(
+        a,
+        "GET",
+        "/api/v1/library?location=path:teams/alpha&limit=3",
+        &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "ann@example.com"), ("If-None-Match", &tag)],
+        b"",
+    );
+    assert_eq!(not_modified.status, 304);
+    let cursor = v["next_cursor"].as_str().unwrap().to_string();
+    let page2 = call(a, "ann", "GET", &format!("/api/v1/library?location=path:teams/alpha&limit=3&cursor={}", enc(&cursor)), Value::Null).json();
+    let names: Vec<&str> = page2["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!((names, page2["next_cursor"].clone()), (vec!["b.sc", "c.sc"], Value::Null));
+    let desc = call(a, "ann", "GET", "/api/v1/library?location=path:teams/alpha&order=desc&filter=B", Value::Null).json();
+    assert_eq!(desc["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect::<Vec<_>>(), ["b.sc"]);
+    // A change under the cursor: start again.
+    ok(&call(a, "boss", "PUT", "/api/v1/files/teams/alpha/d.sc", json!("d")), "d");
+    let stale = call(a, "ann", "GET", &format!("/api/v1/library?location=path:teams/alpha&limit=3&cursor={}", enc(&cursor)), Value::Null);
+    assert_eq!((stale.status, stale.json()["code"].clone()), (409, json!("stale_cursor")));
+    // Hidden places are 404, the same as missing ones.
+    for (who, loc) in [
+        ("ann", "path:teams/bravo"),
+        ("cat", "path:teams/alpha/priv"),
+        ("gus", "path:teams/alpha"),
+        ("ann", "path:teams/nope"),
+        ("ann", "path:../etc"),
+    ] {
+        let r = call(a, who, "GET", &format!("/api/v1/library?location={}", enc(loc)), Value::Null);
+        assert!(r.status == 404 || r.status == 400, "{who} {loc}: {} {}", r.status, r.text());
+        assert!(!r.text().contains("hidden.sc"));
+    }
+    let guest_page = call(a, "gus", "GET", "/api/v1/library?location=path:teams/alpha/p1", Value::Null).json();
+    assert_eq!(guest_page["ancestors"].as_array().unwrap().len(), 1, "a guest's breadcrumbs start at their project: {guest_page}");
+    assert_eq!(guest_page["ancestors"][0]["name"], json!("Project p1"));
+    assert_eq!(call(a, "ann", "GET", "/api/v1/library?location=path:teams/alpha&limit=500", Value::Null).status, 400);
+
+    // Shared with me: the item, never its parents.
+    ok(&call(a, "boss", "POST", "/api/v1/teams/bravo/shares", json!({"path": "teams/bravo/out", "to": "user:zed", "can": "read"})), "share");
+    let shared = call(a, "zed", "GET", "/api/v1/library?location=shared", Value::Null).json();
+    assert_eq!(shared["entries"].as_array().unwrap().len(), 1, "{shared}");
+    assert_eq!((shared["entries"][0]["path"].clone(), shared["entries"][0]["shared"]["by"].clone()), (json!("teams/bravo/out"), json!("boss")));
+    let inside = call(a, "zed", "GET", "/api/v1/library?location=path:teams/bravo/out", Value::Null).json();
+    assert_eq!(inside["entries"][0]["name"], json!("shared.sc"));
+    let crumbs: Vec<&str> = inside["ancestors"].as_array().unwrap().iter().map(|c| c["location"].as_str().unwrap()).collect();
+    assert_eq!(crumbs, ["path:teams/bravo/out"], "no team above the share");
+    assert!(!inside.to_string().contains("hidden.sc"));
+
+    // Recent: only what was opened, only while it's reachable.
+    assert_eq!(call(a, "ann", "POST", "/api/v1/me/recent", json!({"path": "teams/alpha/a.sc"})).status, 204);
+    assert_eq!(call(a, "ann", "POST", "/api/v1/me/recent", json!({"path": "teams/alpha/priv/z.sc"})).status, 204);
+    assert_eq!(call(a, "ann", "POST", "/api/v1/me/recent", json!({"path": "teams/bravo/hidden.sc"})).status, 404);
+    assert_eq!(call(a, "ann", "POST", "/api/v1/me/recent", json!({"path": "teams/alpha/nope.sc"})).status, 404);
+    let recent = call(a, "ann", "GET", "/api/v1/library?location=recent", Value::Null).json();
+    let paths: Vec<&str> = recent["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["teams/alpha/priv/z.sc", "teams/alpha/a.sc"], "newest first");
+    ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {}})), "ann off priv");
+    let recent = call(a, "ann", "GET", "/api/v1/library?location=recent", Value::Null).json();
+    assert_eq!(recent["entries"].as_array().unwrap().len(), 1, "a file ann can't see any more drops off: {recent}");
+    assert_eq!(call(a, "ann", "DELETE", "/api/v1/me/recent", Value::Null).status, 204);
+    assert_eq!(call(a, "ann", "GET", "/api/v1/library?location=recent", Value::Null).json()["total"], json!(0));
+
+    // Attention: unread notifications by source, with a cheap poll.
+    let quiet = call(a, "ann", "GET", "/api/v1/attention", Value::Null);
+    assert_eq!(quiet.json()["unread"], json!(0));
+    ok(&call(a, "boss", "POST", "/api/v1/comments/teams/alpha/a.sc", json!({"text": "look @ann"})), "comment");
+    ok(&call(a, "boss", "POST", "/api/v1/comments/teams/bravo/hidden.sc", json!({"text": "@ann can't see this"})), "hidden comment");
+    let att = call(a, "ann", "GET", "/api/v1/attention", Value::Null);
+    let v = att.json();
+    assert_eq!((v["unread"].clone(), v["locations"].clone()), (json!(1), json!([{"location": "path:teams/alpha", "unread": 1}])), "{v}");
+    let tag = att.header("ETag").unwrap();
+    let r = request(
+        a,
+        "GET",
+        "/api/v1/attention",
+        &[("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "ann@example.com"), ("If-None-Match", &tag)],
+        b"",
+    );
+    assert_eq!(r.status, 304);
+    let seq = v["seq"].as_u64().unwrap();
+    ok(&call(a, "ann", "POST", "/api/v1/notifications:read", json!({"seq": seq})), "read");
+    assert_eq!(call(a, "ann", "GET", "/api/v1/attention", Value::Null).json()["unread"], json!(0));
+    assert_eq!(call(a, "ann", "GET", "/api/v1/library", Value::Null).json()["unread"], json!(0));
+}
+
+#[test]
+fn a_call_for_another_account_changes_nothing() {
+    let dir = TempDir::new("subject");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+    let origin = format!("http://{a}");
+    let as_ann_for = |subject: &str, method: &str, path: &str, body: &[u8]| {
+        let headers = [
+            ("X-Serve-Proxy-Secret", PROXY_SECRET),
+            ("X-Forwarded-Email", "ann@example.com"),
+            ("Origin", origin.as_str()),
+            ("X-SolidCraft-Subject", subject),
+        ];
+        request(a, method, path, &headers, body)
+    };
+    let file = dir.0.join("data/teams/alpha/x.sc");
+    for (method, path) in [("PUT", "/api/v1/files/teams/alpha/x.sc"), ("POST", "/api/v1/me/recent"), ("DELETE", "/api/v1/files/teams/alpha/x.sc")] {
+        let r = as_ann_for("cat", method, path, b"{\"path\":\"teams/alpha/x.sc\"}");
+        assert_eq!((r.status, r.json()["code"].clone()), (409, json!("account_changed")), "{method} {path}: {}", r.text());
+        assert!(!r.text().contains("ann"), "the answer doesn't name who is signed in");
+        assert!(!file.exists(), "{method} changed nothing");
+    }
+    let r = as_ann_for("ann", "PUT", "/api/v1/files/teams/alpha/x.sc", b"saved");
+    assert_eq!(r.status / 100, 2, "the right account goes through: {}", r.text());
+    let before = std::fs::read(&file).unwrap();
+    assert_eq!(as_ann_for("cat", "DELETE", "/api/v1/files/teams/alpha/x.sc", b"").status, 409);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let audit = std::fs::read_to_string(dir.0.join("state/audit.log")).unwrap_or_default();
+    assert!(!audit.lines().any(|l| l.contains("\"status\":409")), "no audit line for a refused call");
+    // A device bearer is checked the same way.
+    let (access, _, _) = sign_in(a, "ann");
+    let r = request(a, "GET", "/api/v1/me", &[("Authorization", &format!("Bearer {access}")), ("X-SolidCraft-Subject", "cat")], b"");
+    assert_eq!(r.status, 409);
+}

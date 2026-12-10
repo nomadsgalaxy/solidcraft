@@ -12,6 +12,7 @@ mod auth;
 mod files;
 mod http;
 mod mcp;
+mod oauth;
 #[cfg(feature = "teams")]
 mod teams;
 mod web;
@@ -82,6 +83,8 @@ struct People {
     /// `--access FILE`, if given.
     #[cfg_attr(not(feature = "teams"), allow(dead_code))]
     access_file: Option<String>,
+    /// Desktop sign-in's pending approvals and codes.
+    oauth: oauth::OAuth,
 }
 
 /// The audit log's name in `--state`.
@@ -244,6 +247,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             tokens,
             audit: state.join(AUDIT_FILE),
             access_file: access_file.map(str::to_string),
+            oauth: oauth::OAuth::default(),
         })
     } else {
         None
@@ -512,6 +516,12 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     {
         return Ok(share_link(config, t, head, peer, rest));
     }
+    // Desktop sign-in (docs/teams-api.md, "Desktop sign-in").
+    if let Some(people) = &config.people
+        && (path == "/.well-known/oauth-authorization-server" || path.starts_with("/oauth/"))
+    {
+        return Ok(native_sign_in(config, people, head, peer, stream));
+    }
     let api = path == "/mcp" || path.starts_with("/mcp/") || path == "/api" || path.starts_with("/api/");
     if !api {
         if config.teams_on() && (path == "/teams" || path.starts_with("/teams/")) {
@@ -546,6 +556,14 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             return Err(HttpError::new(403, "a change from a browser must come from this server's own pages (Origin)").with_code("origin"));
         }
     }
+    // A page that read `/me` as one person must not write as another after its sign-in changed
+    // (docs/teams-api.md, "The account a call is for"). Checked before anything runs.
+    if path.starts_with("/api/v1/")
+        && let Some(want) = head.header("x-solidcraft-subject")
+        && want.trim() != who.id
+    {
+        return Err(HttpError::new(409, "you're signed in as someone else now; reload to continue as them").with_code("account_changed"));
+    }
     let (scope, mcp_scope, reach) = scopes(config, &who);
     let session = head.header("mcp-session-id");
     #[cfg(feature = "teams")]
@@ -556,13 +574,15 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             groups: who.groups.clone(),
             via: match who.source {
                 Source::Proxy => "web",
-                Source::Pat if mcp_call => "mcp",
+                Source::Pat | Source::Device if mcp_call => "mcp",
                 Source::Pat => "api",
+                Source::Device => "app",
                 Source::Token => "token",
             },
             token: who.source == Source::Token,
             admin_tools: match who.source {
                 Source::Pat => bearer.is_some_and(|b| config.people.as_ref().is_some_and(|p| p.tokens.has_admin_tools(b))),
+                Source::Device => false,
                 Source::Proxy | Source::Token => true,
             },
             reach: reach.clone(),
@@ -631,6 +651,8 @@ fn answer(
                 "extensions": files::EXTENSIONS,
                 "auth": if config.people.is_some() { "proxy" } else { "token" },
                 "teams": config.teams_on(),
+                "api": 3,
+                "capabilities": capabilities(config),
                 "user": {"id": who.id, "email": who.email, "name": display_name(config, &who.id), "source": who.source.name(), "admin": reach.admin, "home": reach.home, "write": reach.write, "read": reach.read, "view": reach.view},
             }),
         )),
@@ -693,6 +715,195 @@ fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) 
             Ok(Response::empty(204))
         }
         _ => Err(HttpError::new(405, "GET to list, POST {\"name\"} to make one, DELETE /api/v1/tokens/{id} to revoke one")),
+    }
+}
+
+/// What this server supports, for clients that adapt (docs/teams-api.md, "What the server supports").
+fn capabilities(config: &Config) -> serde_json::Value {
+    let teams = config.teams_on();
+    json!({
+        "native_sign_in": config.people.is_some(),
+        "library": if teams { json!({"identity": "path", "max_limit": 200, "sorts": ["name", "modified"]}) } else { serde_json::Value::Null },
+        "recent": teams,
+        "attention": teams,
+        "comments": if teams {
+            json!({"max_text": 4000, "max_reply": 4000, "max_per_file": 1000, "states": ["open", "resolved"], "pins": true, "attachments": false})
+        } else {
+            serde_json::Value::Null
+        },
+    })
+}
+
+/// The origin a request came to: `https://` and its `Host`, or `http://` for this computer.
+fn issuer(head: &Head) -> Option<String> {
+    let host = head.header("host")?.trim().to_ascii_lowercase();
+    let ok = !host.is_empty() && host.len() <= 255 && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+    ok.then(|| if loopback_host(&host) { format!("http://{host}") } else { format!("https://{host}") })
+}
+
+/// Writes a device's audit line: in the Teams log with Teams, else serve's own.
+fn device_audit(config: &Config, people: &People, action: &str, user: &str, device: &str, via: &'static str) {
+    #[cfg(feature = "teams")]
+    if let Some(t) = &config.teams {
+        let mut l = serde_json::Map::new();
+        l.insert("action".into(), json!(action));
+        l.insert("target".into(), json!(user));
+        l.insert("actor".into(), json!(user));
+        l.insert("via".into(), json!(via));
+        l.insert("after".into(), json!({"device": device}));
+        let _ = t.audit.append(l, teams::now());
+        return;
+    }
+    let _ = (config, via);
+    let who = Identity { id: user.to_string(), email: None, source: Source::Device, groups: Vec::new() };
+    audit(&people.audit, &who, "POST", &format!("{action} {device}"), 200);
+}
+
+/// `/.well-known/oauth-authorization-server` and `/oauth/*`: desktop sign-in. `authorize` is the
+/// browser's, behind sign-in; `token` and `revoke` are the app's, with no sign-in.
+fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Response {
+    let (method, path) = (head.method.as_str(), head.path.as_str());
+    let client = client_address(head, peer, &people.proxy.trusted);
+    match (method, path) {
+        ("GET" | "HEAD", "/.well-known/oauth-authorization-server") => match issuer(head) {
+            Some(i) => Response::json(200, &oauth::metadata(&i)),
+            None => Response::error(&HttpError::new(400, "a bad Host header")),
+        },
+        ("GET" | "POST", "/oauth/authorize") => {
+            let who = match identify(config, head, peer, false) {
+                Ok(who) if who.source == Source::Proxy => who,
+                Ok(_) => return oauth::refusal(&HttpError::new(403, "open this page in your browser, signed in to this server")),
+                Err(e) => {
+                    std::thread::sleep(REFUSAL_WAIT);
+                    return oauth::refusal(&e);
+                }
+            };
+            if method == "GET" {
+                return match oauth::ask(&head.query) {
+                    Ok(ask) => people.oauth.approval_page(&who, display_name(config, &who.id).as_deref(), ask).unwrap_or_else(|e| oauth::refusal(&e)),
+                    Err(oauth::AskError::Page(m)) => oauth::refusal(&HttpError::new(400, m)),
+                    Err(oauth::AskError::Redirect { redirect, state, error, description }) => {
+                        oauth::see_other(&oauth::back_to_app(&redirect, &[("error", error), ("error_description", &description), ("state", &state)]))
+                    }
+                };
+            }
+            // The approval is a change a browser sends: it must come from this server's own page.
+            let same_site = head.header("sec-fetch-site") == Some("same-origin");
+            if !(same_site || (head.header("origin").is_some() && origin_allowed(config, head))) {
+                return oauth::refusal(&HttpError::new(403, "the answer must come from this server's own page").with_code("origin"));
+            }
+            let form = match head.read_body(stream, oauth::MAX_FORM).ok().and_then(|b| oauth::form(&b)) {
+                Some(f) => f,
+                None => return oauth::refusal(&HttpError::new(400, "a bad form")),
+            };
+            let field = |n: &str| form.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str()).unwrap_or("");
+            let allow = match field("decision") {
+                "allow" => true,
+                "deny" => false,
+                _ => return oauth::refusal(&HttpError::new(400, "choose Allow or Deny")),
+            };
+            match people.oauth.decide(&who, field("request"), allow) {
+                Ok(to) => oauth::see_other(&to),
+                Err(e) => oauth::refusal(&e),
+            }
+        }
+        ("POST", "/oauth/token") => {
+            let answer = oauth_token(config, people, head, &client, stream);
+            if answer.status >= 400 {
+                people.oauth.refused(&client);
+                std::thread::sleep(REFUSAL_WAIT);
+            }
+            answer
+        }
+        ("POST", "/oauth/revoke") => {
+            if let Some(token) = head.read_body(stream, oauth::MAX_FORM).ok().and_then(|b| oauth::form(&b)).and_then(|f| {
+                let mut found = f.into_iter().filter(|(k, _)| k == "token");
+                let one = found.next().map(|(_, v)| v);
+                if found.next().is_some() { None } else { one }
+            }) && let Some((user, id)) = people.tokens.revoke_device_token(&token)
+            {
+                device_audit(config, people, "device.revoke", &user, &id, "app");
+            }
+            Response::empty(200).with("Cache-Control", "no-store")
+        }
+        (_, "/.well-known/oauth-authorization-server") => Response::error(&HttpError::new(405, "GET only")),
+        (_, "/oauth/authorize" | "/oauth/token" | "/oauth/revoke") => Response::error(&HttpError::new(405, "not with that method")),
+        _ => Response::error(&HttpError::new(404, "no such sign-in call")),
+    }
+}
+
+/// `POST /oauth/token`: a code or a refresh token for a device's tokens.
+fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stream: &mut TcpStream) -> Response {
+    if people.oauth.blocked(client) {
+        return oauth::error(429, "slow_down", "too many refused sign-ins from this address; wait ten minutes");
+    }
+    let Some(form) = head.read_body(stream, oauth::MAX_FORM).ok().and_then(|b| oauth::form(&b)) else {
+        return oauth::error(400, "invalid_request", "the body is an application/x-www-form-urlencoded form of at most 4 KB");
+    };
+    let one = |n: &str| {
+        let mut found = form.iter().filter(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        let first = found.next();
+        if found.next().is_some() { Err(()) } else { Ok(first) }
+    };
+    let Ok(grant) = one("grant_type") else { return oauth::error(400, "invalid_request", "`grant_type` was given more than once") };
+    let active = |user: &str| {
+        #[cfg(feature = "teams")]
+        if let Some(t) = &config.teams {
+            return t.token_user(user).is_ok();
+        }
+        let _ = user;
+        true
+    };
+    match grant {
+        Some("authorization_code") => match people.oauth.redeem(&form) {
+            Ok(r) => {
+                if !active(&r.user) {
+                    return oauth::error(400, "invalid_grant", "this account can't sign in");
+                }
+                let who = Identity { id: r.user.clone(), email: None, source: Source::Device, groups: r.groups.clone() };
+                match people.tokens.create_device(&who, &r.device) {
+                    Ok(d) => {
+                        device_audit(config, people, "device.create", &d.user, &d.id, "web");
+                        // The code was replayed while this device was being made: it never works.
+                        if !people.oauth.made(r.code(), &d.id) {
+                            if people.tokens.revoke_any(&d.id).is_ok() {
+                                device_audit(config, people, "device.revoke", &d.user, &d.id, "app");
+                            }
+                            return oauth::error(400, "invalid_grant", "that code was used twice; sign in again");
+                        }
+                        Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, r.nonce.as_deref())).with("Pragma", "no-cache")
+                    }
+                    Err(e) => oauth::error(if e.status == 409 { 400 } else { e.status }, "invalid_request", &e.message),
+                }
+            }
+            Err(oauth::Redeem::Replayed(user, device)) => {
+                if !device.is_empty() && people.tokens.revoke_any(&device).is_ok() {
+                    device_audit(config, people, "device.revoke", &user, &device, "app");
+                }
+                oauth::error(400, "invalid_grant", "that code was used already; its device is signed out")
+            }
+            Err(oauth::Redeem::Client) => oauth::error(401, "invalid_client", "this server knows only the client `solidcraft-native`"),
+            Err(oauth::Redeem::Request) => oauth::error(400, "invalid_request", "send code, redirect_uri, client_id and code_verifier once each"),
+            Err(oauth::Redeem::Grant) => oauth::error(400, "invalid_grant", "the code is unknown, expired or doesn't match"),
+        },
+        Some("refresh_token") => {
+            match one("client_id") {
+                Ok(Some(oauth::CLIENT_ID)) => {}
+                Ok(_) => return oauth::error(401, "invalid_client", "this server knows only the client `solidcraft-native`"),
+                Err(()) => return oauth::error(400, "invalid_request", "`client_id` was given more than once"),
+            }
+            let Ok(Some(refresh)) = one("refresh_token") else { return oauth::error(400, "invalid_request", "send refresh_token once") };
+            match people.tokens.refresh(refresh, active) {
+                Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None)).with("Pragma", "no-cache"),
+                Err(auth::Refused::Reused(user, id)) => {
+                    device_audit(config, people, "device.revoke", &user, &id, "app");
+                    oauth::error(400, "invalid_grant", "that refresh token was used already; this device is signed out")
+                }
+                Err(auth::Refused::Unknown) => oauth::error(400, "invalid_grant", "the refresh token is unknown or its device ended"),
+            }
+        }
+        Some(_) => oauth::error(400, "unsupported_grant_type", "`grant_type` is authorization_code or refresh_token"),
+        None => oauth::error(400, "invalid_request", "`grant_type` is required"),
     }
 }
 
@@ -815,7 +1026,30 @@ fn teams_answer(
     if let Some(v) = head.header("if-match").and_then(|v| v.trim_matches('"').parse::<u64>().ok()) {
         args["_if_match"] = json!(v);
     }
-    Some(t.call(&env, c, op, &args).map(|(status, v)| if status == 204 { Response::empty(204) } else { Response::json(status, &v) }))
+    let answer = t.call(&env, c, op, &args).map(|(status, v)| if status == 204 { Response::empty(204) } else { Response::json(status, &v) });
+    if !matches!(op, "library" | "attention") {
+        return Some(answer);
+    }
+    // A cheap poll: the same answer as last time is 304 (a page after the first has no tag).
+    Some(answer.map(|r| {
+        let http::Body::Bytes(bytes) = &r.body else { return r };
+        if r.status != 200 || head.query.iter().any(|(k, v)| k == "cursor" && !v.is_empty()) {
+            return r;
+        }
+        let revision = serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|v| v["revision"].as_str().map(str::to_string));
+        let tag = format!("\"{}\"", revision.unwrap_or_else(|| digest_hex16(bytes)));
+        if head.header("if-none-match").is_some_and(|h| h.split(',').any(|t| t.trim().trim_start_matches("W/") == tag)) {
+            return Response::empty(304).with("ETag", tag).with("Cache-Control", "no-store");
+        }
+        r.with("ETag", tag)
+    }))
+}
+
+/// The first 8 bytes of `bytes`' SHA-256, in hex.
+#[cfg(feature = "teams")]
+fn digest_hex16(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// `/s/<rest>`: a share link's page, the app's files under `/s/_app/`, or a link's data. Every
