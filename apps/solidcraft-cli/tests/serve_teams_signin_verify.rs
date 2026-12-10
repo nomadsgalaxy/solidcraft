@@ -6,7 +6,8 @@
 //! - a reused refresh token ends the device, and revoke ends all of it without saying if it knew the token;
 //! - the approval form needs the Origin rule, the same person and a browser sign-in (not a device token);
 //! - one person's device reaches nothing of another's and can't make tokens or use admin tools;
-//! - no token, code or verifier is stored in the clear or written to the log.
+//! - no token, code or verifier is stored in the clear or written to the log;
+//! - a request naming another account (`X-SolidCraft-Subject`) is 409 and changes nothing.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -736,4 +737,68 @@ fn the_token_endpoint_refuses_odd_requests_and_slows_down_guessing() {
     let tok = flow.sign_in("ann", &[]);
     let r = flow.refresh(&s(&tok, "refresh_token"));
     assert_eq!(r.status, 200, "another address was slowed down too: {}", r.text());
+}
+
+#[test]
+fn a_request_meant_for_another_account_is_409_and_changes_nothing() {
+    let f = Fixture::new("p3a-subject");
+    let flow = Flow::new(&f);
+    let origin = flow.origin.clone();
+    let put = |who: &str, subject: Option<&str>, body: &[u8]| {
+        let email = format!("{who}@example.com");
+        let mut h = vec![("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", email.as_str()), ("Origin", origin.as_str())];
+        if let Some(s) = subject {
+            h.push(("X-SolidCraft-Subject", s));
+        }
+        request(&f.s.addr, "PUT", "/api/v1/files/teams/alpha/plain.sc", &h, body)
+    };
+    let file = || f.call("ann", "GET", "/api/v1/files/teams/alpha/plain.sc", Value::Null).body;
+    let before = file();
+    // ann's browser still holds a page bound to wkr: refused before anything happens.
+    for wrong in ["wkr", "ANN", "ann ", "", "ann@example.com"] {
+        let r = put("ann", Some(wrong), b"\"wrong account\"");
+        assert_eq!((r.status, r.json()["code"].as_str()), (409, Some("account_changed")), "subject {wrong:?}: {}", r.text());
+    }
+    assert_eq!(file(), before, "a refused save changed the file");
+    let r = f.call("ann", "GET", "/api/v1/activity?path=teams/alpha/plain.sc", Value::Null);
+    assert!(!r.text().contains("wrong account"), "{}", r.text());
+    // A comment too: nothing is posted.
+    let email = "ann@example.com";
+    let h = [("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", email), ("Origin", origin.as_str()), ("X-SolidCraft-Subject", "wkr")];
+    let r = request(
+        &f.s.addr,
+        "POST",
+        "/api/v1/comments/teams/alpha/plain.sc",
+        &h,
+        json!({"text": "posted as the wrong account"}).to_string().as_bytes(),
+    );
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert!(!f.call("ann", "GET", "/api/v1/comments/teams/alpha/plain.sc", Value::Null).text().contains("wrong account"), "the comment was kept");
+    // Matching, or absent, works.
+    assert_eq!(put("ann", Some("ann"), b"\"matching\"").status, 200);
+    assert_eq!(put("ann", None, b"\"absent\"").status, 200);
+    // A device's bearer token is held to it the same way.
+    let tok = flow.sign_in("ann", &[]);
+    let access = s(&tok, "access_token");
+    let auth = format!("Bearer {access}");
+    let before = file();
+    let r = request(
+        &f.s.addr,
+        "PUT",
+        "/api/v1/files/teams/alpha/plain.sc",
+        &[("Authorization", auth.as_str()), ("X-SolidCraft-Subject", "wkr")],
+        b"\"device, wrong\"",
+    );
+    assert_eq!((r.status, r.json()["code"].as_str()), (409, Some("account_changed")), "{}", r.text());
+    assert_eq!(file(), before, "a device's refused save changed the file");
+    let r = request(&f.s.addr, "GET", "/api/v1/library", &[("Authorization", auth.as_str()), ("X-SolidCraft-Subject", "wkr")], b"");
+    assert_eq!(r.status, 409, "a listing for another account: {}", r.text());
+    let r = request(
+        &f.s.addr,
+        "PUT",
+        "/api/v1/files/teams/alpha/plain.sc",
+        &[("Authorization", auth.as_str()), ("X-SolidCraft-Subject", "ann")],
+        b"\"device, right\"",
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
 }
