@@ -412,7 +412,7 @@ read only list links; a link exists after an explicit "Create link" and not befo
 
 - The URL is `/s/<token>`: 64 hex characters (32 random bytes). serve keeps only the token's
   SHA-256, so the URL is shown once, in the answer that makes it. Lost it? Revoke and make another.
-- `mode`: `view` or `download`. `view` needs `share.view` and `links.create`; `download` needs
+- `mode`: `view` or `download`; `view` when left out (a link never defaults to download). `view` needs `share.view` and `links.create`; `download` needs
   `share.read` and `links.create`. Only the item's owner, an editor of it, or an approver may make
   one (as for shares).
 - `expires`: seconds since 1970. Default 14 days from now. A link always expires: one in the past
@@ -440,7 +440,7 @@ A link as listed (never with its token):
 | Call | Does | Who |
 |---|---|---|
 | `GET /teams/{team}/links?path=&state=` | the team's links (`path` narrows to one item). Approvers and admins see all; anyone else only their own. | who can see the team (not guests) |
-| `POST /teams/{team}/links` `{path, mode, expires?, password?}` | make one. 201 `{link: {...}, url: "/s/<token>", token}`: the only time the token is shown. | see above; a token needs `admin_tools` |
+| `POST /teams/{team}/links` `{path, mode?, expires?, password?}` | make one. 201 `{link: {...}, url: "/s/<token>", token}`: the only time the token is shown. | see above; a token needs `admin_tools` |
 | `POST /teams/{team}/links/{id}:approve` / `:deny` | decide a pending link | `shares.approve`, admin |
 | `DELETE /teams/{team}/links/{id}` | revoke. 204. | its maker, `shares.approve`, admin |
 | `GET /shares/pending` | now also lists pending links, each with `"kind": "link"` (shares have `"kind": "share"`) | as before |
