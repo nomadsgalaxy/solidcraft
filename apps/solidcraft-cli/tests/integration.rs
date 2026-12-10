@@ -55,6 +55,8 @@ mod script_roundtrip;
 mod serve;
 #[path = "serve_teams_phase3a.rs"]
 mod serve_teams_phase3a;
+#[path = "serve_teams_signin_verify.rs"]
+mod serve_teams_signin_verify;
 #[path = "serve_teams_verify.rs"]
 mod serve_teams_verify;
 #[path = "snapshot_appearance.rs"]

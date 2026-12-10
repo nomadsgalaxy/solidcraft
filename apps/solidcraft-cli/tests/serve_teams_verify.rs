@@ -14,10 +14,10 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::{Value, json};
 
-const PROXY_SECRET: &str = "proxy-secret-proxy-secret-proxy-secret-0123";
+pub(super) const PROXY_SECRET: &str = "proxy-secret-proxy-secret-proxy-secret-0123";
 const ADMIN: &str = "boss@example.com";
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> TempDir {
@@ -35,10 +35,10 @@ impl Drop for TempDir {
 }
 
 /// serve with several people over `data`, keeping its state in `state`; killed when dropped.
-struct Server {
+pub(super) struct Server {
     child: std::cell::RefCell<Child>,
-    addr: String,
-    stderr: std::sync::Arc<std::sync::Mutex<String>>,
+    pub(super) addr: String,
+    pub(super) stderr: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 impl Drop for Server {
@@ -113,22 +113,22 @@ fn start(root: &Path, access: &str, more: &[&str]) -> Server {
     try_start(root, access, more).unwrap_or_else(|log| panic!("serve stopped before listening:\n{log}"))
 }
 
-struct Reply {
-    status: u16,
+pub(super) struct Reply {
+    pub(super) status: u16,
     /// The status line and headers, as sent.
-    head: String,
-    body: Vec<u8>,
+    pub(super) head: String,
+    pub(super) body: Vec<u8>,
 }
 
 impl Reply {
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
     /// A header's value (the first with that name, any case).
-    fn header(&self, name: &str) -> Option<String> {
+    pub(super) fn header(&self, name: &str) -> Option<String> {
         self.head
             .lines()
             .skip(1)
@@ -149,7 +149,7 @@ fn raw(addr: &str, bytes: &[u8]) -> Reply {
     Reply { status, head, body: out[split + 4..].to_vec() }
 }
 
-fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+pub(super) fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
     let mut r = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n", body.len());
     for (n, v) in headers {
         r.push_str(&format!("{n}: {v}\r\n"));
@@ -161,7 +161,7 @@ fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body:
 }
 
 /// A request as the proxy sends it for `user` in `groups`, from the server's own origin.
-fn as_person(addr: &str, user: &str, groups: &str, method: &str, path: &str, body: &[u8]) -> Reply {
+pub(super) fn as_person(addr: &str, user: &str, groups: &str, method: &str, path: &str, body: &[u8]) -> Reply {
     let origin = format!("http://{addr}");
     let headers = [
         ("X-Serve-Proxy-Secret", PROXY_SECRET),
@@ -174,7 +174,7 @@ fn as_person(addr: &str, user: &str, groups: &str, method: &str, path: &str, bod
 }
 
 /// Percent-encode every byte that isn't unreserved, so a hostile name reaches the router whole.
-fn enc(s: &str) -> String {
+pub(super) fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
@@ -1050,7 +1050,7 @@ fn now() -> u64 {
 
 /// A different client address on every call, for refusal-heavy tests: the per-address refusal
 /// limit (20 in 10 minutes) is checked on its own in `link_abuse_gets_429_and_signed_in_people_still_work`.
-fn fresh_addr() -> String {
+pub(super) fn fresh_addr() -> String {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("10.{}.{}.{}", 64 + (n >> 16) % 64, (n >> 8) & 255, n & 255)
@@ -1063,14 +1063,14 @@ fn fresh_addr() -> String {
 ///   `nobody` in no team, `um` a user-manager;
 /// - `teams/alpha/doc.sc`, a real design saved by an admin's agent (it has preview meshes and a
 ///   thumbnail), and plain files around it.
-struct Fixture {
-    dir: TempDir,
-    s: Server,
+pub(super) struct Fixture {
+    pub(super) dir: TempDir,
+    pub(super) s: Server,
     web: PathBuf,
 }
 
 impl Fixture {
-    fn new(tag: &str) -> Fixture {
+    pub(super) fn new(tag: &str) -> Fixture {
         let dir = TempDir::new(tag);
         let web = dir.0.join("web");
         std::fs::create_dir_all(&web).unwrap();
@@ -1130,12 +1130,12 @@ impl Fixture {
         f
     }
 
-    fn call(&self, who: &str, method: &str, path: &str, body: Value) -> Reply {
+    pub(super) fn call(&self, who: &str, method: &str, path: &str, body: Value) -> Reply {
         let bytes = if body.is_null() { Vec::new() } else { body.to_string().into_bytes() };
         as_person(&self.s.addr, &format!("{who}@example.com"), "", method, path, &bytes)
     }
 
-    fn ok(&self, r: &Reply, what: &str) {
+    pub(super) fn ok(&self, r: &Reply, what: &str) {
         assert_eq!(r.status / 100, 2, "{what}: {} {}", r.status, r.text());
     }
 
