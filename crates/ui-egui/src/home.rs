@@ -433,6 +433,33 @@ fn sample_picture(i: usize) -> Option<PreviewImage> {
     decode_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
 }
 
+/// Sample `i`'s picture, for the Hub panel's made-up designs.
+pub(crate) fn sample_art(app: &mut SolveApp, ctx: &egui::Context, i: usize) -> Option<crate::ui_kit::PreviewArt> {
+    let key = format!("sample:{i}");
+    if !app.home.thumbs.get(&key).is_some_and(Option::is_some) && !app.home.failed.contains(&key) {
+        install(&mut app.home, ctx, &key, sample_picture(i));
+    }
+    texture(app.home.thumbs.get(&key).and_then(Option::as_ref))
+}
+
+/// Build sample `i` off the window thread (on the web, which has no threads, at once): what opening
+/// one of the Hub panel's made-up designs shows.
+pub(crate) fn build_sample(h: &HomeState, i: usize) -> std::sync::mpsc::Receiver<Option<Session>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let key = format!("sample:{i}");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let stop = h.stop.clone();
+        // A thread that can't start drops the sender: the panel says the design can't be opened.
+        let _ = std::thread::Builder::new().name("hub-design".into()).spawn(move || tx.send(make_watched(&key, &stop).2).is_ok());
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (h, tx.send(make(&key).2));
+    }
+    rx
+}
+
 /// Build what a key stands for (on the web, which has no threads; elsewhere [`make_watched`]).
 #[cfg(any(test, target_arch = "wasm32"))]
 fn make(key: &str) -> Made {

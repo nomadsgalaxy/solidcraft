@@ -244,7 +244,7 @@ fn app_bar_default_dividers_migrate_once_and_removal_survives_loading() {
     use crate::app_bar_items::{Layout, Placement, Preset, Zone};
     let defaults = Layout::default();
     let ids: Vec<_> = defaults.items.iter().filter(|p| p.zone == Zone::Start).map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["documents", "home", "separator:1", "file", "save", "undo", "redo", "separator:2"]);
+    assert_eq!(ids, ["documents", "home", "hub", "separator:1", "file", "save", "undo", "redo", "separator:2"]);
     let mut old = defaults.to_value();
     old.as_object_mut().unwrap().remove("version");
     old["items"].as_array_mut().unwrap().retain(|p| !p["id"].as_str().unwrap().starts_with("separator:"));
@@ -682,8 +682,8 @@ fn app_bar_file_migrates_moves_but_never_disappears() {
     use crate::app_bar_items::{Layout, Preset, Zone, can_remove};
     let defaults = Layout::default();
     assert_eq!(
-        defaults.items.iter().take(7).map(|p| p.id.as_str()).collect::<Vec<_>>(),
-        ["documents", "home", "separator:1", "file", "save", "undo", "redo"]
+        defaults.items.iter().take(8).map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["documents", "home", "hub", "separator:1", "file", "save", "undo", "redo"]
     );
     let mut legacy = defaults.clone();
     legacy.items.retain(|p| p.id != "file");
@@ -728,7 +728,7 @@ fn app_bar_edit_moves_before_after_and_between_zones() {
     assert!(layout.move_before("redo", Zone::Start, Some("save"), &defaults));
     assert_eq!(
         layout.items.iter().filter(|p| p.zone == Zone::Start).map(|p| p.id.as_str()).collect::<Vec<_>>(),
-        ["documents", "home", "separator:1", "file", "redo", "save", "undo", "quick:solid.box", "separator:2"]
+        ["documents", "home", "hub", "separator:1", "file", "redo", "save", "undo", "quick:solid.box", "separator:2"]
     );
     assert!(layout.move_after("redo", "undo", &defaults));
     assert!(layout.move_before("save", Zone::End, Some("settings"), &defaults));
@@ -876,6 +876,7 @@ impl BarRig {
             home: BarButton { id: "home", icon: "home", tip: "Home", enabled: true, narrow: false, wide_only: false },
             file: "File",
             file_open: false,
+            hub_open: false,
             actions: vec![button("save", true, false), button("undo", false, true)],
             quick: 2,
             help: BarButton { id: "help", icon: "help", tip: "Help", enabled: true, narrow: false, wide_only: false },
@@ -988,6 +989,7 @@ fn app_bar_old_show_golden() {
                 home: button("home", true, false),
                 file: "File",
                 file_open: false,
+                hub_open: false,
                 actions: vec![button("save", true, false), button("undo", false, true), button("redo", true, true)],
                 quick: if has(5) { 5 } else { 0 },
                 help: button("help", true, false),
@@ -2800,6 +2802,7 @@ fn app_bar_projected_pills_return_clicks_and_hide_clicks() {
         home: button("home", true, false),
         file: "File",
         file_open: false,
+        hub_open: false,
         actions: vec![button("save", true, false)],
         quick: 5,
         help: button("help", true, false),
@@ -3126,7 +3129,7 @@ mod app_bar_items {
         let ids = |zone| layout.items.iter().filter(|p| p.zone == zone).map(|p| p.id.as_str()).collect::<Vec<_>>();
         assert_eq!(
             ids(Zone::Start),
-            ["documents", "home", "separator:1", "file", "save", "undo", "redo", "quick:solid.box", "quick:solid.fillet", "separator:2"]
+            ["documents", "home", "hub", "separator:1", "file", "save", "undo", "redo", "quick:solid.box", "quick:solid.fillet", "separator:2"]
         );
         assert_eq!(ids(Zone::End), ["donate", "discord", "assistant", "search", "settings", "help", "report", "version"]);
         assert!(layout.items.iter().all(|p| p.shown));

@@ -43,6 +43,7 @@ for action in out.actions { /* BarAction::Home, File { rect }, Button { id }, â€
             home: app_bar::BarButton { narrow: false, ..button("home", "home", "Home") },
             file: "File",
             file_open: false,
+            hub_open: false,
             actions: vec![
                 button("save", "save", "Save"),
                 app_bar::BarButton { enabled: false, wide_only: true, ..button("undo", "undo", "Undo") },

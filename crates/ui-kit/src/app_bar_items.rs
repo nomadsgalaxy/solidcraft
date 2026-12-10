@@ -13,6 +13,7 @@ pub enum ItemId {
     Space(u64),
     File,
     Home,
+    Hub,
     Save,
     Undo,
     Redo,
@@ -38,6 +39,7 @@ impl ItemId {
             "documents" => Self::Documents,
             "file" => Self::File,
             "home" => Self::Home,
+            "hub" => Self::Hub,
             "save" => Self::Save,
             "undo" => Self::Undo,
             "redo" => Self::Redo,
@@ -64,6 +66,7 @@ impl ItemId {
             Self::File => "file".into(),
             Self::Quick(id) => format!("quick:{id}"),
             Self::Home => "home".into(),
+            Self::Hub => "hub".into(),
             Self::Save => "save".into(),
             Self::Undo => "undo".into(),
             Self::Redo => "redo".into(),
@@ -358,7 +361,7 @@ impl Layout {
     /// placements. Legacy visibility preferences remain an additional draw-time condition.
     pub fn default_for<'a>(quick: impl IntoIterator<Item = &'a str>) -> Self {
         let mut items = Vec::new();
-        for id in ["documents", "home", "separator:1", "file", "save", "undo", "redo"] {
+        for id in ["documents", "home", "hub", "separator:1", "file", "save", "undo", "redo"] {
             items.push(Placement { id: id.into(), zone: Zone::Start, shown: true });
         }
         for id in quick.into_iter().take(24) {

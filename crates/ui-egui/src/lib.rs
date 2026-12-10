@@ -154,6 +154,7 @@ pub(crate) mod hole_refs;
 #[cfg(test)]
 mod hole_refs_ui_tests;
 pub mod home;
+pub mod hub;
 pub mod i18n;
 #[cfg(test)]
 mod i18n_menu_tests;
@@ -1366,6 +1367,8 @@ pub struct SolveApp {
     pub flat_view: dialogs_sheet::FlatView,
     /// The start page.
     pub home: home::HomeState,
+    /// The Hub panel (a prototype on made-up data).
+    pub hub: hub::HubState,
     /// The parts library panel's folder listing and pictures.
     pub parts_library: parts_library::LibraryState,
     /// The 3D mouse: which device, its reading, and the calibration window.
@@ -1697,6 +1700,7 @@ impl SolveApp {
             embedded: false,
             embed_editor: false,
             home: home::HomeState::default(),
+            hub: hub::HubState::default(),
             parts_library: parts_library::LibraryState::default(),
             space_mouse: Default::default(),
             pen_offer: Default::default(),
@@ -5639,7 +5643,7 @@ impl SolveApp {
             if first_pass || !crate::viewport_status::enabled(self) {
                 self.esc_handled = false;
             }
-            if parts_library::takes_esc(ctx) {
+            if parts_library::takes_esc(ctx) || hub::takes_esc(ctx) {
                 self.esc_handled = true;
             }
         }
@@ -6115,6 +6119,10 @@ impl SolveApp {
         }
         if !self.embedded && !self.embed_editor {
             toolbar::app_bar(self, ui);
+            // Under the bar, before the Start page or the workspace takes what is left.
+            if !self.view_windows.is_child() {
+                hub::show(self, ui);
+            }
         }
         app_bar_custom::shield(self, ui.ctx());
         if self.toolbar_custom.app_bar_customizing {

@@ -314,7 +314,9 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 home: app_bar::BarButton { id: "home", icon: "home", tip: tr!(app, "ui.start_page"), enabled: idle, narrow: false, wide_only: false },
                 file: tr!(app, "ui.file"),
                 file_open,
+                hub_open: app.hub.open,
                 actions: vec![
+                    app_bar::BarButton { id: "hub", icon: "hub", tip: tr!(app, "hub.toggle"), enabled: idle, narrow: true, wide_only: false },
                     action("save", "save", &save_tip, shown, false),
                     action("undo", "undo", &undo_tip, shown, true),
                     action("redo", "redo", &redo_tip, shown, true),
@@ -403,6 +405,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                         "undo" => FileAction::Undo.run(app),
                         "redo" => FileAction::Redo.run(app),
                         "settings" => crate::prefs::open_at(app, 0),
+                        "hub" => crate::hub::toggle(app),
                         _ => {}
                     },
                     app_bar::BarAction::Help { x } => {
@@ -4013,7 +4016,7 @@ fn header_geometry(width: f32, captions: f32, label: f32, version: f32, layout: 
         name: 50.0,
         file: 40.0,
         leading: None,
-        actions: vec![false, true, true],
+        actions: vec![false, false, true, true],
         quick: 0,
         report: label,
         report_icon_only: layout.report == ReportButton::Icon,
@@ -7136,7 +7139,7 @@ mod app_bar_tests {
             assert!((card.top() - app_bar::height(true) - 12.0).abs() <= 1.0);
             let mut tiles = Vec::new();
             for (column, ids) in [
-                (0, &["documents", "home", "save", "undo", "redo", "assistant", "settings", "help"][..]),
+                (0, &["documents", "home", "hub", "save", "undo", "redo", "assistant", "settings", "help"][..]),
                 (1, &["report", "donate", "discord", "version"][..]),
                 (2, &["separator", "space"][..]),
             ] {
