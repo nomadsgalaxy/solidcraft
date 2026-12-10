@@ -5643,7 +5643,7 @@ impl SolveApp {
             if first_pass || !crate::viewport_status::enabled(self) {
                 self.esc_handled = false;
             }
-            if parts_library::takes_esc(ctx) || hub::takes_esc(ctx) {
+            if parts_library::takes_esc(ctx) || hub::takes_esc(&self.hub, ctx) {
                 self.esc_handled = true;
             }
         }

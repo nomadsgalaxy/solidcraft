@@ -7,13 +7,15 @@
 //! or sent to a disk or network, and changes last until the app closes. A design opens as a copy of
 //! one of the built-in samples.
 
+mod details;
 mod items;
 mod mock;
 
 use std::collections::{HashMap, HashSet};
 
 use egui::{Align2, Color32, FontId, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
-use mock::{Hub, Kind, NameError, NodeId};
+use mock::{Form, Hub, Kind, MoveError, NameError, NodeId};
+use serde_json::json;
 use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
 
@@ -26,6 +28,8 @@ const MAX_WIDTH: f32 = 640.0;
 const HEADER: f32 = 42.0;
 const FOOTER: f32 = 28.0;
 const LARGE_ROW: f32 = 66.0;
+/// The design's own component, which every other one is placed in.
+const ROOT: u64 = 0;
 
 /// Seconds: the panel's slide, and the simulated work (one design sent or received, the shortest
 /// synchronisation, one upload).
@@ -76,10 +80,27 @@ struct SyncRun {
     done: usize,
 }
 
-/// A design being built on a thread, to open when it is ready.
+/// What a design being built is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Open,
+    /// Show it on a new drawing sheet.
+    Draw,
+    /// Place it in the design that is open.
+    Insert,
+}
+
+/// Something on its way to another folder: a copy, or (`moving`) the thing itself.
+struct Carried {
+    node: NodeId,
+    moving: bool,
+}
+
+/// A design being built on a thread, to open or insert when it is ready.
 struct Opening {
     node: NodeId,
     name: String,
+    purpose: Purpose,
     built: std::sync::mpsc::Receiver<Option<Session>>,
 }
 
@@ -111,13 +132,18 @@ pub struct HubState {
     sync: Option<SyncRun>,
     uploads: Vec<(NodeId, f64)>,
     /// Pictures of uploaded designs, by hub and node.
-    pictures: HashMap<(usize, NodeId), ui_kit::PreviewTextures>,
+    pictures: HashMap<(usize, NodeId), std::sync::Arc<ui_kit::PreviewTextures>>,
     /// The item just made or changed, lit for a moment.
     flash: Option<(NodeId, f64)>,
     motion: Option<Motion>,
     /// Where the items were drawn last frame.
     places: HashMap<NodeId, Rect>,
     opening: Option<Opening>,
+    /// The design whose card is open.
+    details: Option<details::Details>,
+    carried: Option<Carried>,
+    /// What the confirmation asks to delete.
+    deleting: Option<NodeId>,
 }
 
 /// What was asked of an item this frame.
@@ -127,6 +153,14 @@ enum Act {
     Select(NodeId),
     Open(NodeId),
     Rename(NodeId),
+    /// Open or close a design's card.
+    Details(NodeId),
+    /// Copy something, or (`true`) move it, to a folder still to be chosen.
+    Carry(NodeId, bool),
+    Delete(NodeId),
+    NewVersion(NodeId),
+    CreateDrawing(NodeId),
+    Insert(NodeId),
 }
 
 impl HubState {
@@ -161,6 +195,7 @@ impl HubState {
         self.folder = folder;
         self.selected = None;
         self.edit = None;
+        self.details = None;
         if self.view != View::Tree {
             self.motion = Some(Motion { from: HashMap::new(), shift, start: now });
         }
@@ -173,6 +208,7 @@ impl HubState {
         // Work under way in the hub left behind is done, so it shows no half-sent design later.
         advance(self, f64::INFINITY);
         (self.active, self.folder, self.selected, self.edit, self.flash) = (hub, None, None, None, None);
+        (self.details, self.carried, self.deleting) = (None, None, None);
         self.unfolded.clear();
         self.query.clear();
         self.motion = Some(Motion { from: HashMap::new(), shift: 56.0, start: now });
@@ -182,6 +218,52 @@ impl HubState {
     fn reveal(&mut self, id: NodeId) {
         let above = self.hub().map(|hub| hub.path(hub.node(id).and_then(|n| n.parent))).unwrap_or_default();
         self.unfolded.extend(above);
+    }
+
+    /// Show what was just made or changed: select it and light it up.
+    fn point_out(&mut self, id: NodeId, now: f64) {
+        self.reveal(id);
+        self.selected = Some(id);
+        self.flash = Some((id, now));
+    }
+
+    /// Put what is being carried in the folder shown.
+    fn put_down(&mut self, now: f64) {
+        let (Some(carried), Some(hub)) = (self.carried.take(), self.hubs.get_mut(self.active)) else { return };
+        let put = if carried.moving {
+            hub.move_to(carried.node, self.folder).is_ok().then_some(carried.node)
+        } else {
+            let made = hub.copy(carried.node, self.folder);
+            for (from, to) in &made {
+                if let Some(picture) = self.pictures.get(&(self.active, *from)).cloned() {
+                    self.pictures.insert((self.active, *to), picture);
+                }
+            }
+            made.first().map(|(_, copy)| *copy)
+        };
+        self.rearrange(now);
+        if let Some(id) = put {
+            self.point_out(id, now);
+        }
+    }
+
+    fn delete(&mut self, id: NodeId, now: f64) {
+        let Some(hub) = self.hubs.get_mut(self.active) else { return };
+        let gone = hub.subtree(id);
+        let above = hub.node(id).and_then(|n| n.parent);
+        hub.delete(id);
+        let lost = |id: &NodeId| gone.contains(id);
+        if self.folder.as_ref().is_some_and(lost) {
+            self.folder = above;
+        }
+        self.selected = self.selected.filter(|id| !lost(id));
+        self.carried = self.carried.take().filter(|c| !lost(&c.node));
+        self.details = self.details.take().filter(|d| !lost(&d.node));
+        self.edit = self.edit.take().filter(|e| !e.node.as_ref().is_some_and(lost));
+        self.uploads.retain(|(id, _)| !lost(id));
+        let active = self.active;
+        self.pictures.retain(|(hub, id), _| *hub != active || !lost(id));
+        self.rearrange(now);
     }
 
     /// Keep the name being typed. `false` while it can't be kept, its reason beside it.
@@ -195,9 +277,7 @@ impl HubState {
             Ok(id) => {
                 self.edit = None;
                 self.rearrange(now);
-                self.reveal(id);
-                self.selected = Some(id);
-                self.flash = Some((id, now));
+                self.point_out(id, now);
                 true
             }
             Err(error) => {
@@ -265,9 +345,11 @@ fn name_id() -> Id {
     Id::unique("sc_hub_name")
 }
 
-/// Esc while one of the panel's fields has the focus is that field's own: no tool is cancelled.
-pub(crate) fn takes_esc(ctx: &egui::Context) -> bool {
-    ctx.memory(|m| m.has_focus(search_id()) || m.has_focus(name_id())) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+/// Esc while one of the panel's fields has the focus, or its card or question is open, is the
+/// panel's: no tool is cancelled.
+pub(crate) fn takes_esc(hub: &HubState, ctx: &egui::Context) -> bool {
+    let field = ctx.memory(|m| m.has_focus(search_id()) || m.has_focus(name_id()));
+    (field || hub.details.is_some() || hub.deleting.is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
 }
 
 fn animated(ctx: &egui::Context) -> bool {
@@ -287,6 +369,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
     finish_opening(app, &ctx);
     let progress = opened(&ctx, "open", app.hub.open);
     if progress <= 0.0 {
+        (app.hub.details, app.hub.deleting) = (None, None);
         return;
     }
     let t = Tokens::get();
@@ -308,6 +391,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
         contents(app, &mut hub, &mut inner, body, now);
         edge(&mut hub, &inner, body, room);
     });
+    confirm_delete(&mut hub, &ctx, now);
     app.hub = hub;
     let hub = &app.hub;
     if hub.sync.is_some() || hub.motion.is_some() || hub.flash.is_some() || !hub.uploads.is_empty() || hub.opening.is_some() {
@@ -371,6 +455,12 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         row.set_opacity(naming);
         new_folder(hub, &mut row, now);
     }
+    let carrying = opened(&ctx, "carrying", hub.carried.is_some());
+    if carrying > 0.0 {
+        let mut row = band(ui, &mut rest, (t.control_height + t.space_14) * carrying, "carried");
+        row.set_opacity(carrying);
+        carried(hub, &mut row, now);
+    }
     rest.min.y = (rest.min.y + t.space_4).min(rest.max.y);
     // The scroll bar runs in the panel's margin, so the items line up with the controls above.
     let mut list = ui.new_child(UiBuilder::new().id_salt("list").max_rect(rest.with_max_x(rest.max.x + items::SCROLL_BAR)));
@@ -384,6 +474,27 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         }
         Some(Act::Select(id)) => hub.selected = Some(id),
         Some(Act::Open(id)) => open(app, hub, id),
+        Some(Act::Insert(id)) => build(app, hub, id, Purpose::Insert),
+        Some(Act::Details(id)) => {
+            let shown = hub.details.take().is_some_and(|d| d.node == id);
+            hub.selected = Some(id);
+            hub.details = (!shown).then(|| details::Details { node: id, since: now, tab: details::Tab::default() });
+        }
+        Some(Act::Carry(node, moving)) => hub.carried = Some(Carried { node, moving }),
+        Some(Act::Delete(id)) => hub.deleting = Some(id),
+        Some(Act::NewVersion(id)) => {
+            if let Some(active) = hub.hubs.get_mut(hub.active) {
+                active.new_version(id);
+                hub.point_out(id, now);
+            }
+        }
+        Some(Act::CreateDrawing(id)) => {
+            if let Some(drawing) = hub.hubs.get_mut(hub.active).and_then(|active| active.create_drawing(id)) {
+                hub.rearrange(now);
+                hub.point_out(drawing, now);
+                build(app, hub, drawing, Purpose::Draw);
+            }
+        }
         Some(Act::Rename(id)) => {
             let text = hub.hub().and_then(|h| h.node(id)).map(|n| n.name.clone()).unwrap_or_default();
             hub.selected = Some(id);
@@ -514,10 +625,10 @@ fn actions(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) {
     if upload.clicked()
         && let Some(active) = hub.hubs.get_mut(hub.active)
     {
-        let id = active.upload(hub.folder, &app.session.doc.name);
+        let id = active.upload(hub.folder, &app.session.doc.name, form_of(&app.session));
         if let Some(picture) = crate::home::thumbnail(&app.session) {
             let textures = ui_kit::PreviewTextures::load(ui.ctx(), &format!("hub:{}:{id}", hub.active), picture);
-            hub.pictures.insert((hub.active, id), textures);
+            hub.pictures.insert((hub.active, id), std::sync::Arc::new(textures));
         }
         hub.uploads.push((id, now));
         hub.rearrange(now);
@@ -748,19 +859,35 @@ fn advance(hub: &mut HubState, now: f64) {
     });
 }
 
-/// Open a design: build its sample on a thread, then show it ([`finish_opening`]). One uploaded from
-/// this window is open already.
+/// What the open design is made of: bodies of its own, components, or both.
+fn form_of(session: &Session) -> Form {
+    let placed = !session.doc.occurrences.is_empty();
+    let own = session.model.state().bodies.iter().any(|b| session.doc.model_body_component(b) == ROOT);
+    match (placed, own) {
+        (true, true) => Form::Unified,
+        (true, false) => Form::Assembly,
+        (false, _) => Form::Part,
+    }
+}
+
+/// Open a design or drawing. A design uploaded from this window is open already.
 fn open(app: &mut SolveApp, hub: &mut HubState, id: NodeId) {
     let Some(node) = hub.hub().and_then(|h| h.node(id)) else { return };
     match node.kind {
-        Kind::Design { sample: Some(i) } => {
-            let opening = Opening { node: id, name: node.name.clone(), built: crate::home::build_sample(&app.home, i) };
-            hub.selected = Some(id);
-            hub.opening = Some(opening);
-        }
-        Kind::Design { sample: None } => app.home.open = false,
+        Kind::Design { sample: Some(_), .. } => build(app, hub, id, Purpose::Open),
+        Kind::Drawing { sample: Some(_), .. } => build(app, hub, id, Purpose::Draw),
+        Kind::Design { .. } | Kind::Drawing { .. } => app.home.open = false,
         Kind::Folder => {}
     }
+}
+
+/// Build the sample `id` stands for on a thread, for [`finish_opening`] to show or insert.
+fn build(app: &SolveApp, hub: &mut HubState, id: NodeId, purpose: Purpose) {
+    let Some(node) = hub.hub().and_then(|h| h.node(id)) else { return };
+    let (Kind::Design { sample: Some(i), .. } | Kind::Drawing { sample: Some(i), .. }) = node.kind else { return };
+    let opening = Opening { node: id, name: node.name.clone(), purpose, built: crate::home::build_sample(&app.home, i) };
+    hub.selected = Some(id);
+    hub.opening = Some(opening);
 }
 
 fn finish_opening(app: &mut SolveApp, ctx: &egui::Context) {
@@ -774,16 +901,119 @@ fn finish_opening(app: &mut SolveApp, ctx: &egui::Context) {
         Ok(built) => built,
         Err(TryRecvError::Disconnected) => None,
     };
-    let name = app.hub.opening.take().map(|o| o.name).unwrap_or_default();
-    match built {
-        Some(mut session) => {
-            session.doc_mut().name = name;
-            session.mark_saved();
-            if crate::documents::adopt(app, session) {
-                app.home.open = false;
-            }
+    let Some(Opening { name, purpose, .. }) = app.hub.opening.take() else { return };
+    let Some(mut session) = built else {
+        app.set_status(tr!("hub.cannot_open", name = &name), true);
+        return;
+    };
+    if purpose == Purpose::Insert {
+        match insert(app, &session, &name) {
+            Ok(()) => app.set_status(tr!("hub.inserted", name = &name), false),
+            Err(error) => app.set_status(error, true),
         }
-        None => app.set_status(tr!("hub.cannot_open", name = &name), true),
+        return;
+    }
+    session.doc_mut().name.clone_from(&name);
+    session.mark_saved();
+    if !crate::documents::adopt(app, session) {
+        return;
+    }
+    app.home.open = false;
+    if purpose == Purpose::Draw {
+        match app.run("drawing.create", json!({ "name": name, "standard_views": true })) {
+            Ok(_) => app.session.mark_saved(),
+            Err(error) => app.set_status(error, true),
+        }
+    }
+}
+
+/// Place `design` in the open one as a component of its own, beside what is there.
+fn insert(app: &mut SolveApp, design: &Session, name: &str) -> Result<(), String> {
+    let world = design.world_state().map_err(|e| e.to_string())?;
+    let placements: Vec<Vec<u64>> = design.doc.occurrences.iter().filter(|o| o.parent == ROOT).map(|o| vec![o.id]).collect();
+    let bodies = if placements.is_empty() { world.bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
+    let copy = solidcraft_engine::ForeignCopy::of(design, bodies, placements).map_err(|e| e.to_string())?;
+    let there = app.session.world_state().map_err(|e| e.to_string())?;
+    let right = there.bodies.iter().map(|b| b.mesh_bounds().max.x).reduce(f64::max);
+    let left = world.bodies.iter().map(|b| b.mesh_bounds().min.x).reduce(f64::min);
+
+    let made = app.run("component.create", json!({ "name": name, "parent": "root", "activate": false, "grounded": false }))?;
+    app.session.foreign_copy = Some(std::sync::Arc::new(copy));
+    let pasted = app.run("component.paste_from_design", json!({ "component": made["component"] }));
+    app.session.foreign_copy = None;
+    pasted?;
+    if let (Some(right), Some(left)) = (right, left) {
+        /// Millimetres between what was there and what came.
+        const APART: f64 = 20.0;
+        let by = [right + APART - left, 0.0, 0.0];
+        app.run("occurrence.move", json!({ "occurrence": made["occurrence"], "space": "world", "translate": by }))?;
+    }
+    app.run("view.fit", json!({})).map(|_| ())
+}
+
+/// What is being copied or moved, and the button that puts it in the folder shown.
+fn carried(hub: &mut HubState, ui: &mut Ui, now: f64) {
+    let t = Tokens::get();
+    // Nothing is carried while the band closes.
+    let Some((id, moving)) = hub.carried.as_ref().map(|c| (c.node, c.moving)) else { return };
+    let Some((active, node)) = hub.hub().and_then(|h| Some((h, h.node(id)?))) else { return };
+    let refused = if moving { active.can_move(id, hub.folder).err() } else { None };
+    let name = node.name.clone();
+    let card = Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), t.control_height + t.space_10));
+    ui.painter().rect(card, t.radius_md, t.accent_soft, t.control_border_stroke(t.accent), egui::StrokeKind::Inside);
+    let icon = Rect::from_center_size(pos2(card.left() + t.space_16, card.center().y), Vec2::splat(t.space_16));
+    crate::icons::paint_icon(ui.painter(), icon, if moving { "move" } else { "copy" }, 1.0);
+
+    let close = Rect::from_center_size(pos2(card.right() - t.space_16, card.center().y), Vec2::splat(t.form_close_size));
+    let room = Rect::from_min_max(card.min, pos2(close.left() - t.space_4, card.bottom()));
+    let mut row = ui.new_child(UiBuilder::new().id_salt("put").max_rect(room).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let label = if moving { tr!("hub.move_here") } else { tr!("hub.paste_here") };
+    let kind = if refused.is_some() { ui_kit::Button::Enabled(false) } else { ui_kit::Button::Primary };
+    let put = ui_kit::button(&mut row, label, kind);
+    crate::scenario::publish_target("hub:put", put.rect);
+    let text = Rect::from_min_max(pos2(icon.right() + t.space_8, card.top()), pos2(put.rect.left() - t.space_8, card.bottom()));
+    ui_kit::paint_text(ui, text, &name, ui_kit::type_face::semibold(t.font_label), t.text, false);
+    let clicked = put.clicked() && refused.is_none();
+    let why = match refused {
+        Some(MoveError::Here) => Some(tr!("hub.move_elsewhere")),
+        Some(MoveError::Taken) => Some(tr!("hub.name_taken")),
+        None => None,
+    };
+    if let Some(why) = why {
+        put.backing_on_disabled_hover_text(why);
+    }
+    crate::scenario::publish_target("hub:put_cancel", close);
+    if ui_kit::icon_button_at(ui, close, "close", tr!("hub.carry_cancel")).clicked() {
+        hub.carried = None;
+    } else if clicked {
+        hub.put_down(now);
+    }
+}
+
+/// Ask before deleting: the hub is shared.
+fn confirm_delete(hub: &mut HubState, ctx: &egui::Context, now: f64) {
+    let Some(id) = hub.deleting else { return };
+    let Some((active, node)) = hub.hub().and_then(|h| Some((h, h.node(id)?))) else {
+        hub.deleting = None;
+        return;
+    };
+    let held = if node.is_folder() { active.files_in(id) } else { 0 };
+    let question = match held {
+        0 => tr!("hub.delete_one", name = &node.name, hub = active.name),
+        1 => tr!("hub.delete_folder_one", name = &node.name, hub = active.name),
+        n => tr!("hub.delete_folder", name = &node.name, n = &n.to_string(), hub = active.name),
+    };
+    let (closed, action) = ui_kit::Confirm::new(Id::unique("sc_hub_delete"), "delete", tr!("hub.delete"))
+        .tone(ui_kit::Tone::Danger)
+        .actions("Delete", "Cancel", None)
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &question, ui_kit::Text::Report("hub:delete", false));
+        });
+    if matches!(action, ui_kit::Action::Ok) {
+        hub.delete(id, now);
+    }
+    if closed || matches!(action, ui_kit::Action::Ok | ui_kit::Action::Cancel) {
+        hub.deleting = None;
     }
 }
 
