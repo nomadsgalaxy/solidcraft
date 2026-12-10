@@ -53,6 +53,8 @@ mod run_strict;
 mod script_roundtrip;
 #[path = "serve.rs"]
 mod serve;
+#[path = "serve_teams_library_verify.rs"]
+mod serve_teams_library_verify;
 #[path = "serve_teams_phase3a.rs"]
 mod serve_teams_phase3a;
 #[path = "serve_teams_signin_verify.rs"]
