@@ -418,6 +418,7 @@ svg	false
 swap	false
 sweep	false
 tab_slot	false
+teams_notifications	false
 text	false
 thread	false
 timeline_2d	false

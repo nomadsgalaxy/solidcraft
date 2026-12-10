@@ -6,6 +6,7 @@
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
 //! host page (no application bar or start page; nothing kept in the browser; #8517).
 //! `?view=URL` opens a design with camera controls only, without editing or browser persistence.
+//! `?preview=URL` reads only display-mesh JSON; pages under `/s/` cannot open designs or use sign-in.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -26,6 +27,8 @@ mod form_check_worker;
 mod install;
 #[cfg(any(target_arch = "wasm32", test))]
 mod keep;
+#[cfg(any(target_arch = "wasm32", test))]
+mod link_password;
 #[cfg(target_arch = "wasm32")]
 mod linked;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -34,6 +37,8 @@ mod mouse_buttons;
 mod pen_detection;
 #[cfg(any(target_arch = "wasm32", test))]
 mod pointer_stream;
+#[cfg(any(target_arch = "wasm32", test))]
+mod preview;
 #[cfg(any(target_arch = "wasm32", test))]
 mod server;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -75,6 +80,8 @@ struct Launch {
     editor: bool,
     /// A server design opened for camera navigation only.
     view_only: bool,
+    preview: Option<String>,
+    link_mode: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -89,15 +96,34 @@ impl Launch {
                     launch.open = Some(value.into_owned());
                     launch.view_only = true;
                 }
+                "preview" => {
+                    launch.preview = Some(value.into_owned());
+                    launch.view_only = true;
+                }
                 "embed" if value == "editor" => launch.editor = true,
                 "embed" => embed = true,
                 _ => {}
             }
         }
+        if launch.preview.is_some() {
+            launch.open = None;
+        }
         if launch.view_only {
             launch.editor = false;
         }
-        launch.embed = (embed || launch.view_only) && launch.open.is_some() && !launch.editor;
+        launch.embed = (embed || launch.view_only) && (launch.open.is_some() || launch.preview.is_some()) && !launch.editor;
+        launch
+    }
+
+    fn for_location(query: &str, pathname: &str) -> Self {
+        let mut launch = Self::parse(query);
+        if pathname.starts_with("/s/") {
+            launch.open = None;
+            launch.editor = false;
+            launch.embed = true;
+            launch.view_only = true;
+            launch.link_mode = true;
+        }
         launch
     }
 
@@ -520,6 +546,8 @@ mod web {
         app: SolveApp,
         launch: crate::Launch,
         linked: crate::linked::Download,
+        preview: crate::preview::BrowserPreview,
+        data_panel: crate::teams::data::Bridge,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
@@ -643,6 +671,9 @@ mod web {
         /// keep theirs in the same entry, so what is stored now is read first and this page's
         /// changes go on top. Changes the storage refuses (full) stay, and go with the next one.
         fn store_view_memory(&mut self) {
+            if !self.launch.persists() {
+                return;
+            }
             use solidcraft_ui_egui::documents::{view_memory_changed, view_memory_saved, view_memory_to_save};
             if !view_memory_changed(&self.app) {
                 return;
@@ -1303,17 +1334,21 @@ mod web {
                 return;
             }
             let mut act: Option<(&'static str, String)> = None;
-            let title = if server.save_as.borrow().is_some() { "Save on this server" } else { "Files on this server" };
+            let title = if server.save_as.borrow().is_some() {
+                solidcraft_ui_egui::tr!("teams.save_on_server")
+            } else {
+                solidcraft_ui_egui::tr!("teams.files")
+            };
             let closed =
                 solidcraft_ui_egui::ui_kit::Window::new(egui::Id::unique("sc_server_files"), "folder", title).cards(4.0).show_body(ctx, |ui| {
                     if !crate::server::secure_enough() {
-                        ui.label("This server is reached over plain HTTP, so the page won't send it the token. Open it over HTTPS.");
+                        ui.label(solidcraft_ui_egui::tr!("teams.server_https_required"));
                         return;
                     }
                     if server.needs_token.get() && !server.proxy.get() {
                         ui.label("Enter the token the server was started with. It is kept in this browser.");
                         let mut token = server.token_input.borrow_mut();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let field = ui_kit::password_field(ui, egui::Id::unique("solidcraft_server_token"), &mut token, "Server token");
                             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if (ui_kit::button(ui, "Connect", ui_kit::Button::Normal).clicked() || enter) && !token.trim().is_empty() {
@@ -1323,29 +1358,29 @@ mod web {
                         return;
                     }
                     if server.proxy.get() {
-                        ui.weak(format!("Signed in as {}", server.user.borrow()));
+                        ui.weak(solidcraft_ui_egui::tr!("teams.signed_in_as", name = &server.user.borrow()));
                     }
                     let dir = server.dir.borrow().clone();
                     // The path bar: the top, then each folder down to this one.
                     ui.horizontal_wrapped(|ui| {
-                        if ui_kit::button(ui, "Server", ui_kit::Button::Small).clicked() {
+                        if ui_kit::button(ui, solidcraft_ui_egui::tr!("teams.server"), ui_kit::Button::Small).clicked() {
                             act = Some(("go", String::new()));
                         }
                         for (name, path) in crate::server::crumbs(&dir) {
-                            ui.weak("›");
+                            ui.weak("/");
                             if ui_kit::button(ui, &name, ui_kit::Button::Small).clicked() {
                                 act = Some(("go", path));
                             }
                         }
                     });
-                    ui.horizontal(|ui| {
-                        if !dir.is_empty() && ui_kit::button(ui, "Up", ui_kit::Button::Normal).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if !dir.is_empty() && ui_kit::button(ui, solidcraft_ui_egui::tr!("teams.parent_folder"), ui_kit::Button::Normal).clicked() {
                             act = Some(("go", crate::server::parent(&dir)));
                         }
-                        if ui_kit::button(ui, "New folder", ui_kit::Button::Normal).clicked() {
+                        if ui_kit::button(ui, solidcraft_ui_egui::tr!("teams.new_folder"), ui_kit::Button::Normal).clicked() {
                             *server.new_folder.borrow_mut() = Some(String::new());
                         }
-                        if ui_kit::button(ui, "Refresh", ui_kit::Button::Normal).clicked() {
+                        if ui_kit::button(ui, solidcraft_ui_egui::tr!("teams.refresh"), ui_kit::Button::Normal).clicked() {
                             act = Some(("refresh", String::new()));
                         }
                         if server.save_as.borrow().is_none() {
@@ -1371,28 +1406,34 @@ mod web {
                         );
                         if let Some(made) = server.made_token.borrow().as_ref() {
                             ui.label("Your new token. Copy it now: it isn't shown again.");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.monospace(made);
                                 if ui_kit::button(ui, "Copy", ui_kit::Button::Small).clicked() {
                                     ui.ctx().copy_text(made.clone());
                                 }
                             });
                         }
-                        ui_kit::name_list(ui, "server_tokens", &["Name", "Expires", "Actions"], "No tokens yet.", |list| {
-                            for t in server.tokens.borrow().iter() {
-                                list.row(&t.id, |row| {
-                                    row.name(&t.name);
-                                    let days = (t.expires as f64 - js_sys::Date::now() / 1000.0) / 86_400.0;
-                                    row.cell(|ui| ui.weak(format!("in {} days", days.max(0.0).ceil())));
-                                    row.cell(|ui| {
-                                        if ui_kit::button(ui, "Revoke", ui_kit::Button::Small).clicked() {
-                                            act = Some(("revoke", t.id.clone()));
-                                        }
+                        ui_kit::name_list(
+                            ui,
+                            "server_tokens",
+                            &[solidcraft_ui_egui::tr!("teams.name"), "Expires", solidcraft_ui_egui::tr!("teams.actions")],
+                            "No tokens yet.",
+                            |list| {
+                                for t in server.tokens.borrow().iter() {
+                                    list.row(&t.id, |row| {
+                                        row.name(&t.name);
+                                        let days = (t.expires as f64 - js_sys::Date::now() / 1000.0) / 86_400.0;
+                                        row.cell(|ui| ui.weak(format!("in {} days", days.max(0.0).ceil())));
+                                        row.cell(|ui| {
+                                            if ui_kit::button(ui, "Revoke", ui_kit::Button::Small).clicked() {
+                                                act = Some(("revoke", t.id.clone()));
+                                            }
+                                        });
                                     });
-                                });
-                            }
-                        });
-                        ui.horizontal(|ui| {
+                                }
+                            },
+                        );
+                        ui.horizontal_wrapped(|ui| {
                             let mut name = server.token_name.borrow_mut();
                             let (enter, _) = ui_kit::text_field(ui, &mut name, "Token name, such as laptop Claude Code");
                             if (ui_kit::button(ui, "Make token", ui_kit::Button::Normal).clicked() || enter) && !name.trim().is_empty() {
@@ -1401,9 +1442,11 @@ mod web {
                         });
                     }
                     if let Some(name) = server.new_folder.borrow_mut().as_mut() {
-                        ui.horizontal(|ui| {
-                            let (enter, _) = ui_kit::text_field(ui, name, "Folder name");
-                            if (ui_kit::button(ui, "Make folder", ui_kit::Button::Normal).clicked() || enter) && !name.trim().is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            let (enter, _) = ui_kit::text_field(ui, name, solidcraft_ui_egui::tr!("teams.folder_name"));
+                            if (ui_kit::button(ui, solidcraft_ui_egui::tr!("teams.create_folder"), ui_kit::Button::Normal).clicked() || enter)
+                                && !name.trim().is_empty()
+                            {
                                 act = Some(("mkdir", name.clone()));
                             }
                         });
@@ -1413,46 +1456,65 @@ mod web {
                     let entries = server.entries.borrow().clone();
                     let saving = server.save_as.borrow().is_some();
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        let empty = if server.listing.get() { "Reading the folder…" } else { "No folders or designs here yet." };
-                        ui_kit::name_list(ui, "server_files", &["Name", "Size", "Actions"], empty, |list| {
-                            for (name, path) in &folders {
-                                list.row(path, |row| {
-                                    row.name(&format!("{name}/"));
-                                    row.cell(|ui| ui.weak("Folder"));
-                                    row.cell(|ui| {
-                                        if ui_kit::button(ui, "Open", ui_kit::Button::Small).clicked() {
-                                            act = Some(("go", path.clone()));
-                                        }
+                        let empty = if server.listing.get() {
+                            solidcraft_ui_egui::tr!("teams.loading_folder")
+                        } else {
+                            solidcraft_ui_egui::tr!("teams.no_items")
+                        };
+                        ui_kit::name_list(
+                            ui,
+                            "server_files",
+                            &[
+                                solidcraft_ui_egui::tr!("teams.name"),
+                                solidcraft_ui_egui::tr!("teams.bytes"),
+                                solidcraft_ui_egui::tr!("teams.actions"),
+                            ],
+                            empty,
+                            |list| {
+                                for (name, path) in &folders {
+                                    list.row(path, |row| {
+                                        row.name(&format!("{name}/"));
+                                        row.cell(|ui| ui.weak(solidcraft_ui_egui::tr!("teams.folder")));
+                                        row.cell(|ui| {
+                                            if ui_kit::button(ui, solidcraft_ui_egui::tr!("ui.open"), ui_kit::Button::Small).clicked() {
+                                                act = Some(("go", path.clone()));
+                                            }
+                                        });
                                     });
-                                });
-                            }
-                            for e in &entries {
-                                list.row(&e.path, |row| {
-                                    row.name(&e.name);
-                                    row.cell(|ui| ui.label(format!("{:.1} KB", e.size as f64 / 1024.0)));
-                                    row.cell(|ui| {
-                                        // Saving: a click takes the file's name (to replace it).
-                                        let (label, what) = if saving { ("Use name", "pick_name") } else { ("Open", "open") };
-                                        if ui_kit::button(ui, label, ui_kit::Button::Small).clicked() {
-                                            act = Some((what, if saving { e.name.clone() } else { e.path.clone() }));
-                                        }
+                                }
+                                for e in &entries {
+                                    list.row(&e.path, |row| {
+                                        row.name(&e.name);
+                                        row.cell(|ui| ui.label(e.size.to_string()));
+                                        row.cell(|ui| {
+                                            // Saving: a click takes the file's name (to replace it).
+                                            let (label, what) = if saving {
+                                                (solidcraft_ui_egui::tr!("teams.use_name"), "pick_name")
+                                            } else {
+                                                (solidcraft_ui_egui::tr!("ui.open"), "open")
+                                            };
+                                            if ui_kit::button(ui, label, ui_kit::Button::Small).clicked() {
+                                                act = Some((what, if saving { e.name.clone() } else { e.path.clone() }));
+                                            }
+                                        });
                                     });
-                                });
-                            }
-                        });
+                                }
+                            },
+                        );
                     });
                     if let Some(save) = server.save_as.borrow_mut().as_mut() {
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Save as");
-                            if ui_kit::text_field(ui, &mut save.name, "Name").1 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(solidcraft_ui_egui::tr!("ui.save_as"));
+                            if ui_kit::text_field(ui, &mut save.name, solidcraft_ui_egui::tr!("teams.name")).1 {
                                 save.confirm = false;
                             }
                             let name = crate::server::design_name(&save.name);
                             let taken = entries.iter().any(|e| e.name.eq_ignore_ascii_case(&name));
                             // A question asked in another folder, or for another name, is not this one.
                             save.confirm &= taken;
-                            let label = if save.confirm { "Replace" } else { "Save here" };
+                            let label =
+                                if save.confirm { solidcraft_ui_egui::tr!("teams.replace") } else { solidcraft_ui_egui::tr!("teams.save_here") };
                             if ui_kit::button(ui, label, ui_kit::Button::Normal).clicked() {
                                 if taken && !save.confirm {
                                     save.confirm = true;
@@ -1838,6 +1900,7 @@ mod web {
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
+            self.preview.tick(&mut self.app, ui.ctx());
             self.restored();
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
@@ -1845,7 +1908,9 @@ mod web {
                     if self.launch.view_only {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(solidcraft_ui_egui::tr!("teams.read_only_view", name = &self.app.session.doc.name));
-                            ui.hyperlink_to(solidcraft_ui_egui::tr!("teams.back_to_teams"), "/teams");
+                            if !self.launch.link_mode {
+                                ui.hyperlink_to(solidcraft_ui_egui::tr!("teams.back_to_teams"), "/teams");
+                            }
                             if ui_kit::button(ui, solidcraft_ui_egui::tr!("cmd.view_fit"), ui_kit::Button::Normal).clicked() {
                                 let _ = self.app.run("view.fit", serde_json::json!({}));
                             }
@@ -1860,10 +1925,14 @@ mod web {
                     }
                 });
             }
+            let data_covers =
+                if self.launch.persists() && self.files.server.available() { self.data_panel.show(&mut self.app, ui, &self.files) } else { false };
             if self.launch.view_only {
                 self.app.read_only_ui(ui);
-            } else {
+                self.preview.pins(&self.app, ui);
+            } else if !data_covers {
                 self.app.ui(ui);
+                self.data_panel.pin_ui(&mut self.app, ui);
             }
             self.app.retain_view_pictures(frame.wgpu_render_state());
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
@@ -1907,7 +1976,10 @@ mod web {
 
     /// Render with WebGL2: asked for now (`?webgl`, remembered) or before (until `?webgpu`).
     fn webgl() -> bool {
-        let storage = crate::Launch::parse(&query()).persists().then(|| web_sys::window().and_then(|w| w.local_storage().ok().flatten())).flatten();
+        let storage = crate::Launch::for_location(&query(), &web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default())
+            .persists()
+            .then(|| web_sys::window().and_then(|w| w.local_storage().ok().flatten()))
+            .flatten();
         let q = query();
         if crate::query_flag(&q, "webgl") {
             if let Some(s) = &storage {
@@ -1966,7 +2038,7 @@ mod web {
         solidcraft_ui_egui::navigation_slots::install();
         wasm_bindgen_futures::spawn_local(async {
             let Some(window) = web_sys::window() else { return };
-            let launch = crate::Launch::parse(&query());
+            let launch = crate::Launch::for_location(&query(), &window.location().pathname().unwrap_or_default());
             if launch.persists() {
                 ask_before_unload(&window);
             }
@@ -2068,6 +2140,11 @@ mod web {
                             ..Default::default()
                         }};
                         services.browser_safari = crate::install::safari();
+                        if launch.view_only {
+                            services.install_app=None;
+                            #[cfg(feature="usage-stats")]
+                            {services.usage_http=None;}
+                        }
                         // Thumbnails of saves and start-page cards.
                         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2105,14 +2182,14 @@ mod web {
                         if let Some(rs) = &cc.wgpu_render_state {
                             install_viewport(&mut app, rs);
                         }
-                        if launch.open.is_none() && crate::query_flag(&query(), "sample") {
+                        if !launch.link_mode && launch.open.is_none() && launch.preview.is_none() && crate::query_flag(&query(), "sample") {
                             if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {
                                 app.set_status(format!("sample: {e}"), true);
                             }
                             app.session.doc_mut().name = "Sample Plate".into();
                             app.session.mark_saved();
                         }
-                        if launch.open.is_none() && !crate::query_flag(&query(), "sample") {
+                        if !launch.link_mode && launch.open.is_none() && launch.preview.is_none() && !crate::query_flag(&query(), "sample") {
                             // The empty design takes Units of new designs (#1205). The sample
                             // part is built in millimetres and is left that way.
                             solidcraft_ui_egui::prefs::apply_new_design(&mut app);
@@ -2128,11 +2205,14 @@ mod web {
                         let api = Api::install(sender, cc.egui_ctx.clone(), launch.view_only).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);
+                        let preview=crate::preview::BrowserPreview::start(launch.preview.as_deref(),&cc.egui_ctx);
                         let full_url = window.location().href().ok().and_then(|value| url::Url::parse(&value).ok()).map(|url| launch.full_app_url(url));
                         Ok(Box::new(Shell {
                             app,
                             launch,
                             linked,
+                            preview,
+                            data_panel: crate::teams::data::Bridge::default(),
                             full_url,
                             api,
                             form_check_worker,
@@ -2174,7 +2254,7 @@ mod web {
                 )
                 .await;
             if result.is_ok()
-                && crate::Launch::parse(&query()).persists()
+                && crate::Launch::for_location(&query(), &web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default()).persists()
                 && let Some(window) = web_sys::window()
             {
                 keep_when_hidden(&window, &runner);
@@ -2221,6 +2301,26 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn public_asset_launch_cannot_open_designs_enable_the_api_or_persist() {
+        let launch = Launch::for_location("?open=/api/v1/files/secret.sc&embed=editor&sample", "/s/_app/index.html");
+        assert!(launch.link_mode && launch.view_only && launch.embed);
+        assert!(launch.open.is_none());
+        assert!(!launch.editor && !launch.persists());
+    }
+    #[test]
+    fn mesh_preview_wins_over_design_open_and_never_persists() {
+        for query in [
+            "?preview=/api/v1/preview/part.sc&open=/api/v1/files/secret.sc&embed=editor",
+            "?view=/api/v1/files/secret.sc&preview=/api/v1/preview/part.sc",
+        ] {
+            let launch = Launch::parse(query);
+            assert!(launch.view_only && launch.embed && !launch.editor);
+            assert!(launch.open.is_none());
+            assert!(!launch.persists());
+            assert_eq!(launch.preview.as_deref(), Some("/api/v1/preview/part.sc"));
+        }
+    }
     #[test]
     fn view_mode_wins_over_edit_options_and_never_persists() {
         for query in ["?view=/api/v1/files/part.sc", "?open=other&view=/api/v1/files/part.sc&embed=editor", "?view=/api/v1/files/part.sc&open=other"]

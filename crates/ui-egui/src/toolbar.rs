@@ -1094,7 +1094,8 @@ pub fn save_all(app: &mut SolveApp) {
     crate::save_job::start_all(app);
 }
 
-pub(crate) fn save_as(app: &mut SolveApp) {
+/// Start the shared Save As flow, including the host's destination picker.
+pub fn save_as(app: &mut SolveApp) {
     // Drawing shows a drawing kept in a drawing file of its own: Save As writes that file anew.
     if crate::drawing_workspace::active(app)
         && let Some(id) = app.session.open_drawing

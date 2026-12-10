@@ -820,6 +820,15 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     }
     universal_panel_host_menus(&mut requested);
     plugin_slot_menus_and_ribbon(&mut requested);
+    let mut data = solidcraft_ui_egui::data_panel::State::default();
+    h.ctx
+        .run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))), ..Default::default() },
+            |ui| data.show(ui),
+        )
+        .textures_delta
+        .clear();
+    collect(&mut h, "Teams Data panel", &mut requested);
     icon_svg::audit::stop();
     let manifest = requested.iter().map(|(name, placeholder)| format!("{name}\t{placeholder}\n")).collect::<String>();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../look/icons/design/requested_icons.txt");

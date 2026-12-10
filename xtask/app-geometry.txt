@@ -1488,7 +1488,7 @@ crates/io/src/design.rs:encode_mesh triangles=3
 crates/io/src/design.rs:encode_preview triangles=2
 crates/io/src/design.rs:read_document_within triangles=1
 crates/io/src/design.rs:read_preview triangles=1
-crates/io/src/design.rs:validate_mesh hypot=2,triangles=3
+crates/io/src/design.rs:validate_mesh hypot=2,triangles=2
 crates/io/src/design/native_cache.rs:geometry_preview triangles=1
 crates/io/src/dxf.rs:Affine::insert components=2
 crates/io/src/dxf.rs:Affine::p components=2

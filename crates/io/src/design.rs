@@ -585,14 +585,17 @@ fn write_container(
     Ok(bytes)
 }
 
-fn validate_mesh(mesh: &MeshData) -> Result<()> {
+/// Validate decoded display data and return its vertex and triangle counts.
+/// This reads mesh arrays only; it never opens or evaluates a design.
+pub fn validate_mesh(mesh: &MeshData) -> Result<(usize, usize)> {
+    let triangle_indices = mesh.triangles.len();
     if !mesh.positions.len().is_multiple_of(3)
-        || !mesh.triangles.len().is_multiple_of(3)
+        || !triangle_indices.is_multiple_of(3)
         || mesh.positions.iter().any(|v| !v.is_finite() || v.abs() > 1e9)
         || mesh.triangles.iter().any(|&v| v as usize >= mesh.positions.len() / 3)
         || !mesh.fan_diagonals.len().is_multiple_of(2)
         || mesh.fan_diagonals.as_chunks::<2>().0.iter().any(|d| d.iter().any(|&v| v as usize >= mesh.positions.len() / 3))
-        || (!mesh.corner_normals.is_empty() && mesh.triangles.len().checked_mul(3) != Some(mesh.corner_normals.len()))
+        || (!mesh.corner_normals.is_empty() && triangle_indices.checked_mul(3) != Some(mesh.corner_normals.len()))
         || mesh.corner_normals.as_chunks::<3>().0.iter().any(|n| {
             let length = n[0].hypot(n[1]).hypot(n[2]);
             !length.is_finite() || length == 0.0
@@ -600,7 +603,7 @@ fn validate_mesh(mesh: &MeshData) -> Result<()> {
     {
         return Err(invalid("invalid mesh coordinates or indices"));
     }
-    Ok(())
+    Ok((mesh.positions.len() / 3, triangle_indices / 3))
 }
 
 /// Encoded blob length, or `None` when it would pass the mesh part limit or overflow.
@@ -681,7 +684,7 @@ fn decode_mesh(bytes: &[u8], mesh: &mut MeshData) -> Result<()> {
         .iter()
         .map(|&v| f64::from_le_bytes(v))
         .collect();
-    validate_mesh(mesh)
+    validate_mesh(mesh).map(|_| ())
 }
 
 /// A point cloud's points and colours: the magic, the point count and whether there are

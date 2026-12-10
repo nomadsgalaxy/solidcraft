@@ -277,7 +277,17 @@ self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (RETIRE || request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
   // A SolidCraft server's API (`solidcraft-cli serve`) is never the app's files: straight to it.
-  if (new URL(request.url).pathname.startsWith(`${PATH}api/`)) return;
+  const pathname = new URL(request.url).pathname;
+  if (pathname.startsWith(`${PATH}api/`) || pathname.startsWith(`${PATH}s/`)) return;
+  // Teams pages are rendered from current server data. Their assets also use the network,
+  // rather than inheriting an unrelated CAD tab's cached build.
+  if (request.mode === "navigate" && (pathname === `${PATH}teams` || pathname.startsWith(`${PATH}teams/`))) {
+    event.respondWith((async () => {
+      await started(event.resultingClientId, NETWORK).catch(() => {});
+      return fetch(request);
+    })());
+    return;
+  }
   const path = request.url.split(/[?#]/)[0];
   const start = request.mode === "navigate" && (path === url("") || path === url("index.html"));
   event.respondWith(start ? launchOrKept(event) : asset(event));

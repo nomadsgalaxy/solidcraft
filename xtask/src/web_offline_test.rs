@@ -1007,6 +1007,21 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     }
     step("online: build v1 starts and is kept for offline use, the app downloaded once", t);
 
+    if site.is_none() {
+        let t = Instant::now();
+        for route in ["teams/check.html", "s/check.html"] {
+            cdp.call("Page.navigate", json!({"url":format!("http://127.0.0.1:{}{PREFIX}{route}", server.port)}))?;
+            wait_for(
+                &mut cdp,
+                "({ready: document.documentElement?.dataset.serverReady})",
+                "server page and its script load under the CAD worker",
+                |s| s["ready"] == "yes",
+            )?;
+        }
+        launch(&mut cdp, "v1")?;
+        step("Teams and public share pages stay online under an installed CAD worker", t.elapsed());
+    }
+
     server.set(Mode::Refuse);
     step("offline: build v1 starts from the kept copy", launch(&mut cdp, "v1")?);
     if site.is_none() {
@@ -1361,6 +1376,16 @@ fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n<script type=\"module\">await WebAssembly.instantiateStreaming(fetch(\"app-{build}.wasm\"));</script>\n</body>\n</html>\n"
     );
     write("index.html", mark(&page, build)?)?;
+    for route in ["teams", "s"] {
+        std::fs::create_dir_all(dir.join(route)).map_err(|e| e.to_string())?;
+        let base = if route == "s" { format!("{PREFIX}s/") } else { PREFIX.to_string() };
+        write(
+            &format!("{route}/check.html"),
+            format!("<!DOCTYPE html><html><head><base href=\"{base}\"></head><body><script src=\"server-check.js\"></script></body></html>"),
+        )?;
+    }
+    write("server-check.js", "document.documentElement.dataset.serverReady = 'yes';".into())?;
+    write("s/server-check.js", "document.documentElement.dataset.serverReady = 'yes';".into())?;
     write(&format!("app-{build}.js"), format!("document.documentElement.dataset.started = \"{build}\";\n"))?;
     write("shared.js", format!("document.documentElement.dataset.shared = \"{build}\";\n"))?;
     // The app's wasm, which the page fetches itself (as Trunk's loader does) and keeps for the worker.

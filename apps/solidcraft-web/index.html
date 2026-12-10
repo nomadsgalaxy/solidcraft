@@ -59,7 +59,7 @@
   <div id="solidcraft_loading" role="status"><img src="loading-logo.svg" alt=""><span class="sr-only">Loading SolidCraft&hellip;</span></div>
   <script>
     // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
-    if ("serviceWorker" in navigator) {
+    if ("serviceWorker" in navigator && !location.pathname.startsWith("/s/")) {
       // A first visit keeps its own download of the app's wasm for the worker, which keeps what its
       // build's cache already holds (sw.js `keep()`), so the app isn't downloaded twice when the
       // browser's HTTP cache can't hold it. Only bytes with the SHA-256 that build.json lists go into

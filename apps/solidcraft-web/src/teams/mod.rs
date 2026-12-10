@@ -4,9 +4,12 @@
 use serde_json::{Value, json};
 
 mod appearance;
+mod collaboration;
 
 #[cfg(target_arch = "wasm32")]
-mod browser;
+pub(crate) mod browser;
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod data;
 #[cfg(target_arch = "wasm32")]
 pub use browser::start;
 
@@ -25,6 +28,9 @@ const ABILITIES: &[&str] = &[
     "share.read",
     "share.write",
     "shares.approve",
+    "comments.write",
+    "comments.manage",
+    "links.create",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +43,26 @@ pub struct Page {
 
 impl Page {
     pub fn parse(pathname: &str, query: &str) -> Self {
+        if let Some(token) = pathname.strip_prefix("/s/") {
+            let mut page = Self { area: "public".into(), path: token.trim_end_matches('/').into(), team: String::new(), user: String::new() };
+            for (key, value) in url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()) {
+                if key == "folder" {
+                    page.user = value.into_owned();
+                } else if key == "file" {
+                    page.user = value.into_owned();
+                    page.area = "public-file".into();
+                }
+            }
+            return page;
+        }
+        if let Some(path) = pathname.strip_prefix("/teams/view/") {
+            return Self {
+                area: "file".into(),
+                path: percent_encoding::percent_decode_str(path).decode_utf8_lossy().into_owned(),
+                team: String::new(),
+                user: String::new(),
+            };
+        }
         let area = pathname.trim_end_matches('/').strip_prefix("/teams").unwrap_or("").trim_matches('/').to_string();
         let mut page = Self { area, team: String::new(), path: String::new(), user: String::new() };
         for (key, value) in url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()) {
@@ -58,7 +84,9 @@ impl Page {
             "folder" => format!("/folder/{}", path_url(&self.path)),
             "file" | "item" => format!("/item/{}", path_url(&self.path)),
             "shares" => format!("/teams/{team}/shares"),
-            "activity" => format!("/teams/{team}/activity"),
+            "activity" => format!("/activity?team={team}"),
+            "notifications" => "/notifications".into(),
+            "public" | "public-file" => format!("/s/{}/info", segment(&self.path)),
             "approvals" => "/shares/pending".into(),
             "tokens" => "/tokens".into(),
             "trash" => "/trash".into(),
@@ -131,6 +159,9 @@ fn ability(me: &Value, team: &Value, name: &str) -> bool {
     rows(&team["abilities"][role]).iter().any(|a| a.as_str() == Some(name))
 }
 fn team_role(me: &Value, team: &Value) -> String {
+    if team["guest"].as_bool() == Some(true) && !text(&team["project"], "role").is_empty() {
+        return role_label(text(&team["project"], "role")).into();
+    }
     let role = text(team, "role");
     if !role.is_empty() {
         role_label(role).into()
@@ -260,6 +291,9 @@ fn details(value: &Value) -> String {
 
 pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
     solidcraft_ui_egui::i18n::install();
+    if page.area.starts_with("public") {
+        return collaboration::public_page(page, data);
+    }
     let admin = has_role(me, "admin");
     let users = admin || has_role(me, "user-manager");
     let audit = admin || has_role(me, "auditor");
@@ -268,6 +302,7 @@ pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
         + link(solidcraft_ui_egui::tr!("teams.tokens"), "tokens", "", "").as_str()
         + link(solidcraft_ui_egui::tr!("teams.trash"), "trash", "", "").as_str()
         + link(solidcraft_ui_egui::tr!("teams.share_approvals"), "approvals", "", "").as_str();
+    nav += &link(solidcraft_ui_egui::tr!("teams.notifications"), "notifications", "", "");
     let mut admin_nav = String::new();
     if users {
         admin_nav += &link(solidcraft_ui_egui::tr!("teams.users"), "admin/users", "", "");
@@ -290,8 +325,12 @@ pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
     }
     nav = nav.replace(&format!("href=\"/teams/{}?", page.area), &format!("aria-current=\"page\" href=\"/teams/{}?", page.area));
     let body = content(page, me, data, team);
+    let notification_icon =
+        include_str!("../../../../crates/look/icons/design/svg/flat/teams_notifications.svg").replacen("<svg ", "<svg aria-hidden=\"true\" ", 1);
+    let unread = me["notifications"]["unread"].as_u64().unwrap_or(0);
+    let notification_label = escape(solidcraft_ui_egui::tr!("teams.notifications"));
     format!(
-        "<a class=\"skip\" href=\"#page-title\">{translated_0}</a><header class=\"topbar\"><a class=\"brand\" href=\"/teams\">{translated_1}<span>{translated_2}</span></a><details class=\"account-menu\"><summary>{}</summary><nav aria-label=\"{account_label}\">{admin_nav}</nav></details><a href=\"/\">{translated_3}</a></header><div class=\"layout\"><nav aria-label=\"{translated_4}\">{nav}</nav><main><div id=\"message\" role=\"status\" aria-live=\"polite\"></div>{body}</main></div>",
+        "<a class=\"skip\" href=\"#page-title\">{translated_0}</a><header class=\"topbar\"><a class=\"brand\" href=\"/teams\">{translated_1}<span>{translated_2}</span></a><a class=\"notification-bell\" href=\"/teams/notifications\" aria-label=\"{notification_label} ({unread})\">{notification_icon}<span>{unread}</span></a><details class=\"account-menu\"><summary>{}</summary><nav aria-label=\"{account_label}\">{admin_nav}</nav></details><a href=\"/\">{translated_3}</a></header><div class=\"layout\"><nav aria-label=\"{translated_4}\">{nav}</nav><main><div id=\"message\" role=\"status\" aria-live=\"polite\"></div>{body}</main></div>",
         escape(caption(me)),
         account_label = escape(solidcraft_ui_egui::tr!("teams.account")),
         translated_4 = escape(solidcraft_ui_egui::tr!("teams.main_navigation")),
@@ -323,7 +362,18 @@ fn team_nav(page: &Page) -> String {
 fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
     let admin = has_role(me, "admin");
     let team_api = format!("/teams/{}", segment(&p.team));
-    let mut out = if p.team.is_empty() { String::new() } else { team_nav(p) };
+    let mut out = if p.team.is_empty() || team["guest"].as_bool() == Some(true) { String::new() } else { team_nav(p) };
+    if team["guest"].as_bool() == Some(true) {
+        out += &format!("<p class=\"hint\">{}</p>", escape(solidcraft_ui_egui::tr!("teams.guest_project")));
+        if p.area == "team" {
+            out.push_str(&heading(caption(team), solidcraft_ui_egui::tr!("teams.guest_project")));
+            out.push_str(&link(caption(&team["project"]), "folder", &p.team, &format!("teams/{}/{}", p.team, text(&team["project"], "id"))));
+            return out;
+        }
+        if matches!(p.area.as_str(), "members" | "permissions" | "shares" | "settings") {
+            return out;
+        }
+    }
     match p.area.as_str() {
         "" | "admin/teams" => {
             out += &heading(solidcraft_ui_egui::tr!("teams.teams"), solidcraft_ui_egui::tr!("teams.your_teams_and_the_work_shared_with_you"));
@@ -331,7 +381,17 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                 &[solidcraft_ui_egui::tr!("teams.team"), solidcraft_ui_egui::tr!("teams.your_role"), solidcraft_ui_egui::tr!("teams.members")],
                 rows(data)
                     .iter()
-                    .map(|t| vec![link(caption(t), "team", text(t, "id"), ""), badge(&team_role(me, t)), escape(&t["members"].to_string())])
+                    .map(|t| {
+                        vec![
+                            link(caption(t), "team", text(t, "id"), ""),
+                            badge(&team_role(me, t)),
+                            if t["guest"].as_bool() == Some(true) {
+                                escape(solidcraft_ui_egui::tr!("teams.guest_project"))
+                            } else {
+                                escape(&t["members"].to_string())
+                            },
+                        ]
+                    })
                     .collect(),
             );
             if p.area.is_empty() && !rows(&me["shared"]).is_empty() {
@@ -452,11 +512,8 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                     ))
                 );
             }
-            let can = if project.is_some() {
-                ability(me, team, "projects.manage")
-            } else {
-                ability(me, team, "members.manage") || has_role(me, "user-manager")
-            };
+            let can = if project.is_some() { ability(me, team, "projects.manage") } else { ability(me, team, "members.manage") };
+            let can_remove = can || (project.is_none() && has_role(me, "user-manager"));
             let memberships = project.map(|p| &p["members"]).unwrap_or(&data["members"]);
             let members = memberships
                 .as_object()
@@ -475,6 +532,8 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                                         escape(solidcraft_ui_egui::tr!("teams.edit_role")),
                                         remove = member_remove(&team_api, project_id, memberships, id)
                                     )
+                                } else if can_remove {
+                                    member_remove(&team_api, project_id, memberships, id)
                                 } else {
                                     String::new()
                                 },
@@ -483,6 +542,9 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                         .collect()
                 })
                 .unwrap_or_default();
+            if data["effective_members"].is_array() {
+                out += &collaboration::effective_members(&data["effective_members"]);
+            }
             out += &table(
                 &[solidcraft_ui_egui::tr!("teams.person"), solidcraft_ui_egui::tr!("teams.direct_role"), solidcraft_ui_egui::tr!("teams.actions")],
                 members,
@@ -581,12 +643,16 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
             }
         }
         "shares" | "approvals" => out += &shares(p, me, data, team),
+        "notifications" => {
+            out += &heading(solidcraft_ui_egui::tr!("teams.notifications"), solidcraft_ui_egui::tr!("teams.notifications_help"));
+            out += &collaboration::activity(data, true);
+        }
         "activity" => {
             out += &heading(
                 solidcraft_ui_egui::tr!("teams.team_activity"),
                 solidcraft_ui_egui::tr!("teams.changes_to_this_team_s_files_members_projects_and_shares"),
             );
-            out += &audit_table(data);
+            out += &collaboration::activity(data, false);
         }
         "tokens" => {
             out += &heading(
@@ -843,9 +909,16 @@ fn ability_matrix(data: &Value, endpoint: &str, editable: bool) -> String {
             "share.write" => solidcraft_ui_egui::tr!("teams.share_editing_access"),
             "shares.approve" => solidcraft_ui_egui::tr!("teams.approve_and_revoke_shares"),
             "trash.purge" => solidcraft_ui_egui::tr!("teams.permanently_delete_trash"),
+            "comments.write" => solidcraft_ui_egui::tr!("teams.comment_permission"),
+            "comments.manage" => solidcraft_ui_egui::tr!("teams.manage_comments"),
+            "links.create" => solidcraft_ui_egui::tr!("teams.create_link"),
             _ => ability,
         };
-        let label = catalog.iter().find(|a| text(a, "name") == *ability).map(|a| text(a, "meaning")).filter(|s| !s.is_empty()).unwrap_or(label);
+        let label = if matches!(*ability, "comments.write" | "comments.manage" | "links.create") {
+            label
+        } else {
+            catalog.iter().find(|a| text(a, "name") == *ability).map(|a| text(a, "meaning")).filter(|s| !s.is_empty()).unwrap_or(label)
+        };
         let mut row = vec![escape(label)];
         for role in ROLES {
             let role_team = json!({"role":role,"abilities":data["abilities"]});
@@ -903,7 +976,7 @@ fn visible_file(path: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("f3d") || ext.eq_ignore_ascii_case("f3z"))
 }
 
-fn files(p: &Page, me: &Value, data: &Value, _team: &Value) -> String {
+fn files(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
     let path = &p.path;
     if p.area == "file" && !visible_file(path) {
         return heading(
@@ -915,7 +988,10 @@ fn files(p: &Page, me: &Value, data: &Value, _team: &Value) -> String {
     let can = |name: &str, fallback: bool| if item.is_object() { item["can"][name].as_bool().unwrap_or(false) } else { fallback };
     let writable = can("edit", has_role(me, "admin") || reaches(me, "write", path));
     let mut out = heading(if p.area == "file" { path.rsplit('/').next().unwrap_or(path) } else { solidcraft_ui_egui::tr!("teams.files") }, path);
-    out += &format!("<p>{}</p>", link(solidcraft_ui_egui::tr!("teams.parent_folder"), "folder", &p.team, &crate::server::parent(path)));
+    let guest_root = team["guest"].as_bool() == Some(true) && *path == format!("teams/{}/{}", p.team, text(&team["project"], "id"));
+    if !guest_root {
+        out += &format!("<p>{}</p>", link(solidcraft_ui_egui::tr!("teams.parent_folder"), "folder", &p.team, &crate::server::parent(path)));
+    }
     if p.area == "folder" {
         out += &format!("<p>{}</p>", link(solidcraft_ui_egui::tr!("teams.trash"), "trash", "", ""));
     }
@@ -925,7 +1001,7 @@ fn files(p: &Page, me: &Value, data: &Value, _team: &Value) -> String {
         }
         let entry = rows(&data["files"]).iter().find(|f| text(f, "path") == path);
         let etag = item.get("etag").and_then(Value::as_str).or_else(|| entry.map(|e| text(e, "etag"))).unwrap_or("");
-        if can("view", true) {
+        if can("view", true) && !solidcraft_engine::io::is_design_path(path) {
             out += &format!(
                 "<div class=\"file-preview\"><img src=\"/api/v1/thumbnail/{}\" alt=\"{thumbnail_alt}\"><p>{}</p></div>",
                 path_url(path),
@@ -939,22 +1015,15 @@ fn files(p: &Page, me: &Value, data: &Value, _team: &Value) -> String {
                 path_url(path),
                 translated_0 = escape(solidcraft_ui_egui::tr!("teams.download_original"))
             );
-            if solidcraft_engine::io::is_design_path(path) {
-                let query =
-                    url::form_urlencoded::Serializer::new(String::new()).append_pair("view", &format!("/api/v1/files/{}", path_url(path))).finish();
-                out += &format!(
-                    "<p><a class=\"button\" href=\"/?{}\">{translated_0}</a></p>",
-                    escape(&query),
-                    translated_0 = escape(solidcraft_ui_egui::tr!("teams.view_design"))
-                );
-            }
-        } else {
+        }
+        if can("view", false) && solidcraft_engine::io::is_design_path(path) {
             out += &format!(
-                "<p>{translated_0}</p>",
-                translated_0 = escape(solidcraft_ui_egui::tr!(
-                    "teams.this_item_has_preview_access_only_full_design_viewing_is_not_available_for_this_access_level_yet"
-                ))
+                "<div class=\"file-collaboration\"><div class=\"viewer-main\">{}</div>{}</div>",
+                collaboration::viewer_frame(&format!("/api/v1/preview/{}", path_url(path))),
+                collaboration::comments(p, data, me)
             );
+        } else {
+            out += &collaboration::comments(p, data, me);
         }
         if can("move", writable) {
             out += &form(
@@ -1061,6 +1130,8 @@ fn files(p: &Page, me: &Value, data: &Value, _team: &Value) -> String {
             );
         }
         out += &item_share(p, item);
+        out += &collaboration::link_form(p, item);
+        out += &collaboration::links(&item["links"], item, me, team);
     }
     out
 }
@@ -1118,7 +1189,8 @@ fn shares(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
             .iter()
             .map(|s| {
                 let team_id = if queue { text(s, "team") } else { &p.team };
-                let api = format!("/teams/{}/shares/{}", segment(team_id), segment(text(s, "id")));
+                let is_link = text(s, "kind") == "link";
+                let api = format!("/teams/{}/{}/{}", segment(team_id), if is_link { "links" } else { "shares" }, segment(text(s, "id")));
                 let approve = queue || ability(me, team, "shares.approve");
                 let mut actions = String::new();
                 if approve && text(s, "state") == "pending" {
@@ -1141,8 +1213,8 @@ fn shares(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                 }
                 vec![
                     escape(text(s, "path")),
-                    escape(text(s, "to")),
-                    badge(text(s, "can")),
+                    escape(if is_link { solidcraft_ui_egui::tr!("teams.share_link") } else { text(s, "to") }),
+                    badge(if is_link { if text(s, "mode") == "download" { "read" } else { "view" } } else { text(s, "can") }),
                     escape(text(s, "by")),
                     escape(&format!("{} / {}", when(&s["time"]), when(&s["expires"]))),
                     badge(text(s, "state")),
@@ -1359,9 +1431,9 @@ fn role_label(role: &str) -> &str {
     }
 }
 
-fn grantable_team_roles(admin: bool, user_manager: bool, team: &Value, catalog: &Value) -> Vec<String> {
+fn grantable_team_roles(admin: bool, _user_manager: bool, team: &Value, catalog: &Value) -> Vec<String> {
     let manages = rows(&team["effective_abilities"]).iter().any(|a| a == "members.manage");
-    if !admin && !user_manager && !manages {
+    if !admin && !manages {
         return Vec::new();
     }
     ROLES

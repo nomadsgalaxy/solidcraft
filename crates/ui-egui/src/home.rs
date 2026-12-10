@@ -274,7 +274,7 @@ fn cached(key: &str) -> Option<PreviewImage> {
 
 const MAX_PICTURE_BYTES: usize = 512 * 1024;
 
-fn decode_thumbnail(bytes: Vec<u8>) -> Option<PreviewImage> {
+pub(crate) fn decode_thumbnail(bytes: Vec<u8>) -> Option<PreviewImage> {
     if bytes.len() > MAX_PICTURE_BYTES {
         return None;
     }

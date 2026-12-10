@@ -9,6 +9,8 @@ use web_sys::{Element, HtmlFormElement, HtmlInputElement, HtmlSelectElement, Htm
 
 use super::{Page, escape, form_value, path_url, render, segment};
 
+thread_local! { static LINK_PASSWORD: RefCell<String> = const { RefCell::new(String::new()) }; }
+
 const MAX_JSON: usize = 16 * 1024 * 1024;
 const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
 
@@ -38,7 +40,10 @@ fn document() -> Option<web_sys::Document> {
 pub fn start() -> bool {
     let Some(window) = web_sys::window() else { return false };
     let path = window.location().pathname().unwrap_or_default();
-    if path != "/teams" && !path.starts_with("/teams/") {
+    if path.starts_with("/s/_app/") {
+        return false;
+    }
+    if path != "/teams" && !path.starts_with("/teams/") && !path.starts_with("/s/") {
         return false;
     }
     let Some(doc) = window.document() else { return true };
@@ -73,6 +78,7 @@ pub fn start() -> bool {
         confirmation: Rc::new(RefCell::new(None)),
     };
     app.listen();
+    app.viewer_messages();
     spawn_local(async move {
         if let Err(e) = app.load().await {
             app.failure(&e);
@@ -90,13 +96,41 @@ impl App {
         }
     }
     fn failure(&self, error: &str) {
+        if self.page.area.starts_with("public") && document().and_then(|d| d.get_element_by_id("message")).is_none() {
+            self.root.set_inner_html(&format!(
+                "<main><h1>{}</h1><div id=\"message\" role=\"alert\"></div><p><a href=\"/s/{}\">{}</a></p></main>",
+                escape(solidcraft_ui_egui::tr!("teams.shared_design")),
+                segment(&self.page.path),
+                escape(solidcraft_ui_egui::tr!("teams.try_again"))
+            ));
+        }
         if document().and_then(|d| d.get_element_by_id("message")).is_none() {
             self.root.set_inner_html(&format!("<main><h1>{translated_0}</h1><div id=\"message\" role=\"alert\"></div><p><a href=\"/teams\">{translated_1}</a> · <a href=\"/oauth2/sign_in?rd=%2Fteams\">{translated_2}</a></p></main>", translated_2 = escape(solidcraft_ui_egui::tr!("teams.sign_in")), translated_1 = escape(solidcraft_ui_egui::tr!("teams.try_again")), translated_0 = escape(solidcraft_ui_egui::tr!("teams.solidcraft_teams"))));
         }
         self.message(error, true);
     }
     async fn load(&self) -> Result<(), String> {
-        let me = request("GET", "/me", None, None).await?;
+        if self.page.area.starts_with("public") {
+            let data = match request("GET", &self.page.endpoint(), None, None).await {
+                Ok(value) => value,
+                Err(error) if error == "password" => {
+                    serde_json::json!({"password_required":true,"invalid_password":LINK_PASSWORD.with(|p|!p.borrow().is_empty())})
+                }
+                Err(error) => return Err(error),
+            };
+            let mut data = data;
+            if super::text(&data, "kind") == "folder" && self.page.area != "public-file" {
+                let listing =
+                    request("GET", &format!("/s/{}/folder?path={}", segment(&self.page.path), segment(&self.page.user)), None, None).await?;
+                set_field(&mut data, "listing", listing)?;
+            }
+            self.root.set_inner_html(&render(&self.page, &Value::Null, &data, &Value::Null));
+            return Ok(());
+        }
+        let mut me = request("GET", "/me", None, None).await?;
+        if let Ok(notifications) = request("GET", "/notifications", None, None).await {
+            set_field(&mut me, "notifications", notifications)?;
+        }
         self.version.set(me["version"].as_u64());
         let endpoint = self.page.endpoint();
         let mut data = request("GET", &endpoint, None, None).await?;
@@ -122,7 +156,8 @@ impl App {
             if item["can"]["delete"].as_bool() == Some(true) {
                 set_field(&mut item, "etag", serde_json::json!(file_etag(&self.page.path).await?))?;
             }
-            data = serde_json::json!({"item":item});
+            let comments = request("GET", &format!("/comments/{}", path_url(&self.page.path)), None, None).await?;
+            data = serde_json::json!({"item":item,"comments":comments});
         } else if self.page.area == "folder" && !self.page.path.is_empty() {
             let item = request("GET", &format!("/item/{}", path_url(&self.page.path)), None, None).await?;
             if !item.is_object() {
@@ -136,6 +171,22 @@ impl App {
         } else if matches!(self.page.area.as_str(), "settings" | "permissions" | "members") {
             let catalog = request("GET", "/abilities", None, None).await?;
             set_field(&mut data, "ability_catalog", catalog)?;
+            if self.page.area == "members" && data["guest"].as_bool() != Some(true) {
+                let project = self
+                    .page
+                    .path
+                    .strip_prefix(&format!("teams/{}/", self.page.team))
+                    .and_then(|p| p.split('/').next())
+                    .filter(|id| data["projects"].get(*id).is_some())
+                    .unwrap_or("");
+                let endpoint = format!(
+                    "/teams/{}/members/effective{}",
+                    segment(&self.page.team),
+                    if project.is_empty() { String::new() } else { format!("?project={}", segment(project)) }
+                );
+                let members = request("GET", &endpoint, None, None).await?;
+                set_field(&mut data, "effective_members", members)?;
+            }
         }
         if self.page.area == "admin/user" || self.page.area == "admin/users" {
             let teams = request("GET", "/teams", None, None).await?;
@@ -163,6 +214,62 @@ impl App {
         }
         Ok(())
     }
+    fn send_pin(&self, point: Value) {
+        if let Some(frame) = self
+            .root
+            .query_selector("iframe.mesh-viewer")
+            .ok()
+            .flatten()
+            .and_then(|e| e.dyn_into::<web_sys::HtmlIFrameElement>().ok())
+            .and_then(|f| f.content_window())
+            && let Some(origin) = web_sys::window().and_then(|w| w.location().origin().ok())
+        {
+            let _ = frame.post_message(&JsValue::from_str(&serde_json::json!({"type":"solidcraft.pin","point":point}).to_string()), &origin);
+        }
+    }
+    fn viewer_messages(&self) {
+        let app = self.clone();
+        let handler = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
+            let Some(w) = web_sys::window() else { return };
+            let Ok(origin) = w.location().origin() else { return };
+            if event.origin() != origin {
+                return;
+            }
+            let Some(frame) = app
+                .root
+                .query_selector("iframe.mesh-viewer")
+                .ok()
+                .flatten()
+                .and_then(|e| e.dyn_into::<web_sys::HtmlIFrameElement>().ok())
+                .and_then(|f| f.content_window())
+            else {
+                return;
+            };
+            if !event.source().is_some_and(|s| js_sys::Object::is(s.as_ref(), frame.as_ref())) {
+                return;
+            }
+            let Some(value) = event.data().as_string().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return };
+            if value["type"] == "solidcraft.preview.ready" && app.page.area.starts_with("public") {
+                let password = LINK_PASSWORD.with(|p| p.borrow().clone());
+                let _ = frame
+                    .post_message(&JsValue::from_str(&serde_json::json!({"type":"solidcraft.preview","password":password}).to_string()), &origin);
+            }
+            if value["type"] == "solidcraft.pin"
+                && let Some(point) = super::collaboration::pin(&value["point"])
+            {
+                if let Some(input) = app.root.query_selector("input[name=_pin]").ok().flatten().and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                    input.set_value(&serde_json::json!(point).to_string());
+                }
+                if let Some(label) = document().and_then(|d| d.get_element_by_id("comment-pin")) {
+                    label.set_text_content(Some(&format!("{:.2}, {:.2}, {:.2} mm", point[0], point[1], point[2])));
+                }
+            }
+        });
+        if let Some(w) = web_sys::window() {
+            let _ = w.add_event_listener_with_callback("message", handler.as_ref().unchecked_ref());
+        }
+        handler.forget();
+    }
     fn listen(&self) {
         let app = self.clone();
         let submit = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
@@ -181,6 +288,77 @@ impl App {
         let app = self.clone();
         let click = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
             let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
+            if target.closest("[data-copy-link]").ok().flatten().is_some() {
+                if let Some(input) =
+                    document().and_then(|d| d.get_element_by_id("created-link-url")).and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+                {
+                    input.select();
+                    let app = app.clone();
+                    let url = input.value();
+                    spawn_local(async move {
+                        if let Some(w) = web_sys::window()
+                            && JsFuture::from(w.navigator().clipboard().write_text(&url)).await.is_err()
+                        {
+                            app.failure(solidcraft_ui_egui::tr!("teams.share_link"));
+                        }
+                    });
+                }
+                return;
+            }
+            if let Some(pin) = target.closest("[data-focus-pin]").ok().flatten() {
+                let point = pin.get_attribute("data-focus-pin").and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                if let Some(point) = point {
+                    app.send_pin(point);
+                }
+                return;
+            }
+            if target.closest("[data-clear-pin]").ok().flatten().is_some() {
+                if let Some(input) = app.root.query_selector("input[name=_pin]").ok().flatten().and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                    input.set_value("");
+                }
+                if let Some(label) = document().and_then(|d| d.get_element_by_id("comment-pin")) {
+                    label.set_text_content(None);
+                }
+                app.send_pin(Value::Null);
+                return;
+            }
+            if let Some(link) = target.closest("[data-public-path]").ok().flatten() {
+                event.prevent_default();
+                let app = app.clone();
+                let path = link.get_attribute("data-public-path").unwrap_or_default();
+                let kind = link.get_attribute("data-public-kind").unwrap_or_default();
+                spawn_local(async move {
+                    let result = async {
+                        let mut page = app.page.clone();
+                        page.user = path;
+                        page.area = if kind == "file" { "public-file".into() } else { "public".into() };
+                        let mut data = request("GET", &app.page.endpoint(), None, None).await?;
+                        if kind != "file" {
+                            let listing =
+                                request("GET", &format!("/s/{}/folder?path={}", segment(&page.path), segment(&page.user)), None, None).await?;
+                            set_field(&mut data, "listing", listing)?;
+                        }
+                        app.root.set_inner_html(&render(&page, &Value::Null, &data, &Value::Null));
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    if let Err(e) = result {
+                        app.failure(&e);
+                    }
+                });
+                return;
+            }
+            if let Some(button) = target.closest("[data-link-download]").ok().flatten() {
+                let app = app.clone();
+                let endpoint = button.get_attribute("data-link-download").unwrap_or_default();
+                let name = button.get_attribute("data-link-name").unwrap_or_else(|| "design.sc".into());
+                spawn_local(async move {
+                    if let Err(e) = public_download(&endpoint, &name).await {
+                        app.failure(&e);
+                    }
+                });
+                return;
+            }
             if target.closest("[data-cancel-confirm]").ok().flatten().is_some() {
                 app.cancel_confirmation();
                 return;
@@ -547,6 +725,12 @@ impl App {
         let value = |key: &str| fields.iter().find(|(n, _, _)| n == key).map(|(_, v, _)| v.clone()).unwrap_or_default();
         let method = form.get_attribute("data-method").unwrap_or_default();
         let mut endpoint = form.get_attribute("data-endpoint").unwrap_or_default();
+        if (self.page.area.starts_with("public") || (method == "POST" && endpoint.ends_with("/links")))
+            && !value("password").is_empty()
+            && !solidcraft_ui_egui::data_panel::link_password_valid(&value("password"))
+        {
+            return Err(solidcraft_ui_egui::tr!("teams.link_password_length").into());
+        }
         endpoint = endpoint.replace("{user}", &segment(&value("_user")));
         if endpoint.contains("{folder}") {
             let folder = value("_folder");
@@ -559,7 +743,44 @@ impl App {
             let home = if value("_home") == "transfer" { format!("transfer:{}", value("_transfer")) } else { value("_home") };
             endpoint += &format!("?home={}", segment(&home));
         }
+        if self.page.area.starts_with("public") {
+            LINK_PASSWORD.with(|p| *p.borrow_mut() = value("password"));
+            self.load().await?;
+            return Ok(());
+        }
         let mut body = form_value(&fields)?;
+        if endpoint.ends_with("/links") && method == "POST" {
+            set_field(&mut body, "mode", serde_json::json!(if value("_download") == "true" { "download" } else { "view" }))?;
+            if value("password").is_empty() {
+                if let Some(b) = body.as_object_mut() {
+                    b.remove("password");
+                }
+            }
+            if !value("_expires").is_empty() {
+                let seconds = js_sys::Date::new(&JsValue::from_str(&value("_expires"))).get_time() / 1000.0;
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(solidcraft_ui_egui::tr!("teams.link_expiry").into());
+                }
+                set_field(&mut body, "expires", serde_json::json!(seconds as u64))?;
+            }
+        }
+        if endpoint.starts_with("/comments/") && ["_pin_x", "_pin_y", "_pin_z"].iter().any(|k| !value(k).is_empty()) {
+            let p = [value("_pin_x"), value("_pin_y"), value("_pin_z")].map(|v| v.parse::<f64>());
+            let [Ok(x), Ok(y), Ok(z)] = p else {
+                return Err(solidcraft_ui_egui::tr!("teams.pin_coordinates").into());
+            };
+            let point = serde_json::json!([x, y, z]);
+            if super::collaboration::pin(&point).is_none() {
+                return Err(solidcraft_ui_egui::tr!("teams.pin_coordinates").into());
+            }
+            set_field(&mut body, "pin", serde_json::json!({"point":point}))?;
+        } else if endpoint.starts_with("/comments/") && !value("_pin").is_empty() {
+            let point: Value = serde_json::from_str(&value("_pin")).map_err(|_| solidcraft_ui_egui::tr!("teams.pin_help"))?;
+            if super::collaboration::pin(&point).is_none() {
+                return Err(solidcraft_ui_egui::tr!("teams.pin_help").into());
+            }
+            set_field(&mut body, "pin", serde_json::json!({"point":point}))?;
+        }
         if let Some(groups) = form.get_attribute("data-group-roles") {
             let mut groups: Value = serde_json::from_str(&groups).map_err(|_| solidcraft_ui_egui::tr!("teams.expected_an_object_for_form_values"))?;
             let group = value("_group");
@@ -600,6 +821,23 @@ impl App {
         }
         let version = form.get_attribute("data-version").and_then(|v| v.parse::<u64>().ok()).or(self.version.get());
         let response = request(&method, &endpoint, Some(&body), version).await?;
+        if endpoint.ends_with("/links") && method == "POST" {
+            if let Some(el) = document().and_then(|d| d.get_element_by_id("created-link")) {
+                let url = super::text(&response, "url");
+                if !url.starts_with("/s/") {
+                    return Err(solidcraft_ui_egui::tr!("teams.request_refused").into());
+                }
+                let origin = web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?.location().origin().map_err(js_error)?;
+                let absolute = format!("{origin}{url}");
+                self.message("", false);
+                el.set_inner_html(&format!(
+                    "<p>{}</p><label>{}<input readonly value=\"{}\" id=\"created-link-url\"></label><button type=\"button\" data-copy-link>{}</button><a href=\"{}\">{}</a>",
+                    escape(solidcraft_ui_egui::tr!("teams.copy_link_now")),
+                    escape(solidcraft_ui_egui::tr!("teams.share_link")),escape(&absolute),escape(solidcraft_ui_egui::tr!("ui.copy")),escape(url),escape(solidcraft_ui_egui::tr!("ui.open"))
+                ));
+            }
+            return Ok(());
+        }
         if endpoint == "/tokens" && method == "POST" {
             self.show_result(&response, solidcraft_ui_egui::tr!("teams.created_copy_the_token_before_leaving_this_page"));
             return Ok(());
@@ -625,9 +863,23 @@ impl App {
             }
             return navigate(&format!("/teams/{}?{}", if self.page.area == "file" { "file" } else { "folder" }, query.finish()));
         }
-        self.load().await?;
+        self.reload_after(&endpoint).await?;
         self.show_result(&response, solidcraft_ui_egui::tr!("teams.saved"));
         Ok(())
+    }
+    async fn reload_after(&self, endpoint: &str) -> Result<(), String> {
+        if self.page.area == "file"
+            && endpoint.starts_with("/comments/")
+            && let Some(panel) = self.root.query_selector("section.comments").map_err(js_error)?
+        {
+            // Keep the live viewer and camera while refreshing the thread and its permissions.
+            let me = request("GET", "/me", None, None).await?;
+            let item = request("GET", &format!("/item/{}", path_url(&self.page.path)), None, None).await?;
+            let comments = request("GET", &format!("/comments/{}", path_url(&self.page.path)), None, None).await?;
+            panel.set_outer_html(&super::collaboration::comments(&self.page, &serde_json::json!({"item":item,"comments":comments}), &me));
+            return Ok(());
+        }
+        self.load().await
     }
     fn show_result(&self, result: &Value, success: &str) {
         if let Some(secret) = result.get("token").and_then(Value::as_str).or_else(|| result.get("secret").and_then(Value::as_str)) {
@@ -725,7 +977,7 @@ impl App {
                     self.failure(&error);
                 }
             }
-            Ok(value) => match self.load().await {
+            Ok(value) => match self.reload_after(&endpoint).await {
                 Ok(()) => self.show_result(&value, solidcraft_ui_egui::tr!("teams.done")),
                 Err(e) => self.failure(&e),
             },
@@ -836,9 +1088,9 @@ async fn file_etag(path: &str) -> Result<String, String> {
         .ok_or_else(|| solidcraft_ui_egui::tr!("teams.the_server_did_not_send_the_file_version_reload_before_deleting").into())
 }
 
-async fn request(method: &str, endpoint: &str, body: Option<&Value>, version: Option<u64>) -> Result<Value, String> {
+pub(crate) async fn request(method: &str, endpoint: &str, body: Option<&Value>, version: Option<u64>) -> Result<Value, String> {
     if !endpoint.starts_with('/') || endpoint.starts_with("//") {
-        return Err("Invalid API path".into());
+        return Err(solidcraft_ui_egui::tr!("teams.request_refused").into());
     }
     let directory = endpoint.starts_with("/teams") || endpoint.starts_with("/admin/users") || matches!(endpoint, "/admin/settings" | "/admin/grants");
     let etag = version.filter(|_| directory).map(|v| format!("\"{v}\""));
@@ -848,11 +1100,14 @@ async fn request(method: &str, endpoint: &str, body: Option<&Value>, version: Op
 async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, etag: Option<&str>) -> Result<Value, String> {
     let init = web_sys::RequestInit::new();
     init.set_method(method);
-    init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+    init.set_credentials(if endpoint.starts_with("/s/") { web_sys::RequestCredentials::Omit } else { web_sys::RequestCredentials::SameOrigin });
     init.set_redirect(web_sys::RequestRedirect::Error);
     init.set_cache(web_sys::RequestCache::NoStore);
     let headers = web_sys::Headers::new().map_err(js_error)?;
     headers.set("Accept", "application/json").map_err(js_error)?;
+    if endpoint.starts_with("/s/") {
+        LINK_PASSWORD.with(|p| crate::link_password::set(&headers, &p.borrow()).map_err(js_error))?;
+    }
     if let Some(body) = body {
         init.set_body(&JsValue::from_str(&body.to_string()));
         headers.set("Content-Type", "application/json").map_err(js_error)?;
@@ -864,11 +1119,13 @@ async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, 
     }
     init.set_headers(headers.as_ref());
     let window = web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?;
-    let response = JsFuture::from(window.fetch_with_str_and_init(&format!("/api/v1{endpoint}"), &init))
-        .await
-        .map_err(js_error)?
-        .dyn_into::<web_sys::Response>()
-        .map_err(js_error)?;
+    let response = JsFuture::from(
+        window.fetch_with_str_and_init(&if endpoint.starts_with("/s/") { endpoint.into() } else { format!("/api/v1{endpoint}") }, &init),
+    )
+    .await
+    .map_err(js_error)?
+    .dyn_into::<web_sys::Response>()
+    .map_err(js_error)?;
     decode_response(response).await
 }
 async fn decode_response(response: web_sys::Response) -> Result<Value, String> {
@@ -887,6 +1144,8 @@ async fn decode_response(response: web_sys::Response) -> Result<Value, String> {
         serde_json::from_str(&body).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_reply", status = &response.status().to_string()))?;
     if !response.ok() {
         return Err(match response.status() {
+            401 if value["code"] == "password" => "password".into(),
+            429 => solidcraft_ui_egui::tr!("teams.rate_limited", seconds = &response.headers().get("Retry-After").ok().flatten().unwrap_or_default()),
             412 => {
                 solidcraft_ui_egui::tr!("teams.this_page_is_out_of_date_because_someone_else_made_a_change_reload_the_page_review_the_changes").into()
             }
@@ -902,4 +1161,63 @@ async fn decode_response(response: web_sys::Response) -> Result<Value, String> {
         });
     }
     Ok(value)
+}
+
+async fn public_download(endpoint: &str, name: &str) -> Result<(), String> {
+    if !endpoint.starts_with("/s/") || !endpoint.contains("/download") {
+        return Err(solidcraft_ui_egui::tr!("teams.request_refused").into());
+    }
+    let init = web_sys::RequestInit::new();
+    init.set_credentials(web_sys::RequestCredentials::Omit);
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_cache(web_sys::RequestCache::NoStore);
+    let headers = web_sys::Headers::new().map_err(js_error)?;
+    LINK_PASSWORD.with(|p| crate::link_password::set(&headers, &p.borrow()).map_err(js_error))?;
+    init.set_headers(headers.as_ref());
+    let window = web_sys::window().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?;
+    let response =
+        JsFuture::from(window.fetch_with_str_and_init(endpoint, &init)).await.map_err(js_error)?.dyn_into::<web_sys::Response>().map_err(js_error)?;
+    if !response.ok() {
+        return Err(solidcraft_ui_egui::tr!(
+            "teams.request_error",
+            status = &response.status().to_string(),
+            error = solidcraft_ui_egui::tr!("teams.request_refused")
+        ));
+    }
+    let reader = response
+        .body()
+        .ok_or(solidcraft_ui_egui::tr!("teams.request_refused"))?
+        .get_reader()
+        .dyn_into::<web_sys::ReadableStreamDefaultReader>()
+        .map_err(|e| js_error(e.into()))?;
+    let mut bytes = Vec::new();
+    for _ in 0..100_000 {
+        let chunk = JsFuture::from(reader.read()).await.map_err(js_error)?;
+        if js_sys::Reflect::get(&chunk, &JsValue::from_str("done")).map_err(js_error)?.as_bool() == Some(true) {
+            let parts = js_sys::Array::new();
+            parts.push(&js_sys::Uint8Array::from(bytes.as_slice()));
+            let blob = web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(js_error)?;
+            let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js_error)?;
+            let doc = document().ok_or(solidcraft_ui_egui::tr!("teams.no_browser_window"))?;
+            let anchor = doc.create_element("a").map_err(js_error)?.dyn_into::<web_sys::HtmlAnchorElement>().map_err(|e| js_error(e.into()))?;
+            anchor.set_href(&url);
+            anchor.set_download(name);
+            anchor.click();
+            let revoke = Closure::once(move || {
+                let _ = web_sys::Url::revoke_object_url(&url);
+            });
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.as_ref().unchecked_ref(), 30_000);
+            revoke.forget();
+            return Ok(());
+        }
+        let chunk =
+            js_sys::Reflect::get(&chunk, &JsValue::from_str("value")).map_err(js_error)?.dyn_into::<js_sys::Uint8Array>().map_err(js_error)?;
+        if bytes.len().saturating_add(chunk.length() as usize) > MAX_UPLOAD as usize {
+            let _ = reader.cancel();
+            return Err(solidcraft_ui_egui::tr!("teams.download_too_large").into());
+        }
+        bytes.extend_from_slice(&chunk.to_vec());
+    }
+    let _ = reader.cancel();
+    Err(solidcraft_ui_egui::tr!("teams.request_refused").into())
 }

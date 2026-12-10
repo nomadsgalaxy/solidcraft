@@ -98,13 +98,23 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
         ("admin/grants", json!([{"path":"shared","who":"user:alice","can":"read"}])),
         ("admin/storage", json!({"teams":{"fixtures":24080},"users":{"alice":12300},"trash":4096})),
         ("admin/audit", json!([{"time":1796688000,"actor":"alice","action":"user.approve","target":"bob","after":{"state":"active"}}])),
-        ("activity", json!([{"time":1796688000,"actor":"carol","action":"share.request","target":"s1","after":{"state":"pending"}}])),
+        ("activity", json!([{"time":1796688000,"actor":"alice","kind":"comment","path":"teams/fixtures/Mounting plate.sc"}])),
+        (
+            "notifications",
+            json!({"notifications":[{"seq":3,"time":1796688000,"actor":"alice","kind":"comment","path":"teams/fixtures/Mounting plate.sc","unread":true}],"unread":1}),
+        ),
         ("admin/sessions", json!([{"id":"session-demo","user":"carol","idle":42}])),
         ("admin/teams", json!([{"id":"fixtures","name":"Workshop fixtures","role":"creator","members":2}])),
     ];
     for (area, mut data) in examples {
         if matches!(area, "file" | "folder") {
-            data["item"] = json!({"path":"teams/fixtures/Mounting plate.sc","kind":if area=="file"{"file"}else{"folder"},"team":"fixtures","owner":"alice","can":{"view":true,"download":true,"edit":true,"move":true,"delete":true,"share_view":true,"share_read":true,"share_write":true,"share_needs_approval":false,"transfer_owner":true},"etag":"file-v1"});
+            data["item"] = json!({"path":"teams/fixtures/Mounting plate.sc","kind":if area=="file"{"file"}else{"folder"},"team":"fixtures","owner":"alice","can":{"view":true,"download":true,"edit":true,"move":true,"delete":true,"share_view":true,"share_read":true,"share_write":true,"share_needs_approval":false,"transfer_owner":true,"comment":true,"link_view":true,"link_download":true},"links":[{"id":"demo-link","mode":"view","path":"teams/fixtures/Mounting plate.sc","state":"active","expires":1800000000}],"etag":"file-v1"});
+        }
+        if area == "file" {
+            data["comments"] = json!([{"id":"c1","author_name":"Alice","text":"Check the mounting holes before printing.","time":1796688000,"parent":null,"resolved":false,"pin":{"point":[12,4,3]}},{"id":"c2","author_name":"Bob","text":"The spacing matches the drawing.","time":1796689000,"parent":"c1"}]);
+        }
+        if area == "members" {
+            data["effective_members"] = json!([{"user":"alice","role":"creator","from":[{"kind":"direct","role":"creator"}]},{"user":"bob","role":"viewer","from":[{"kind":"group","role":"viewer","group":"workshop"}]}]);
         }
         let page = Page {
             area: area.into(),
@@ -119,7 +129,7 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
             let dir = std::path::Path::new(&dir);
             std::fs::create_dir_all(dir).unwrap();
             let name = if area.is_empty() { "teams".to_string() } else { area.replace('/', "-") };
-            std::fs::write(dir.join(format!("{name}.html")),format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SolidCraft Teams</title><style>{CSS}</style><body>{html}</body></html>")).unwrap();
+            std::fs::write(dir.join(format!("{name}.html")),format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SolidCraft Teams</title><style>{}</style><body>{html}</body></html>",appearance::css())).unwrap();
         }
     }
 }
@@ -259,7 +269,7 @@ fn global_role_controls_offer_only_grantable_roles_and_keep_existing_roles() {
 fn assignment_choices_follow_actual_team_overrides_including_custom_strong_roles() {
     let team =
         json!({"abilities":{"manager":[],"creator":["files.write"],"worker":["members.manage"],"viewer":["files.view"]},"effective_abilities":[]});
-    assert_eq!(grantable_team_roles(false, true, &team, &Value::Null), vec!["manager", "creator", "viewer"]);
+    assert!(grantable_team_roles(false, true, &team, &Value::Null).is_empty());
     assert_eq!(grantable_team_roles(true, false, &team, &Value::Null), vec!["manager", "creator", "worker", "viewer"]);
     assert!(grantable_team_roles(false, false, &team, &Value::Null).is_empty());
     let fields = vec![("teams.design.team".into(), "worker".into(), "text".into()), ("_team".into(), "ignored".into(), "text".into())];
@@ -342,4 +352,133 @@ fn sign_in_group_roles_use_structured_controls_and_keep_the_single_role_contract
     assert!(html.contains("name=\"role\""));
     assert!(!html.contains("name=\"group_roles\""));
     assert!(html.contains("&quot;group_roles&quot;:{}"));
+}
+
+#[test]
+fn collaboration_comments_are_text_and_only_explicit_forms_create_links() {
+    let p = Page::parse("/teams/file", "?team=fixtures&path=teams/fixtures/plate.sc");
+    let data = json!({"item":{"team":"fixtures","can":{"view":true,"comment":true,"link_view":true,"link_download":false}},"comments":[{"id":"c1","author_name":"Alice","time":1,"text":"<img src=x onerror=alert(1)>\nSecond line","pin":{"point":[1,2,3]},"parent":null,"resolved":false},{"id":"c2","author_name":"Bob","text":"Reply","parent":"c1"}]});
+    let html = render(&p, &me(), &data, &team());
+    assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(!html.contains("<img src=x"));
+    assert!(html.contains("comment-reply"));
+    assert!(html.contains("data-focus-pin"));
+    assert!(html.contains("Create link"));
+    assert!(html.contains("/teams/fixtures/links"));
+    assert!(!html.contains("name=\"_download\""));
+    assert!(html.contains("name=\"password\" type=\"password\""));
+    assert!(html.contains("preview%2Fteams%2Ffixtures%2Fplate%252Esc"));
+    assert!(!html.contains("/api/v1/files/"));
+    let locked = render(&p, &me(), &json!({"item":{"can":{"view":true}}}), &team());
+    assert!(!locked.contains("Create link"));
+    assert!(!locked.contains("Post comment"));
+}
+#[test]
+fn public_view_uses_only_public_asset_and_data_routes() {
+    let p = Page::parse(&format!("/s/{}", "a".repeat(64)), "");
+    assert_eq!(p.endpoint(), format!("/s/{}/info", "a".repeat(64)));
+    let html = render(&p, &Value::Null, &json!({"name":"Plate","kind":"file","mode":"view"}), &Value::Null);
+    assert!(html.contains("/s/_app/index.html?preview="));
+    assert!(!html.contains("/api/"));
+    assert!(!html.contains("/teams"));
+    assert!(!html.contains("download"));
+    let password = render(&p, &Value::Null, &json!({"password_required":true}), &Value::Null);
+    assert!(password.contains("type=\"password\""));
+    assert!(!password.contains("iframe"));
+    if let Ok(dir) = std::env::var("SOLIDCRAFT_TEAMS_REVIEW_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, html) in [("public-share", html), ("public-password", password)] {
+            std::fs::write(std::path::Path::new(&dir).join(format!("{name}.html")),format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Shared design</title><style>{}</style><body>{html}</body></html>",appearance::css())).unwrap();
+        }
+    }
+}
+#[test]
+fn guest_overview_only_links_the_one_project() {
+    let guest = json!({"id":"fixtures","name":"Workshop","guest":true,"role":null,"project":{"id":"jigs","name":"Jigs","role":"viewer"}});
+    let html = render(&Page::parse("/teams/team", "?team=fixtures"), &json!({"roles":[]}), &guest, &guest);
+    assert!(html.contains("Guest access is limited"));
+    assert!(html.contains("teams%2Ffixtures%2Fjigs"));
+    assert!(!html.contains("/teams/settings"));
+    assert!(!html.contains("/teams/members"));
+    assert!(!html.contains("/teams/shares"));
+}
+#[test]
+fn activity_ignores_private_audit_payload_and_escapes_paths() {
+    let p = Page::parse("/teams/activity", "?team=fixtures");
+    let html = render(
+        &p,
+        &me(),
+        &json!([{"actor":"alice","kind":"comment","path":"teams/fixtures/<plate>.sc","detail":{"private":"never show this"},"before":{"path":"hidden/project"}}]),
+        &team(),
+    );
+    assert!(!html.contains("hidden/project"));
+    assert!(!html.contains("never show this"));
+    assert!(html.contains("&lt;plate&gt;"));
+}
+
+#[test]
+fn user_manager_may_remove_but_cannot_grant_team_access_without_members_manage() {
+    let manager = json!({"id":"manager","roles":["user-manager"]});
+    let mut t = team();
+    t["role"] = Value::Null;
+    t["effective_abilities"] = json!([]);
+    let html = render(&Page::parse("/teams/members", "?team=fixtures"), &manager, &t, &t);
+    assert!(!html.contains("Save member"));
+    assert!(!html.contains("data-edit-member"));
+    assert!(html.contains("Remove</button>"));
+}
+
+#[test]
+fn listed_links_do_not_give_an_auditor_revoke_controls() {
+    let links = json!([{"id":"l1","by":"alice","state":"active","path":"teams/fixtures/part.sc"}]);
+    let item = json!({"team":"fixtures"});
+    let team = json!({"effective_abilities":[]});
+    assert!(!collaboration::links(&links, &item, &json!({"id":"bob","roles":["auditor"]}), &team).contains("data-method=\"DELETE\""));
+    assert!(collaboration::links(&links, &item, &json!({"id":"alice","roles":[]}), &team).contains("data-method=\"DELETE\""));
+    let html = collaboration::activity(
+        &json!({"notifications":[{"actor":"alice","kind":"comment","path":"teams/fixtures/part.sc","unread":true,"seq":3}]}),
+        true,
+    );
+    assert!(html.contains("part.sc"));
+    assert!(html.contains("/notifications:read"));
+}
+
+#[test]
+fn guest_project_root_has_no_parent_navigation_above_its_scope() {
+    let guest = json!({"id":"fixtures","guest":true,"project":{"id":"jigs","role":"viewer"}});
+    let html = render(
+        &Page::parse("/teams/folder", "?team=fixtures&path=teams/fixtures/jigs"),
+        &json!({"id":"bob","roles":[]}),
+        &json!({"folders":[],"files":[],"item":{"can":{"view":true}}}),
+        &guest,
+    );
+    assert!(!html.contains("Parent folder"));
+}
+
+#[test]
+fn public_folder_navigation_returns_to_its_root_without_links_above_it() {
+    let url = format!("/s/{}", "a".repeat(64));
+    let info = json!({"name":"Shared jigs","kind":"folder","mode":"view","listing":{"folders":[],"files":[]}});
+    let root = collaboration::public_page(&Page::parse(&url, ""), &info);
+    assert!(!root.contains("Parent folder"));
+    let file = collaboration::public_page(&Page::parse(&url, "?file=parts/plate.sc"), &info);
+    assert!(file.contains("data-public-path=\"parts\""));
+    assert!(file.contains("Parent folder"));
+    assert!(!file.contains("/api/"));
+    assert!(!file.contains("/teams"));
+}
+
+#[test]
+fn pending_links_show_their_download_access_and_use_link_decision_routes() {
+    let p = Page::parse("/teams/approvals", "");
+    let html = render(
+        &p,
+        &me(),
+        &json!([{"kind":"link","team":"fixtures","id":"l1","path":"teams/fixtures/part.sc","mode":"download","by":"alice","state":"pending","expires":1800000000}]),
+        &Value::Null,
+    );
+    assert!(html.contains("Share link"));
+    assert!(html.contains("Read and download"));
+    assert!(html.contains("/teams/fixtures/links/l1:approve"));
+    assert!(!html.contains("/teams/fixtures/shares/l1"));
 }
