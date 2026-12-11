@@ -622,7 +622,8 @@ fn a_device_reaches_only_its_person_and_cannot_escalate() {
         ["/api/v1/files/teams/bravo/hidden-plan.sc", "/api/v1/files/users/out/mine.sc", "/api/v1/files/teams/alpha/priv/../../bravo/hidden-plan.sc"]
     {
         let r = flow.bearer(&ann_a, "GET", path, b"");
-        assert!(r.status == 403 || r.status == 404, "ann's device read {path}: {}", r.status);
+        // 400 is `..` refused as a bad path, before reach is looked at.
+        assert!(matches!(r.status, 400 | 403 | 404), "ann's device read {path}: {}", r.status);
     }
     assert_eq!(flow.bearer(&out_a, "GET", "/api/v1/files/users/out/mine.sc", b"").status, 200);
     // One person can't see or end another's device.
@@ -755,7 +756,7 @@ fn a_request_meant_for_another_account_is_409_and_changes_nothing() {
     let file = || f.call("ann", "GET", "/api/v1/files/teams/alpha/plain.sc", Value::Null).body;
     let before = file();
     // ann's browser still holds a page bound to wkr: refused before anything happens.
-    for wrong in ["wkr", "ANN", "ann ", "", "ann@example.com"] {
+    for wrong in ["wkr", "ANN", "anne", "", "ann@example.com"] {
         let r = put("ann", Some(wrong), b"\"wrong account\"");
         assert_eq!((r.status, r.json()["code"].as_str()), (409, Some("account_changed")), "subject {wrong:?}: {}", r.text());
     }

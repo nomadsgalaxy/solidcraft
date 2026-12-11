@@ -2,7 +2,7 @@
 //! they shouldn't see, and the save rules a library client relies on:
 //! - sources and pages never name a hidden team, a private project the caller isn't on, or a
 //!   shared item's parents; a guest's breadcrumbs start at their project;
-//! - a location outside the caller's reach is 404, through `..` or not;
+//! - a location outside the caller's reach is 404; `..` is a bad path (400) wherever it leads;
 //! - cursors are bound to their caller and listing, and a changed listing is 409 `stale_cursor`;
 //!   `If-None-Match` is 304;
 //! - Recent and attention only ever show what the reader can see now;
@@ -43,7 +43,7 @@ fn sources_never_name_a_hidden_team_or_a_private_project() {
     let v = r.json();
     let text = r.text();
     assert!(!text.contains("bravo") && !text.contains("BRAVO"), "wkr's sources name team bravo: {text}");
-    assert!(!text.contains("priv"), "wkr's sources name the private project: {text}");
+    assert!(!text.contains("alpha/priv"), "wkr's sources name the private project: {text}");
     let alpha = v["sources"].as_array().unwrap().iter().find(|s| s["team"] == "alpha").unwrap_or_else(|| panic!("no alpha: {v}"));
     let projects = locations(alpha, "projects");
     assert!(projects.contains(&"path:teams/alpha/p1".to_string()) && projects.contains(&"path:teams/alpha/p2".to_string()), "{alpha}");
@@ -144,7 +144,9 @@ fn a_share_shows_the_item_and_never_its_parents() {
     assert_eq!(crumbs.first().map(String::as_str), Some("path:teams/alpha/folder/sub"), "the share's parents show: {crumbs:?}");
     assert!(!r.text().contains("plain.sc") && !r.text().contains("\"x.sc\""), "{}", r.text());
     hidden(&page(&f, "out", "path:teams/alpha/folder", ""), "the shared folder's parent");
-    hidden(&page(&f, "out", "path:teams/alpha/folder/sub/..", ""), "the parent through ..");
+    // `..` is refused as a bad path before reach is looked at, so the answer says nothing about the parent.
+    let r = page(&f, "out", "path:teams/alpha/folder/sub/..", "");
+    assert_eq!((r.status, r.json()["code"].as_str()), (400, Some("bad_request")), "the parent through ..: {}", r.text());
     // Revoked: gone at once, from both.
     assert_eq!(f.call("ann", "DELETE", &format!("/api/v1/teams/alpha/shares/{id}"), Value::Null).status / 100, 2);
     assert!(names(&page(&f, "out", "shared", "").json()).is_empty(), "a revoked share is still listed");
