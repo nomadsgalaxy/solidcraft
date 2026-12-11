@@ -349,6 +349,10 @@ fn set_of(app: &SolveApp) -> Option<String> {
     app.session.path.as_deref().filter(|p| !p.trim().is_empty()).map(solidcraft_engine::io::markups::beside)
 }
 
+fn has_target(app: &SolveApp) -> bool {
+    app.review.server.is_some() || set_of(app).is_some()
+}
+
 /// The file's length and change time, where there is a file system to ask.
 fn stamp(set: &str) -> Option<(u64, u128)> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -458,7 +462,7 @@ fn write(app: &mut SolveApp, id: &str, mut params: Value) -> Option<Value> {
 
 /// M while Review is on: mark what the pointer is on. Returns whether it took the key.
 pub(crate) fn take_key(app: &mut SolveApp, key: &str) -> bool {
-    if key != "M" || !app.review.open || set_of(app).is_none() || crate::render_workspace::active(app) {
+    if key != "M" || !app.review.open || !has_target(app) || !can_comment(app) || crate::render_workspace::active(app) {
         return false;
     }
     let Some(rect) = app.viewport.rect else { return false };
@@ -845,7 +849,7 @@ fn mark_button(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) -> Option<Rect
     if !rect.contains_rect(button) {
         return None;
     }
-    let can = set_of(app).is_some() && can_comment(app);
+    let can = has_target(app) && can_comment(app);
     let resp = ui.interact(button, Id::unique("sc_review_mark"), if can { Sense::click() } else { Sense::hover() });
     solidcraft_ui_registry::publish_handle("review:mark", button.center());
     let painter = ui.painter_at(rect);
@@ -865,11 +869,11 @@ fn mark_button(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) -> Option<Rect
     painter.rect_stroke(chip, 4.0, Stroke::new(1.0, t.on_accent.gamma_multiply(0.8)), egui::StrokeKind::Inside);
     painter.text(chip.center(), egui::Align2::CENTER_CENTER, "M", crate::ui_kit::type_face::medium(t.font_small), t.on_accent);
     let tip = if can {
-        app.tr("review.mark_tip")
+        tr!(app, "review.mark_tip")
     } else if !can_comment(app) {
         tr!("library.comments_read_only")
     } else {
-        app.tr("review.unsaved")
+        tr!(app, "review.unsaved")
     };
     let resp = resp.backing_on_hover_text(tip);
     if resp.clicked() {
@@ -949,11 +953,12 @@ fn list_head(app: &mut SolveApp, ui: &mut egui::Ui, close: &mut bool) {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         ui.label(RichText::new(app.tr("review.title")).strong().size(t.font_subtitle).color(t.text));
-        let (words, bad) = match (&app.review.error, set_of(app)) {
-            (Some(_), _) => (app.tr("review.not_read").to_owned(), true),
-            (None, None) => (app.tr("review.no_file").to_owned(), false),
-            (None, Some(_)) if cfg!(target_arch = "wasm32") => (app.tr("review.in_browser").to_owned(), false),
-            (None, Some(_)) => (app.tr("review.saved").to_owned(), false),
+        let (words, bad) = match (&app.review.error, &app.review.server, set_of(app)) {
+            (Some(_), _, _) => (tr!(app, "review.not_read").to_owned(), true),
+            (None, Some(store), _) => (store.binding.item.name.clone(), false),
+            (None, None, None) => (tr!(app, "review.no_file").to_owned(), false),
+            (None, None, Some(_)) if cfg!(target_arch = "wasm32") => (tr!(app, "review.in_browser").to_owned(), false),
+            (None, None, Some(_)) => (tr!(app, "review.saved").to_owned(), false),
         };
         let r = ui.label(RichText::new(words).size(t.font_small).color(if bad { t.error } else { t.text_dim }));
         if let Some(e) = &app.review.error {
@@ -1334,7 +1339,7 @@ fn tools(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do>)
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let d = ui.add_enabled_ui(can_comment(app), |ui| ui_kit::button(ui, app.tr("review.delete"), ui_kit::Button::Ghost)).inner;
+            let d = ui.add_enabled_ui(can_comment(app), |ui| ui_kit::button(ui, tr!(app, "review.delete"), ui_kit::Button::Ghost)).inner;
             solidcraft_ui_registry::publish_handle("review:delete", d.rect.center());
             if d.clicked() {
                 app.review.ask = Some(Ask::Delete);
@@ -1350,7 +1355,7 @@ fn closing(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do
         Some(Ask::Delete) => {
             ui.label(RichText::new(app.tr("review.delete_ask")).color(t.text));
             ui.horizontal(|ui| {
-                let yes = ui_kit::button(ui, app.tr("review.delete"), ui_kit::Button::DangerOutlined);
+                let yes = ui_kit::button(ui, tr!(app, "review.delete"), ui_kit::Button::DangerOutlined);
                 solidcraft_ui_registry::publish_handle("review:delete_yes", yes.rect.center());
                 if yes.clicked() {
                     *out = Some(Do::Delete(row.id));

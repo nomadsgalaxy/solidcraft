@@ -119,7 +119,7 @@ impl Default for Bridge {
     }
 }
 pub(crate) fn origin(input: &str) -> Result<String, String> {
-    let url = Url::parse(input.trim()).map_err(|_| solidcraft_ui_text::tr("library.invalid_url"))?;
+    let url = Url::parse(input.trim()).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_url"))?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
     if (url.scheme() != "https" && !(url.scheme() == "http" && local))
         || !url.username().is_empty()
@@ -128,7 +128,7 @@ pub(crate) fn origin(input: &str) -> Result<String, String> {
         || url.fragment().is_some()
         || url.path() != "/"
     {
-        return Err(solidcraft_ui_text::tr("library.origin_required").into());
+        return Err(solidcraft_ui_egui::tr!("library.origin_required").into());
     }
     Ok(url.origin().ascii_serialization())
 }
@@ -136,7 +136,7 @@ fn key(account: &Account) -> String {
     format!("{}|{}|{}", account.origin, provider::encode(&account.user), provider::encode(&account.device))
 }
 fn metadata_path() -> Result<std::path::PathBuf, String> {
-    let dir = crate::settings_dir()?.ok_or(solidcraft_ui_text::tr("library.no_settings"))?;
+    let dir = crate::settings_dir()?.ok_or(solidcraft_ui_egui::tr!("library.no_settings"))?;
     Ok(dir.join("team-accounts.json"))
 }
 fn bounded_file(path: &std::path::Path, limit: usize) -> Option<Vec<u8>> {
@@ -149,14 +149,14 @@ fn remember(account: &Account, remove: bool) -> Result<(), String> {
 }
 static ACCOUNT_SETTINGS: Mutex<()> = Mutex::new(());
 fn remember_at(path: &std::path::Path, account: &Account, remove: bool) -> Result<(), String> {
-    let _settings = ACCOUNT_SETTINGS.lock().map_err(|_| solidcraft_ui_text::tr("library.account_settings_failed"))?;
+    let _settings = ACCOUNT_SETTINGS.lock().map_err(|_| solidcraft_ui_egui::tr!("library.account_settings_failed"))?;
     let mut accounts: Vec<Account> = bounded_file(path, 64 * 1024).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     accounts.retain(|a| a.origin != account.origin || a.user != account.user || (remove && a.device != account.device));
     if !remove {
         accounts.push(account.clone());
     }
-    let bytes = serde_json::to_vec(&accounts).map_err(|_| solidcraft_ui_text::tr("library.account_settings_failed"))?;
-    solidcraft_engine::io::write_atomic(path, &bytes, false).map_err(|_| solidcraft_ui_text::tr("library.account_settings_failed").into())
+    let bytes = serde_json::to_vec(&accounts).map_err(|_| solidcraft_ui_egui::tr!("library.account_settings_failed"))?;
+    solidcraft_engine::io::write_atomic(path, &bytes, false).map_err(|_| solidcraft_ui_egui::tr!("library.account_settings_failed").into())
 }
 // Cache paths retain their server identity across recovery and reopening. No credential is stored here.
 fn files_path() -> Result<std::path::PathBuf, String> {
@@ -192,11 +192,11 @@ fn save_files(files: &HashMap<String, RemoteFile>) -> Result<(), String> {
     save_files_at(files, &files_path()?)
 }
 fn save_files_at(files: &HashMap<String, RemoteFile>, path: &std::path::Path) -> Result<(), String> {
-    let bytes = serde_json::to_vec(files).map_err(|_| solidcraft_ui_text::tr("library.binding_save_failed"))?;
+    let bytes = serde_json::to_vec(files).map_err(|_| solidcraft_ui_egui::tr!("library.binding_save_failed"))?;
     if bytes.len() > 4 << 20 {
-        return Err(solidcraft_ui_text::tr("library.bindings_full").into());
+        return Err(solidcraft_ui_egui::tr!("library.bindings_full").into());
     }
-    solidcraft_engine::io::write_atomic(path, &bytes, false).map_err(|_| solidcraft_ui_text::tr("library.binding_save_failed").into())
+    solidcraft_engine::io::write_atomic(path, &bytes, false).map_err(|_| solidcraft_ui_egui::tr!("library.binding_save_failed").into())
 }
 fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
@@ -214,10 +214,11 @@ fn agent() -> ureq::Agent {
 }
 fn read_json(mut response: ureq::http::Response<ureq::Body>) -> Result<serde_json::Value, String> {
     if response.status() != 200 {
-        return Err(solidcraft_ui_text::tr("library.request_refused").into());
+        return Err(solidcraft_ui_egui::tr!("library.request_refused").into());
     }
-    let bytes = response.body_mut().with_config().limit(2 << 20).read_to_vec().map_err(|_| solidcraft_ui_text::tr("library.response_read_failed"))?;
-    serde_json::from_slice(&bytes).map_err(|_| solidcraft_ui_text::tr("library.invalid_response").into())
+    let bytes =
+        response.body_mut().with_config().limit(2 << 20).read_to_vec().map_err(|_| solidcraft_ui_egui::tr!("library.response_read_failed"))?;
+    serde_json::from_slice(&bytes).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_response").into())
 }
 fn form(endpoint: &str, fields: &[(&str, &str)]) -> Result<serde_json::Value, String> {
     let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(fields.iter().copied()).finish();
@@ -225,7 +226,7 @@ fn form(endpoint: &str, fields: &[(&str, &str)]) -> Result<serde_json::Value, St
         .post(endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .send(body.as_bytes())
-        .map_err(|_| solidcraft_ui_text::tr("library.signin_unreachable"))?;
+        .map_err(|_| solidcraft_ui_egui::tr!("library.signin_unreachable"))?;
     read_json(response)
 }
 fn revoke(origin: &str, token: &str) -> bool {
@@ -238,7 +239,7 @@ fn revoke(origin: &str, token: &str) -> bool {
 }
 fn random() -> Result<String, String> {
     let mut bytes = [0_u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|_| solidcraft_ui_text::tr("library.random_unavailable"))?;
+    getrandom::getrandom(&mut bytes).map_err(|_| solidcraft_ui_egui::tr!("library.random_unavailable"))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 #[derive(Deserialize)]
@@ -251,7 +252,7 @@ struct Token {
     user: String,
 }
 fn credential(origin: String, value: serde_json::Value) -> Result<Credential, String> {
-    let token: Token = serde_json::from_value(value).map_err(|_| solidcraft_ui_text::tr("library.invalid_signin_response"))?;
+    let token: Token = serde_json::from_value(value).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_signin_response"))?;
     if token.token_type != "Bearer"
         || token.access_token.is_empty()
         || token.access_token.len() > 4096
@@ -262,7 +263,7 @@ fn credential(origin: String, value: serde_json::Value) -> Result<Credential, St
         || token.expires_in == 0
         || token.expires_in > 3600
     {
-        return Err(solidcraft_ui_text::tr("library.invalid_signin_response").into());
+        return Err(solidcraft_ui_egui::tr!("library.invalid_signin_response").into());
     }
     Ok(Credential {
         account: Account { origin, user: token.user, device: token.device_id },
@@ -276,32 +277,32 @@ fn discover(origin: &str) -> Result<(), String> {
         agent()
             .get(format!("{origin}/.well-known/oauth-authorization-server"))
             .call()
-            .map_err(|_| solidcraft_ui_text::tr("library.native_signin_unsupported"))?,
+            .map_err(|_| solidcraft_ui_egui::tr!("library.native_signin_unsupported"))?,
     )?;
     if value["issuer"].as_str() != Some(origin) || value["client_id"] != "solidcraft-native" {
-        return Err(solidcraft_ui_text::tr("library.native_signin_unsupported").into());
+        return Err(solidcraft_ui_egui::tr!("library.native_signin_unsupported").into());
     }
     for (name, suffix) in
         [("authorization_endpoint", "/oauth/authorize"), ("token_endpoint", "/oauth/token"), ("revocation_endpoint", "/oauth/revoke")]
     {
         if value[name].as_str() != Some(format!("{origin}{suffix}").as_str()) {
-            return Err(solidcraft_ui_text::tr("library.native_signin_unsupported").into());
+            return Err(solidcraft_ui_egui::tr!("library.native_signin_unsupported").into());
         }
     }
     if !value["code_challenge_methods_supported"].as_array().is_some_and(|a| a.iter().any(|v| v == "S256")) {
-        return Err(solidcraft_ui_text::tr("library.native_signin_unsupported").into());
+        return Err(solidcraft_ui_egui::tr!("library.native_signin_unsupported").into());
     }
     Ok(())
 }
 fn callback(request: &str, state: &str) -> Result<Option<String>, String> {
-    let first = request.lines().next().ok_or(solidcraft_ui_text::tr("library.invalid_callback"))?;
+    let first = request.lines().next().ok_or(solidcraft_ui_egui::tr!("library.invalid_callback"))?;
     let words: Vec<_> = first.split_whitespace().collect();
     let ["GET", target, "HTTP/1.1"] = words.as_slice() else {
-        return Err(solidcraft_ui_text::tr("library.invalid_callback").into());
+        return Err(solidcraft_ui_egui::tr!("library.invalid_callback").into());
     };
-    let url = Url::parse(&format!("http://127.0.0.1{target}")).map_err(|_| solidcraft_ui_text::tr("library.invalid_callback"))?;
+    let url = Url::parse(&format!("http://127.0.0.1{target}")).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_callback"))?;
     if url.path() != "/oauth/callback" {
-        return Err(solidcraft_ui_text::tr("library.invalid_callback").into());
+        return Err(solidcraft_ui_egui::tr!("library.invalid_callback").into());
     }
     let pairs: Vec<_> = url.query_pairs().collect();
     let one = |name: &str| -> Option<String> {
@@ -310,12 +311,12 @@ fn callback(request: &str, state: &str) -> Result<Option<String>, String> {
         values.next().is_none().then_some(value)
     };
     if one("state").as_deref() != Some(state) {
-        return Err(solidcraft_ui_text::tr("library.invalid_callback_state").into());
+        return Err(solidcraft_ui_egui::tr!("library.invalid_callback_state").into());
     }
     if one("error").is_some() {
         return Ok(None);
     }
-    let code = one("code").filter(|c| !c.is_empty() && c.len() <= 512).ok_or(solidcraft_ui_text::tr("library.invalid_callback_code"))?;
+    let code = one("code").filter(|c| !c.is_empty() && c.len() <= 512).ok_or(solidcraft_ui_egui::tr!("library.invalid_callback_code"))?;
     Ok(Some(code))
 }
 fn sign_in(origin: String, interactive: bool, cancel: Arc<AtomicBool>, sender: mpsc::Sender<Event>, vault: Arc<Mutex<Vault>>) -> Result<(), String> {
@@ -326,13 +327,13 @@ fn sign_in(origin: String, interactive: bool, cancel: Arc<AtomicBool>, sender: m
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| solidcraft_ui_text::tr("library.listener_failed"))?;
-    listener.set_nonblocking(true).map_err(|_| solidcraft_ui_text::tr("library.listener_failed"))?;
-    let address = listener.local_addr().map_err(|_| solidcraft_ui_text::tr("library.listener_failed"))?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| solidcraft_ui_egui::tr!("library.listener_failed"))?;
+    listener.set_nonblocking(true).map_err(|_| solidcraft_ui_egui::tr!("library.listener_failed"))?;
+    let address = listener.local_addr().map_err(|_| solidcraft_ui_egui::tr!("library.listener_failed"))?;
     let redirect = format!("http://127.0.0.1:{}/oauth/callback", address.port());
     let (state, verifier) = (random()?, random()?);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut authorize = Url::parse(&format!("{origin}/oauth/authorize")).map_err(|_| solidcraft_ui_text::tr("library.invalid_origin"))?;
+    let mut authorize = Url::parse(&format!("{origin}/oauth/authorize")).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_origin"))?;
     authorize.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
         ("client_id", "solidcraft-native"),
@@ -353,33 +354,33 @@ fn sign_in(origin: String, interactive: bool, cancel: Arc<AtomicBool>, sender: m
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            Err(_) => return Err(solidcraft_ui_text::tr("library.listener_stopped").into()),
+            Err(_) => return Err(solidcraft_ui_egui::tr!("library.listener_stopped").into()),
         };
         attempts += 1;
         if !peer.ip().is_loopback() {
             continue;
         }
-        stream.set_read_timeout(Some(Duration::from_secs(1))).map_err(|_| solidcraft_ui_text::tr("library.callback_read_failed"))?;
-        stream.set_write_timeout(Some(Duration::from_secs(1))).map_err(|_| solidcraft_ui_text::tr("library.callback_write_failed"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(1))).map_err(|_| solidcraft_ui_egui::tr!("library.callback_read_failed"))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1))).map_err(|_| solidcraft_ui_egui::tr!("library.callback_write_failed"))?;
         let mut bytes = Vec::new();
         let mut buffer = [0_u8; 1024];
         while bytes.len() < 8192 && Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
             let room = (8192 - bytes.len()).min(buffer.len());
-            let chunk = buffer.get_mut(..room).ok_or(solidcraft_ui_text::tr("library.invalid_callback"))?;
+            let chunk = buffer.get_mut(..room).ok_or(solidcraft_ui_egui::tr!("library.invalid_callback"))?;
             match stream.read(chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => bytes.extend_from_slice(buffer.get(..n).ok_or(solidcraft_ui_text::tr("library.invalid_callback"))?),
+                Ok(n) => bytes.extend_from_slice(buffer.get(..n).ok_or(solidcraft_ui_egui::tr!("library.invalid_callback"))?),
             }
             if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
             }
         }
         let result =
-            std::str::from_utf8(&bytes).map_err(|_| solidcraft_ui_text::tr("library.invalid_callback").into()).and_then(|r| callback(r, &state));
+            std::str::from_utf8(&bytes).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_callback").into()).and_then(|r| callback(r, &state));
         let (status, body) = if result.is_ok() {
-            ("200 OK", solidcraft_ui_text::tr("library.callback_return"))
+            ("200 OK", solidcraft_ui_egui::tr!("library.callback_return"))
         } else {
-            ("400 Bad Request", solidcraft_ui_text::tr("library.invalid_callback"))
+            ("400 Bad Request", solidcraft_ui_egui::tr!("library.invalid_callback"))
         };
         let message = format!(
             "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
@@ -388,7 +389,7 @@ fn sign_in(origin: String, interactive: bool, cancel: Arc<AtomicBool>, sender: m
         let _ = stream.write_all(message.as_bytes());
         let code = match result {
             Ok(Some(code)) => code,
-            Ok(None) => return Err(solidcraft_ui_text::tr("library.signin_declined").into()),
+            Ok(None) => return Err(solidcraft_ui_egui::tr!("library.signin_declined").into()),
             Err(_) => continue,
         };
         drop(listener);
@@ -411,22 +412,22 @@ fn sign_in(origin: String, interactive: bool, cancel: Arc<AtomicBool>, sender: m
             return Ok(());
         }
         let sources = get_with_token(&origin, &credential.access, "/library", 2 << 20)
-            .map_err(|_| solidcraft_ui_text::tr("library.sources_failed").to_owned())
+            .map_err(|_| solidcraft_ui_egui::tr!("library.sources_failed").to_owned())
             .and_then(|(bytes, _)| {
-                serde_json::from_slice::<Sources>(&bytes).map_err(|_| solidcraft_ui_text::tr("library.invalid_sources").to_owned())
+                serde_json::from_slice::<Sources>(&bytes).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_sources").to_owned())
             });
         let sources = match sources {
             Ok(sources) if sources.account.id == credential.account.user => sources,
             result => {
                 revoke(&origin, &credential.refresh);
-                return Err(result.err().unwrap_or_else(|| solidcraft_ui_text::tr("library.invalid_sources").into()));
+                return Err(result.err().unwrap_or_else(|| solidcraft_ui_egui::tr!("library.invalid_sources").into()));
             }
         };
         let keychain = crate::Keychain("solidcraft.teams");
         let device = credential.account.device.clone();
         let installed_key = key(&credential.account);
         let previous = {
-            let mut guard = vault.lock().map_err(|_| solidcraft_ui_text::tr("library.account_storage_unavailable"))?;
+            let mut guard = vault.lock().map_err(|_| solidcraft_ui_egui::tr!("library.account_storage_unavailable"))?;
             if cancel.load(Ordering::Acquire) {
                 drop(guard);
                 revoke(&origin, &credential.refresh);
@@ -435,7 +436,7 @@ fn sign_in(origin: String, interactive: bool, cancel: Arc<AtomicBool>, sender: m
             if keychain.set(&installed_key, &credential.refresh).is_err() {
                 drop(guard);
                 revoke(&origin, &credential.refresh);
-                return Err(solidcraft_ui_text::tr("library.keychain_locked").into());
+                return Err(solidcraft_ui_egui::tr!("library.keychain_locked").into());
             }
             if let Err(error) = remember(&credential.account, false) {
                 let _ = keychain.delete(&installed_key);
@@ -460,7 +461,7 @@ fn sign_in(origin: String, interactive: bool, cancel: Arc<AtomicBool>, sender: m
         }
         return Ok(());
     }
-    Err(solidcraft_ui_text::tr("library.signin_timeout").into())
+    Err(solidcraft_ui_egui::tr!("library.signin_timeout").into())
 }
 /// The mutex serializes refresh rotation across every request for this account.
 fn access(vault: &Arc<Mutex<Vault>>, origin: &str, expected: Option<&provider::AccountId>) -> Result<String, Failure> {
@@ -611,7 +612,7 @@ impl Bridge {
             app.services.reopen_remote = Some(Box::new(move |path, target| {
                 let Some(file) = reopen_files.lock().ok().and_then(|files| files.get(path).cloned()) else { return false };
                 if !acquire_job(&reopen_jobs) {
-                    let _ = reopen_sender.send(Event::Error(solidcraft_ui_text::tr("library.busy").into()));
+                    let _ = reopen_sender.send(Event::Error(solidcraft_ui_egui::tr!("library.busy").into()));
                     return true;
                 }
                 let (vault, files, sender, jobs, ctx) =
@@ -750,7 +751,7 @@ impl Bridge {
                         if interactive {
                             ctx.open_url(egui::OpenUrl::new_tab(url));
                         }
-                        app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.waiting").into());
+                        app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.waiting").into());
                     }
                 }
                 Event::AuthError(error, flag) => {
@@ -837,7 +838,7 @@ impl Bridge {
                                 }
                             }
                         }
-                        app.set_status(solidcraft_ui_text::tr("library.unavailable").to_string(), true);
+                        app.set_status(solidcraft_ui_egui::tr!("library.unavailable").to_string(), true);
                     }
                     _ => {}
                 },
@@ -857,7 +858,7 @@ impl Bridge {
                         app.parts_library.provider.sources.push(provider::Source {
                             id: provider::SourceId(format!("{}|{}|recent", account.origin, account.user)),
                             account: provider::AccountId(account.user),
-                            label: solidcraft_ui_text::tr("teams.recent").into(),
+                            label: solidcraft_ui_egui::tr!("teams.recent").into(),
                             origin: account.origin,
                             location: provider::LocationId("recent".into()),
                             connection: provider::Connection::SignedOut,
@@ -891,7 +892,7 @@ impl Bridge {
                                 source.connection = provider::Connection::Expired;
                             }
                         }
-                        app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.session_expired").into());
+                        app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.session_expired").into());
                     }
                 }
                 Event::SignedOut(origin) => {
@@ -924,11 +925,11 @@ impl Bridge {
             match action {
                 AccountAction::Connect(input) | AccountAction::ConnectInBrowser(input) => {
                     let Ok(origin) = origin(&input) else {
-                        app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.sign_in_failed").into());
+                        app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.sign_in_failed").into());
                         continue;
                     };
                     if self.signing_out.contains(&origin) {
-                        app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.signout_pending").into());
+                        app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.signout_pending").into());
                         continue;
                     }
                     if !acquire_job(&self.jobs) {
@@ -936,7 +937,7 @@ impl Bridge {
                         self.auth_origin = None;
                         self.browser = None;
                         app.parts_library.authorization_url = None;
-                        app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.busy").into());
+                        app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.busy").into());
                         continue;
                     }
                     let job = LibraryJob(self.jobs.clone());
@@ -944,7 +945,7 @@ impl Bridge {
                     self.signing_in = true;
                     self.browser = None;
                     app.parts_library.authorization_url = None;
-                    app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.waiting").into());
+                    app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.waiting").into());
                     self.cancel.store(true, Ordering::Release);
                     self.cancel = Arc::new(AtomicBool::new(false));
                     let (cancel, sender, vault, ctx) = (self.cancel.clone(), self.sender.clone(), self.vault.clone(), ctx.clone());
@@ -960,7 +961,7 @@ impl Bridge {
                     if spawned.is_err() {
                         self.signing_in = false;
                         self.cancel.store(true, Ordering::Release);
-                        app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.unavailable").into());
+                        app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.unavailable").into());
                     }
                 }
                 AccountAction::Cancel => {
@@ -969,7 +970,7 @@ impl Bridge {
                     self.cancel.store(true, Ordering::Release);
                     self.browser = None;
                     app.parts_library.authorization_url = None;
-                    app.parts_library.account_status = Some(solidcraft_ui_text::tr("library.cancelled").into());
+                    app.parts_library.account_status = Some(solidcraft_ui_egui::tr!("library.cancelled").into());
                 }
                 AccountAction::ReopenBrowser => {
                     if let Some(url) = &self.browser {
@@ -1013,7 +1014,7 @@ impl Bridge {
                                 {
                                     v.credentials.insert(origin.clone(), credential);
                                 }
-                                let _ = sender.send(Event::SignOutFailed(origin, solidcraft_ui_text::tr("library.signout_keychain_locked").into()));
+                                let _ = sender.send(Event::SignOutFailed(origin, solidcraft_ui_egui::tr!("library.signout_keychain_locked").into()));
                                 ctx.request_repaint();
                                 return;
                             }
@@ -1132,21 +1133,21 @@ fn persist_at(
 ) -> Result<(), String> {
     let file = files
         .lock()
-        .map_err(|_| solidcraft_ui_text::tr("library.document_storage_unavailable"))?
+        .map_err(|_| solidcraft_ui_egui::tr!("library.document_storage_unavailable"))?
         .get(path)
         .cloned()
-        .ok_or(solidcraft_ui_text::tr("library.binding_missing"))?;
+        .ok_or(solidcraft_ui_egui::tr!("library.binding_missing"))?;
     if !file.item.can.edit {
-        return Err(solidcraft_ui_text::tr("library.read_only_document").into());
+        return Err(solidcraft_ui_egui::tr!("library.read_only_document").into());
     }
     let subject = vault
         .lock()
-        .map_err(|_| solidcraft_ui_text::tr("library.account_storage_unavailable"))?
+        .map_err(|_| solidcraft_ui_egui::tr!("library.account_storage_unavailable"))?
         .credentials
         .get(&file.origin)
         .map(|c| c.account.user.clone());
     if subject.as_deref() != Some(&file.account.0) {
-        return Err(solidcraft_ui_text::tr("library.bound_account_required").into());
+        return Err(solidcraft_ui_egui::tr!("library.bound_account_required").into());
     }
     let token = access(vault, &file.origin, Some(&file.account)).map_err(|error| {
         if error == Failure::Expired
@@ -1154,7 +1155,7 @@ fn persist_at(
         {
             let _ = events.send(Event::Expired(file.origin.clone(), file.account.clone()));
         }
-        solidcraft_ui_text::tr("library.signin_save")
+        solidcraft_ui_egui::tr!("library.signin_save")
     })?;
     let condition = file.item.etag.as_deref().map(|etag| ("If-Match", etag)).unwrap_or(("If-None-Match", "*"));
     let response = agent()
@@ -1163,25 +1164,26 @@ fn persist_at(
         .header("Content-Type", "application/octet-stream")
         .header(condition.0, condition.1)
         .send(bytes)
-        .map_err(|_| solidcraft_ui_text::tr("library.save_disconnected"))?;
+        .map_err(|_| solidcraft_ui_egui::tr!("library.save_disconnected"))?;
     match response.status().as_u16() {
         200 | 201 | 204 => {}
         401 => {
             if superseded(vault, &file.origin, &token) {
-                return Err(solidcraft_ui_text::tr("library.session_changed_retry").into());
+                return Err(solidcraft_ui_egui::tr!("library.session_changed_retry").into());
             }
             if let Some(events) = events {
                 let _ = events.send(Event::Expired(file.origin.clone(), file.account.clone()));
             }
-            return Err(solidcraft_ui_text::tr("library.signin_save").into());
+            return Err(solidcraft_ui_egui::tr!("library.signin_save").into());
         }
-        412 => return Err(solidcraft_ui_text::tr("library.save_conflict").into()),
-        _ => return Err(solidcraft_ui_text::tr("library.save_refused").into()),
+        412 => return Err(solidcraft_ui_egui::tr!("library.save_conflict").into()),
+        _ => return Err(solidcraft_ui_egui::tr!("library.save_refused").into()),
     }
-    let etag = response.headers().get("ETag").and_then(|h| h.to_str().ok()).ok_or(solidcraft_ui_text::tr("library.save_unacknowledged"))?.to_owned();
+    let etag = response.headers().get("ETag").and_then(|h| h.to_str().ok()).ok_or(solidcraft_ui_egui::tr!("library.save_unacknowledged"))?.to_owned();
     // Write acknowledged bytes before their ETag: a recovery copy must never pair old bytes with a newer version.
-    solidcraft_engine::io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|_| solidcraft_ui_text::tr("library.cache_save_failed"))?;
-    let mut files = files.lock().map_err(|_| solidcraft_ui_text::tr("library.document_storage_unavailable"))?;
+    solidcraft_engine::io::write_atomic(std::path::Path::new(path), bytes, false)
+        .map_err(|_| solidcraft_ui_egui::tr!("library.cache_save_failed"))?;
+    let mut files = files.lock().map_err(|_| solidcraft_ui_egui::tr!("library.document_storage_unavailable"))?;
     if let Some(binding) = files.get_mut(path) {
         binding.item.etag = Some(etag);
     }
@@ -1199,13 +1201,13 @@ fn review_request(
             || (request.method == "PUT" && request.endpoint.starts_with("/folder/"))
             || matches!(request.endpoint.as_str(), "/attention" | "/me/recent" | "/notifications" | "/notifications:read"))
     {
-        return Err(solidcraft_ui_text::tr("library.local_request_refused").into());
+        return Err(solidcraft_ui_egui::tr!("library.local_request_refused").into());
     }
     let token = access(vault, &request.origin, Some(&request.account)).map_err(|error| {
         if error == Failure::Expired {
             let _ = events.send(Event::Expired(request.origin.clone(), request.account.clone()));
         }
-        solidcraft_ui_text::tr("library.signin_required")
+        solidcraft_ui_egui::tr!("library.signin_required")
     })?;
     let url = format!("{}/api/v1{}", request.origin, request.endpoint);
     let auth = format!("Bearer {token}");
@@ -1218,23 +1220,23 @@ fn review_request(
             .send(request.body.unwrap_or(serde_json::Value::Null).to_string()),
         "DELETE" => agent().delete(&url).header("Authorization", &auth).call(),
         "PUT" => agent().put(&url).header("Authorization", &auth).send(&[][..]),
-        _ => return Err(solidcraft_ui_text::tr("library.local_request_refused").into()),
+        _ => return Err(solidcraft_ui_egui::tr!("library.local_request_refused").into()),
     }
-    .map_err(|_| solidcraft_ui_text::tr("library.review_disconnected"))?;
+    .map_err(|_| solidcraft_ui_egui::tr!("library.review_disconnected"))?;
     if response.status() == 401 {
         if superseded(vault, &request.origin, &token) {
-            return Err(solidcraft_ui_text::tr("library.session_changed_retry").into());
+            return Err(solidcraft_ui_egui::tr!("library.session_changed_retry").into());
         }
         let _ = events.send(Event::Expired(request.origin.clone(), request.account.clone()));
     }
     if !response.status().is_success() {
-        return Err(solidcraft_ui_text::tr("library.review_refused").into());
+        return Err(solidcraft_ui_egui::tr!("library.review_refused").into());
     }
     if response.status() == 204 {
         return Ok(serde_json::Value::Null);
     }
-    let bytes = response.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|_| solidcraft_ui_text::tr("library.review_read_failed"))?;
-    serde_json::from_slice(&bytes).map_err(|_| solidcraft_ui_text::tr("library.invalid_review_response").into())
+    let bytes = response.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|_| solidcraft_ui_egui::tr!("library.review_read_failed"))?;
+    serde_json::from_slice(&bytes).map_err(|_| solidcraft_ui_egui::tr!("library.invalid_review_response").into())
 }
 
 async fn receive<T>(receiver: mpsc::Receiver<T>, ctx: egui::Context) -> Option<T> {
@@ -1322,7 +1324,7 @@ async fn resolve_picker(
     let _ = std::thread::Builder::new().name("team-picker-file".into()).spawn(move || {
         let result = prepare_picker(&vault, &files, source, item, save);
         if result.is_err() {
-            let _ = events.send(Event::Error(solidcraft_ui_text::tr("library.unavailable").into()));
+            let _ = events.send(Event::Error(solidcraft_ui_egui::tr!("library.unavailable").into()));
         }
         let _ = done.send(result.ok());
         repaint.request_repaint();

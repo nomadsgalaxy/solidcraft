@@ -120,6 +120,9 @@ fn source_and_detail_use_the_actual_panel_at_desktop_and_phone_widths() {
                         app.session.path = None;
                         bind_document(&mut app, source, item);
                         app.review.open = true;
+                        if name == "phone" {
+                            app.run("view.browser", json!({"visible":false})).unwrap();
+                        }
                         app.services.team_http = Some(Box::new(|request, done| {
                             let value = if request.endpoint.starts_with("/comments/") {
                                 json!([{"id":"thread-one","parent":null,"author":"reviewer","author_name":"Reviewer","time":(crate::now_ms()/1000.0) as u64,"text":"Check the bracket clearance.","resolved":false,"pin":{"point":[0,0,0]}}])
@@ -133,7 +136,7 @@ fn source_and_detail_use_the_actual_panel_at_desktop_and_phone_widths() {
                 }
                 let mut textures = HashMap::new();
                 let mut image = None;
-                for frame in 0..4 {
+                for frame in 0..20 {
                     if scene == "review" && frame == 2 {
                         app.review.chosen = Some(1);
                     }
@@ -144,7 +147,9 @@ fn source_and_detail_use_the_actual_panel_at_desktop_and_phone_widths() {
                         });
                     test_textures_update(&mut textures, &output.textures_delta);
                     output.textures_delta.clear();
-                    image = Some(test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                    if frame == 19 {
+                        image = Some(test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                    }
                 }
                 assert!(crate::scenario::rect_of("library:source").is_some());
                 if matches!(scene, "detail" | "pagination") {
@@ -154,6 +159,14 @@ fn source_and_detail_use_the_actual_panel_at_desktop_and_phone_widths() {
                     assert!(body.bottom() <= footer.top() + 1.0, "{name}/{scene}: body {body:?}, footer {footer:?}");
                     assert!(footer.bottom() <= content.bottom() + 1.0, "{name}/{scene}: footer {footer:?}, content {content:?}");
                     assert!(body.height() >= Tokens::get().control_height * 2.0, "{name}/{scene}: {body:?}");
+                }
+                if scene == "detail" {
+                    let metadata = crate::scenario::rect_of("library:detail_metadata").unwrap();
+                    let location = crate::scenario::rect_of("library:detail_location").unwrap();
+                    assert!(
+                        location.top() >= metadata.top() - 1.0 && location.bottom() <= metadata.bottom() + 1.0,
+                        "{name}: save metadata stays visible, location {location:?}, viewport {metadata:?}"
+                    );
                 }
                 if scene == "pagination" {
                     assert!(crate::scenario::handle_at("library:Part-099.solidcraft").is_none(), "off-screen cards stay virtualized");
@@ -376,4 +389,17 @@ fn explicit_remote_saves_use_the_host_and_keep_failed_writes_dirty() {
             assert_eq!(response.try_recv().unwrap()["ok"], false);
         }
     }
+}
+
+#[test]
+fn dismissing_accounts_cancels_sign_in_before_its_browser_url_arrives() {
+    let mut h = crate::scenario::Harness::new();
+    fixture(&mut h.app, &h.ctx);
+    h.app.parts_library.accounts_open = true;
+    h.app.parts_library.authorization_url = None;
+    h.frames(3);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(!h.app.parts_library.accounts_open);
+    assert!(h.app.parts_library.account_actions.iter().any(|action| matches!(action, AccountAction::Cancel)));
 }

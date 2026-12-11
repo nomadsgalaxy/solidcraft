@@ -798,7 +798,7 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
             acts.refresh = true;
         }
     }
-    let detail_height = if app.parts_library.selected.is_some() { (ui.available_height() * 0.4).min(t.control_height * 8.0) } else { 0.0 };
+    let detail_height = if app.parts_library.selected.is_some() { t.control_height * 8.0 } else { 0.0 };
     let header_height = ui.cursor().top() - top;
     let layout = crate::ui_kit::CatalogLayout::new(ui, "parts_library_catalog", 2);
     let body_height = layout.body(ui, |ui| {

@@ -256,11 +256,9 @@ pub(super) fn write(app: &mut SolveApp, id: &str, params: &Value) -> Option<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn failed_server_reply_retains_its_draft_and_does_not_write_a_sidecar() {
+    fn fixture(preview: bool) -> SolveApp {
         let mut app = crate::test_support::sample_app();
-        let ctx = crate::fonts::test_context();
-        app.session.path = Some("/server/teams/example/part.solidcraft".into());
+        app.session.path = (!preview).then(|| "/server/teams/example/part.solidcraft".into());
         let source = crate::parts_library::provider::Source {
             id: crate::parts_library::provider::SourceId("example".into()),
             account: AccountId("reviewer".into()),
@@ -270,12 +268,37 @@ mod tests {
             connection: crate::parts_library::provider::Connection::Connected,
             unread: 0,
         };
-        let item = serde_json::from_value(json!({"id":"part","name":"part.solidcraft","path":"teams/example/part.solidcraft","kind":"file","can":{"view":true,"download":true,"edit":true,"comment":true}})).unwrap();
+        let item = serde_json::from_value(json!({"id":"part","name":"part.solidcraft","path":"teams/example/part.solidcraft","kind":"file","can":{"view":true,"download":!preview,"edit":!preview,"comment":true}})).unwrap();
         app.parts_library.provider.sources.push(source.clone());
         crate::parts_library::bind_document(&mut app, source, item);
         app.services.team_http = Some(Box::new(|_, sender| {
             let _ = sender.send(Err("Server unavailable".into()));
         }));
+        app
+    }
+    #[test]
+    fn preview_comments_use_the_remote_target_without_a_local_design_path() {
+        let mut app = fixture(true);
+        let ctx = crate::fonts::test_context();
+        assert!(poll(&mut app, &ctx));
+        app.review.open = true;
+        app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        app.review.pointer = None;
+        app.viewport.mouse = None;
+        assert!(app.session.path.is_none());
+        assert!(app.session.read_only);
+        assert!(super::has_target(&app));
+        assert!(super::take_key(&mut app, "M"));
+        assert!(app.review.placing);
+        app.review.placing = false;
+        app.review.server.as_mut().unwrap().binding.item.can.comment = false;
+        assert!(!super::take_key(&mut app, "M"));
+        assert!(!app.review.placing);
+    }
+    #[test]
+    fn failed_server_reply_retains_its_draft_and_does_not_write_a_sidecar() {
+        let mut app = fixture(false);
+        let ctx = crate::fonts::test_context();
         assert!(poll(&mut app, &ctx));
         app.review.reply = "Keep this draft".into();
         app.review.server.as_mut().unwrap().ids.insert("thread-1".into(), 1);

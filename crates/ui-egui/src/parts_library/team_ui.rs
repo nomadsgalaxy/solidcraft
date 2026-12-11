@@ -339,41 +339,45 @@ pub(super) fn detail_card(app: &SolveApp, ui: &mut egui::Ui, acts: &mut Acts, he
     ui.separator();
     let remote = remote_entry(app, &selected.path);
     ui_kit::section_heading(ui, &selected.name);
-    egui::ScrollArea::vertical().id_salt("library_detail").max_height((height - Tokens::get().control_height * 2.0).max(0.0)).show(ui, |ui| {
-        ui.label(match selected.kind {
-            Kind::Design => tr!("library.design_file"),
-            Kind::Folder => tr!("library.folder_kind"),
-            Kind::Step => "STEP",
-            Kind::Mesh => tr!("library.mesh_kind"),
+    let metadata =
+        egui::ScrollArea::vertical().id_salt("library_detail").max_height((height - Tokens::get().control_height * 2.0).max(0.0)).show(ui, |ui| {
+            ui.label(match selected.kind {
+                Kind::Design => tr!("library.design_file"),
+                Kind::Folder => tr!("library.folder_kind"),
+                Kind::Step => "STEP",
+                Kind::Mesh => tr!("library.mesh_kind"),
+            });
+            if let Some(entry) = &remote {
+                if let Some(author) = &entry.modified_by {
+                    ui_kit::value_row(ui, tr!("library.modified_by"), author);
+                }
+                if let Some(modified) = entry.modified {
+                    ui_kit::value_row(ui, tr!("library.modified"), &crate::home::recent_time_at(app, modified, (crate::now_ms() / 1000.0) as u64));
+                }
+                if let Some(listing) = app.parts_library.provider.listing.as_ref().filter(|listing| !listing.ancestors.is_empty()) {
+                    let location =
+                        ui_kit::value_row(ui, tr!("library.location"), &listing.ancestors.iter().map(location_label).collect::<Vec<_>>().join(" / "));
+                    crate::scenario::publish_rect("library:detail_location", location.rect);
+                }
+                ui_kit::value_row(
+                    ui,
+                    tr!("library.access"),
+                    if entry.can.edit {
+                        tr!("library.writable")
+                    } else if entry.can.download {
+                        tr!("library.read_only")
+                    } else {
+                        tr!("library.preview_only")
+                    },
+                );
+                if let Some(size) = entry.size {
+                    ui_kit::value_row(ui, tr!("library.size"), &tr!("library.bytes", n = &size.to_string()));
+                }
+            } else if app.parts_library.provider.active.is_none() {
+                ui_kit::value_row(ui, tr!("library.location"), &selected.path.to_string_lossy());
+            }
         });
-        if let Some(entry) = &remote {
-            if let Some(listing) = app.parts_library.provider.listing.as_ref().filter(|listing| !listing.ancestors.is_empty()) {
-                ui_kit::value_row(ui, tr!("library.location"), &listing.ancestors.iter().map(location_label).collect::<Vec<_>>().join(" / "));
-            }
-            ui_kit::value_row(
-                ui,
-                tr!("library.access"),
-                if entry.can.edit {
-                    tr!("library.writable")
-                } else if entry.can.download {
-                    tr!("library.read_only")
-                } else {
-                    tr!("library.preview_only")
-                },
-            );
-            if let Some(size) = entry.size {
-                ui_kit::value_row(ui, tr!("library.size"), &tr!("library.bytes", n = &size.to_string()));
-            }
-            if let Some(modified) = entry.modified {
-                ui_kit::value_row(ui, tr!("library.modified"), &crate::home::recent_time_at(app, modified, (crate::now_ms() / 1000.0) as u64));
-            }
-            if let Some(author) = &entry.modified_by {
-                ui_kit::value_row(ui, tr!("library.modified_by"), author);
-            }
-        } else if app.parts_library.provider.active.is_none() {
-            ui_kit::value_row(ui, tr!("library.location"), &selected.path.to_string_lossy());
-        }
-    });
+    crate::scenario::publish_rect("library:detail_metadata", metadata.inner_rect);
     ui.horizontal_wrapped(|ui| {
         let can_open = remote.as_ref().is_none_or(|e| e.can.view)
             && app.parts_library.provider.source().is_none_or(|source| source.connection == provider::Connection::Connected);
@@ -509,7 +513,7 @@ pub fn accounts_window(app: &mut SolveApp, ctx: &egui::Context) {
         });
     });
     app.parts_library.accounts_open = !closed && action == ui_kit::Action::None;
-    if !app.parts_library.accounts_open && app.parts_library.authorization_url.is_some() {
+    if !app.parts_library.accounts_open {
         app.parts_library.account_actions.push(AccountAction::Cancel);
     }
 }
