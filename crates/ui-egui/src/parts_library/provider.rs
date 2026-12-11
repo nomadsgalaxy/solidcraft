@@ -504,3 +504,7 @@ mod nullable_metadata_tests {
         assert_eq!(c.source().unwrap().connection, Connection::Connected);
     }
 }
+
+#[cfg(test)]
+#[path = "provider_verify.rs"]
+mod verify;
