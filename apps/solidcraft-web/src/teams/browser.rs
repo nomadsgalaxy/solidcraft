@@ -777,7 +777,7 @@ impl App {
         let mut endpoint = form.get_attribute("data-endpoint").unwrap_or_default();
         if (self.page().area.starts_with("public") || (method == "POST" && endpoint.ends_with("/links")))
             && !value("password").is_empty()
-            && !solidcraft_ui_egui::data_panel::link_password_valid(&value("password"))
+            && !solidcraft_ui_egui::team_protocol::link_password_valid(&value("password"))
         {
             return Err(solidcraft_ui_egui::tr!("teams.link_password_length").into());
         }
@@ -801,10 +801,10 @@ impl App {
         let mut body = form_value(&fields)?;
         if endpoint.ends_with("/links") && method == "POST" {
             set_field(&mut body, "mode", serde_json::json!(if value("_download") == "true" { "download" } else { "view" }))?;
-            if value("password").is_empty() {
-                if let Some(b) = body.as_object_mut() {
-                    b.remove("password");
-                }
+            if value("password").is_empty()
+                && let Some(b) = body.as_object_mut()
+            {
+                b.remove("password");
             }
             if !value("_expires").is_empty() {
                 let seconds = js_sys::Date::new(&JsValue::from_str(&value("_expires"))).get_time() / 1000.0;
@@ -985,7 +985,7 @@ impl App {
         };
         let etag = button.closest("[data-etag]").ok().flatten().and_then(|el| el.get_attribute("data-etag")).filter(|s| !s.is_empty());
         let result = if etag.is_some() {
-            request_with_match(&method, &endpoint, body.as_ref(), etag.as_deref()).await
+            request_with_match(&method, &endpoint, body.as_ref(), etag.as_deref(), None).await
         } else {
             request(&method, &endpoint, body.as_ref(), self.version.get()).await
         };
@@ -1144,10 +1144,19 @@ pub(crate) async fn request(method: &str, endpoint: &str, body: Option<&Value>, 
     }
     let directory = endpoint.starts_with("/teams") || endpoint.starts_with("/admin/users") || matches!(endpoint, "/admin/settings" | "/admin/grants");
     let etag = version.filter(|_| directory).map(|v| format!("\"{v}\""));
-    request_with_match(method, endpoint, body, etag.as_deref()).await
+    request_with_match(method, endpoint, body, etag.as_deref(), None).await
 }
 
-async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, etag: Option<&str>) -> Result<Value, String> {
+pub(crate) const ACCOUNT_CHANGED: &str = "account_changed";
+
+pub(crate) async fn bound_request(method: &str, endpoint: &str, body: Option<&Value>, subject: &str) -> Result<Value, String> {
+    if !endpoint.starts_with('/') || endpoint.starts_with("//") {
+        return Err(solidcraft_ui_egui::tr!("teams.request_refused").into());
+    }
+    request_with_match(method, endpoint, body, None, Some(subject)).await
+}
+
+async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, etag: Option<&str>, subject: Option<&str>) -> Result<Value, String> {
     let init = web_sys::RequestInit::new();
     init.set_method(method);
     init.set_credentials(if endpoint.starts_with("/s/") { web_sys::RequestCredentials::Omit } else { web_sys::RequestCredentials::SameOrigin });
@@ -1155,6 +1164,9 @@ async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, 
     init.set_cache(web_sys::RequestCache::NoStore);
     let headers = web_sys::Headers::new().map_err(js_error)?;
     headers.set("Accept", "application/json").map_err(js_error)?;
+    if let Some(subject) = subject {
+        headers.set("X-SolidCraft-Subject", subject).map_err(js_error)?;
+    }
     if endpoint.starts_with("/s/") {
         LINK_PASSWORD.with(|p| crate::link_password::set(&headers, &p.borrow()).map_err(js_error))?;
     }
@@ -1176,6 +1188,9 @@ async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, 
     .map_err(js_error)?
     .dyn_into::<web_sys::Response>()
     .map_err(js_error)?;
+    if subject.is_some() && response.status() == 401 {
+        return Err("session_expired".into());
+    }
     decode_response(response).await
 }
 async fn decode_response(response: web_sys::Response) -> Result<Value, String> {
@@ -1186,12 +1201,12 @@ async fn decode_response(response: web_sys::Response) -> Result<Value, String> {
     if response.headers().get("Content-Length").ok().flatten().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > MAX_JSON as u64) {
         return Err(solidcraft_ui_egui::tr!("teams.the_server_reply_exceeds_16_mib").into());
     }
-    let body = JsFuture::from(response.text().map_err(js_error)?).await.map_err(js_error)?.as_string().unwrap_or_default();
-    if body.len() > MAX_JSON {
-        return Err(solidcraft_ui_egui::tr!("teams.the_server_reply_exceeds_16_mib").into());
-    }
+    let body = crate::http_body::read(&response, MAX_JSON).await?;
     let value: Value =
-        serde_json::from_str(&body).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_reply", status = &response.status().to_string()))?;
+        serde_json::from_slice(&body).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_reply", status = &response.status().to_string()))?;
+    if response.status() == 409 && value["code"] == ACCOUNT_CHANGED {
+        return Err(ACCOUNT_CHANGED.into());
+    }
     if !response.ok() {
         return Err(match response.status() {
             401 if value["code"] == "password" => "password".into(),

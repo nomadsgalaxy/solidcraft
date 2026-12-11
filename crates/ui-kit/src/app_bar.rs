@@ -540,15 +540,40 @@ pub enum Control<'a> {
     Separator,
     Space,
     Documents,
-    Icon { icon: &'a str, size: f32, enabled: bool },
-    Command { icon: &'a str, enabled: bool },
-    File { label: &'a str, enabled: bool, open: bool },
-    Pill { data: Pill<'a>, lift: f32, veil: f32, focused: bool },
-    Report { label: &'a str, labelled: bool },
+    Icon {
+        icon: &'a str,
+        size: f32,
+        enabled: bool,
+    },
+    Command {
+        icon: &'a str,
+        enabled: bool,
+    },
+    File {
+        label: &'a str,
+        enabled: bool,
+        open: bool,
+    },
+    Pill {
+        data: Pill<'a>,
+        lift: f32,
+        veil: f32,
+        focused: bool,
+    },
+    Report {
+        label: &'a str,
+        labelled: bool,
+    },
     /// The nine-square Hub button, held while its panel is open.
-    Hub { enabled: bool, open: bool },
+    Hub {
+        enabled: bool,
+        open: bool,
+    },
     Version(&'a str),
-    Assistant { state: crate::AssistantEntryState, open: bool },
+    Assistant {
+        state: crate::AssistantEntryState,
+        open: bool,
+    },
 }
 
 pub fn editing(ctx: &egui::Context, active: bool, lifted: Option<String>) {

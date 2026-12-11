@@ -149,6 +149,7 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
                 bad.push(format!("{}: active dialog {w} px is narrower than {DIALOG_MIN_W}", spec.id));
             }
         }
+        h.app.teams.accounts_open = false;
         h.app.dialog = None;
         h.app.params = None;
         h.app.design_properties = None;

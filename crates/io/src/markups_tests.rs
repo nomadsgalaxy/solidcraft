@@ -96,13 +96,13 @@ fn the_check_refuses_what_a_set_must_not_hold() {
     assert!(bad(&|s| s.markups[0].thread[0].text = "x".repeat(MAX_NOTE + 1)), "a note too long");
     // Anyone but the maker writes at most MAX_REPLY characters.
     assert!(bad(&|s| s.markups[0].thread.push(Message { by: "agent".into(), at: 2, text: "x".repeat(MAX_REPLY + 1) })));
-    assert!(!bad(&|s| s.markups[0].thread.push(Message { by: "R".into(), at: 2, text: "x".repeat(MAX_REPLY + 1) })));
+    assert!(bad(&|s| s.markups[0].thread.push(Message { by: "R".into(), at: 2, text: "x".repeat(MAX_REPLY + 1) })));
 }
 
 #[test]
 fn a_reply_too_long_says_the_limit_its_length_and_how_far_over() {
-    let e = check_text(&"x".repeat(658), MAX_REPLY).unwrap_err();
-    assert!(e.contains("280") && e.contains("658") && e.contains("378 over"), "{e}");
+    let e = check_text(&"x".repeat(4001), MAX_REPLY).unwrap_err();
+    assert!(e.contains("4000") && e.contains("4001") && e.contains("1 over"), "{e}");
 }
 
 #[test]

@@ -1,0 +1,19 @@
+[
+  {"note":"Settings offers Preferences and Team accounts; an empty Hub stays closed until opened."},
+  {"click":{"handle":"titlebar:preferences"}},
+  {"until":{"shown_handles":["menu:settings","menu:teams.accounts.menu"]}},
+  {"click":{"handle":"menu:teams.accounts.menu"}},
+  {"until":{"shown":"Server URL"}},
+  {"key":"Escape"},
+  {"click":{"handle":"titlebar:preferences"}},
+  {"until":{"shown_handles":["menu:settings"]}},
+  {"click":{"handle":"menu:settings"}},
+  {"expect":{"prefs":{"dialog":"General"}}},
+  {"key":"Escape"},
+  {"call":"engine.execute","params":{"command":"hub.action","params":{"action":"toggle","visible":true}}},
+  {"until":{"shown":"Connect a hub to browse its projects."}},
+  {"widget":"Connect"},
+  {"until":{"shown":"Team accounts"}},
+  {"key":"Escape"},
+  {"call":"engine.execute","params":{"command":"hub.action","params":{"action":"toggle","visible":false}}}
+]

@@ -3182,3 +3182,11 @@ fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
     assert_eq!(h.app.session.visibility.hidden_sketches, [sketch]);
     assert!(h.app.session.visibility.hidden_bodies.is_empty(), "the body is not what the sketch's eye hid");
 }
+
+#[test]
+fn provider_components_keep_a_source_badge_without_a_device_filename() {
+    let (id,badge)=crate::browser_links::badge_of(&json!({"component":7,"reference":{"backend":"solidcraft-server","source":"https://cad.example.org","item":"teams/example/fixture/Bracket.solidcraft","revision":"one"}})).unwrap();
+    assert_eq!(id, 7);
+    assert_eq!((badge.state, badge.note), (LinkState::Unchecked, Some("document.provider_source")));
+    assert_eq!(badge.file, "https://cad.example.org / teams/example/fixture/Bracket.solidcraft");
+}

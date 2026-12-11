@@ -1,0 +1,20 @@
+{
+  "en": {
+    "cmd.hub.action": "Hub Action",
+    "cmd.hub.connect": "Connect Hub",
+    "cmd.hub.inspect": "Inspect Hub",
+    "hub.connect_hint": "Connect a hub to browse its projects.",
+    "hub.connected": "Connected",
+    "hub.insert_unavailable": "Linked insertion is unavailable for this hub.",
+    "hub.kind_file": "File",
+    "hub.limit": "Some items are not shown.",
+    "hub.loading": "Loading…",
+    "hub.name_invalid": "Use one name without slashes, backslashes or colons.",
+    "hub.owner": "Owner",
+    "hub.permission_required": "You do not have permission for this action.",
+    "hub.refresh": "Refresh",
+    "hub.summary": "Summary",
+    "hub.unread": "{n} unread",
+    "hub.unsupported": "This hub does not provide this operation."
+  }
+}

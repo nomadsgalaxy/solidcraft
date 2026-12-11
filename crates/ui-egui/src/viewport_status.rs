@@ -165,6 +165,7 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
         has_key: if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
         editable: if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
         // Escape never ends an isolation; its own key does (#8120).
+        clearable: true,
         clear_key: (effect.id == StatusId::Isolate).then(|| crate::keymap::display_for(app, "browser.unisolate")).flatten(),
     })
 }
@@ -234,7 +235,8 @@ pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
         app.viewport_status.focus_field = None;
     }
     app.viewport_status.live_details = app.preferences.viewport_status_details;
-    let items: Vec<_> = app.session.status_items().iter().filter_map(|effect| presentation(app, effect)).collect();
+    let mut items: Vec<_> = app.session.status_items().iter().filter_map(|effect| presentation(app, effect)).collect();
+    items.extend(document_items(app));
     if app.viewport_status.open_key.as_ref().is_some_and(|open| !items.iter().any(|item| item.has_key && &item.id == open)) {
         ui_kit::dismiss_details_popups(ctx);
         if ui_kit::details_field_owns_focus(ctx) || ui_kit::details_control_owns_focus(ctx) {
@@ -267,10 +269,49 @@ pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport_status.suspend_summary(ctx, higher_owner);
 }
 
+fn document_items(app: &SolveApp) -> Vec<StatusItem> {
+    let Some(binding) = app.teams.bindings.get(&app.session.uid).filter(|binding| binding.matches_path(app.session.path.as_deref())) else {
+        return Vec::new();
+    };
+    let mut labels = Vec::new();
+    if app.session.read_only {
+        labels.push(crate::tr!("library.read_only"));
+    }
+    if app.teams.changed_accounts.contains(&(binding.origin.clone(), binding.account.clone())) {
+        labels.push(crate::tr!("library.account_changed_status"));
+    } else {
+        let source = app.teams.provider.sources.iter().find(|source| source.origin == binding.origin && source.account == binding.account);
+        use crate::parts_library::provider::Connection;
+        match source.map(|source| source.connection.clone()) {
+            Some(Connection::Connected) => {}
+            Some(Connection::Disconnected) => labels.push(crate::tr!("library.disconnected_status")),
+            Some(Connection::Expired) => labels.push(crate::tr!("library.session_expired_status")),
+            _ => labels.push(crate::tr!("library.signed_out")),
+        }
+    }
+    if app.teams.save_failed.contains(&app.session.uid) {
+        labels.push(crate::tr!("library.save_failed_status"));
+    }
+    labels
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| StatusItem {
+            id: format!("team_document:{index}"),
+            kind: StatusKind::Attention,
+            name: label.into(),
+            setting: String::new(),
+            has_key: false,
+            editable: false,
+            clear_key: None,
+            clearable: false,
+        })
+        .collect()
+}
+
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect) {
     reconcile(app, ctx);
     // The Isolate pill shows with the analysis and section statuses off too; only it then.
-    if !enabled(app) && !isolate_pill(app) {
+    if !enabled(app) && !isolate_pill(app) && document_items(app).is_empty() {
         app.viewport_status.open_key = None;
         return;
     }
@@ -279,7 +320,8 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     if !app.preferences.viewport_analysis_status && !app.preferences.viewport_section_status && !isolate_pill(app) {
         app.viewport_status.open_key = None;
     }
-    let items: Vec<_> = effects.iter().filter_map(|effect| presentation(app, effect)).collect();
+    let mut items: Vec<_> = effects.iter().filter_map(|effect| presentation(app, effect)).collect();
+    items.extend(document_items(app));
     if items.is_empty() {
         app.viewport_status = Default::default();
         return;

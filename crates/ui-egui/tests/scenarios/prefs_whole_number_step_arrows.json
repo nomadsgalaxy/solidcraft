@@ -1,6 +1,8 @@
 [
   {"note": "#11829: Length decimals, Angle decimals and Parameter list rows under Preferences > Design have step arrows at their right edge, as a pattern's quantity has: each click steps by one and stops at the field's limits."},
   {"click": {"handle": "titlebar:preferences"}},
+  {"until": {"shown_handles": ["menu:settings"]}},
+  {"click": {"handle": "menu:settings"}},
   {"click": {"handle": "prefs:page:Design"}},
   {"expect": {"prefs": {"dialog": "Design", "length_decimals": 2, "angle_decimals": 1, "parameter_list_rows": 50}}},
   {"click": {"handle": "dialog:Length decimals up"}},

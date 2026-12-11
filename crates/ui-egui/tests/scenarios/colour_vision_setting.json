@@ -2,6 +2,8 @@
   {"note": "Colour vision lives on Appearance: choices apply immediately; Cancel restores them, OK keeps them, and Appearance defaults reset them. Use English for exact captions. Page scrolling preserves the fixed window width."},
   {"call": "ui.prefs", "params": {"language": "en"}},
   {"click": {"handle": "titlebar:preferences"}},
+  {"until": {"shown_handles": ["menu:settings"]}},
+  {"click": {"handle": "menu:settings"}},
   {"expect": {"prefs": {"dialog": "General", "color_vision": "off"}, "same_width": "prefs:window"}},
   {"click": {"handle": "prefs:page:Appearance"}},
   {"call": "ui.scroll", "params": {"x": 1000, "y": 500, "delta": -5000}},

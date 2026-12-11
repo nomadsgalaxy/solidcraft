@@ -395,7 +395,9 @@ fn a_cylinder_without_references_stays_at_its_base() {
     let mut s = plate();
     run(&mut s, "solid.cylinder", standing(json!([])));
     assert!(cylinder(&s).1.is_empty());
-    assert!(!s.doc.to_json().contains("references"), "a cylinder without references is saved as before");
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["type"], "cylinder");
+    assert!(saved.get("references").is_none(), "a cylinder without references is saved as before: {saved}");
     pin_at(&s, 30.0, 25.0);
     run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
     pin_at(&s, 30.0, 25.0);
@@ -854,7 +856,9 @@ fn a_cone_without_references_stays_at_its_base() {
     let mut s = plate();
     run(&mut s, "solid.cone", standing_cone(json!([])));
     assert!(cone(&s).1.is_empty());
-    assert!(!s.doc.to_json().contains("references"), "a cone without references is saved as before");
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["type"], "cone");
+    assert!(saved.get("references").is_none(), "a cone without references is saved as before: {saved}");
     cone_at(&s, 30.0, 25.0);
     run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
     cone_at(&s, 30.0, 25.0);

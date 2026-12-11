@@ -35,6 +35,8 @@ pub struct StatusItem {
     /// The key that turns this effect off, for the close button's hint; `None` keeps the hint's
     /// Escape.
     pub clear_key: Option<String>,
+    /// A permission or connection state stays visible until its owner resolves it.
+    pub clearable: bool,
 }
 
 /// The close button's hint: its own key when the effect names one, else Escape's.
@@ -268,12 +270,14 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
                         state.open_key = if open { None } else { Some(item.id.clone()) };
                     }
                 }
-                let label = solidcraft_ui_text::format("ui.viewport_status_clear", &[("name", &item.name)]);
-                let hint = clear_hint(item);
-                let response = icon_action(ui, item, "close", "close", &label, &hint, false);
-                state.focus_ids.push(response.id);
-                if response.clicked() {
-                    action = Some(StatusAction::Clear(item.id.clone()));
+                if item.clearable {
+                    let label = solidcraft_ui_text::format("ui.viewport_status_clear", &[("name", &item.name)]);
+                    let hint = clear_hint(item);
+                    let response = icon_action(ui, item, "close", "close", &label, &hint, false);
+                    state.focus_ids.push(response.id);
+                    if response.clicked() {
+                        action = Some(StatusAction::Clear(item.id.clone()));
+                    }
                 }
             });
         })
@@ -446,23 +450,27 @@ pub fn viewport_status_summary(
                             key.aliases.push(target(item, "key"));
                             children.push(key);
                         }
-                        let label = solidcraft_ui_text::format("ui.viewport_status_clear", &[("name", &item.name)]);
-                        let mut clear = super::Item::action(&target(item, "close"), &label, "close");
-                        clear.tip = Some(clear_hint(item));
-                        clear.params = Some(serde_json::json!({"status":item.id,"kind":"clear"}));
-                        clear.aliases.push(target(item, "close"));
                         let mut row = super::Item::submenu(&target(item, "item"), &item.name, item.kind.icon(), children);
-                        row.secondary = Some(Box::new(clear));
+                        if item.clearable {
+                            let label = solidcraft_ui_text::format("ui.viewport_status_clear", &[("name", &item.name)]);
+                            let mut clear = super::Item::action(&target(item, "close"), &label, "close");
+                            clear.tip = Some(clear_hint(item));
+                            clear.params = Some(serde_json::json!({"status":item.id,"kind":"clear"}));
+                            clear.aliases.push(target(item, "close"));
+                            row.secondary = Some(Box::new(clear));
+                        }
                         row.shortcut = item.setting.clone();
                         row.aliases.extend([target(item, "item"), target(item, "name"), target(item, "icon")]);
                         entries.push(row);
                     }
-                    entries.push(super::Item::sep());
-                    let mut clear =
-                        super::Item::action("viewport_status_clear_all", solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_clear"), "")
-                            .key("Esc");
-                    clear.params = Some(serde_json::json!({"kind":"clear_all"}));
-                    entries.push(clear);
+                    if items.iter().any(|item| item.clearable) {
+                        entries.push(super::Item::sep());
+                        let mut clear =
+                            super::Item::action("viewport_status_clear_all", solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_clear"), "")
+                                .key("Esc");
+                        clear.params = Some(serde_json::json!({"kind":"clear_all"}));
+                        entries.push(clear);
+                    }
                     super::Menu::button_items_output(&response, &entries)
                 } else {
                     super::MenuOutput::default()

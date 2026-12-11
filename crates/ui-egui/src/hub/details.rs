@@ -1,13 +1,13 @@
-//! The card an arrow at the end of a design's row opens: what the design is, who saved it last, its
+//! The card an arrow at the end of a design's row opens: what the design is, its owner and modification time, its
 //! versions, the designs it uses and its drawings.
 
 use egui::{Align2, FontId, Id, Rect, RectAlign, Response, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
-use super::items::{author, kind_icon, kind_name, saved};
-use super::mock::{Node, NodeId};
+use super::items::{kind_icon, kind_name, saved};
+use super::provider::{Node, NodeId};
 use super::{Act, HubState, animated, opened};
-use crate::ui_kit::{self, Container, Surface};
+use crate::ui_kit::{self, BackingTooltipExt as _, Container, Surface};
 
 const WIDTH: f32 = 324.0;
 const HEAD: f32 = 92.0;
@@ -23,6 +23,7 @@ const UNFOLD_S: f32 = 0.2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
+    Summary,
     Versions,
     Uses,
     Drawings,
@@ -46,6 +47,7 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
         ctx.request_repaint();
     }
     let full = HEAD + TABS + LIST;
+    let width = WIDTH.min((ctx.content_rect().width() - t.space_24).max(1.0));
     let frame = Container::menu_frame().inner_margin(egui::Margin::ZERO);
     let gap = POINT;
     // Under the item where the window has room for the whole card, else over it, so the card does
@@ -62,11 +64,11 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
         .align(align)
         .align_alternatives(&[])
         .gap(gap)
-        .width(WIDTH)
+        .width(width)
         .frame(frame)
         .show(|ui| {
-            let (shown, _) = ui.allocate_exact_size(vec2(WIDTH, full * grown.max(0.05)), Sense::hover());
-            let card = Rect::from_min_size(shown.min, vec2(WIDTH, full));
+            let (shown, _) = ui.allocate_exact_size(vec2(width, full * grown.max(0.05)), Sense::hover());
+            let card = Rect::from_min_size(shown.min, vec2(width, full));
             let mut body = ui.new_child(UiBuilder::new().id_salt("sc_hub_details").max_rect(card));
             body.set_clip_rect(shown.intersect(ui.clip_rect()));
             body.multiply_opacity(grown);
@@ -75,13 +77,17 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
                 point(&ctx, ui.layer_id(), shown, arrow.center().x, below, grown);
             }
             head(&body, card.with_max_y(card.top() + HEAD), node);
-            let strip = Rect::from_min_size(pos2(card.left(), card.top() + HEAD), vec2(WIDTH, TABS)).shrink2(vec2(t.space_14, 0.0));
+            let strip = Rect::from_min_size(pos2(card.left(), card.top() + HEAD), vec2(width, TABS)).shrink2(vec2(t.space_14, 0.0));
             tabs(hub, &body, strip, node, &mut tab);
             let list = Rect::from_min_max(pos2(card.left() + t.space_8, strip.bottom() + t.space_4), card.max - Vec2::splat(t.space_6));
             let clip = list.intersect(body.clip_rect());
             let mut inner = body.new_child(UiBuilder::new().id_salt(("sc_hub_details_list", tab as u8)).max_rect(list));
             inner.set_clip_rect(clip);
             act = match tab {
+                Tab::Summary => {
+                    metadata(&mut inner, node);
+                    None
+                }
                 Tab::Versions => {
                     versions(&mut inner, node);
                     None
@@ -109,23 +115,48 @@ fn point(ctx: &egui::Context, layer: egui::LayerId, card: Rect, x: f32, below: b
     painter.add(egui::Shape::line(corners.to_vec(), Stroke::new(border.width, border.color.gamma_multiply(opacity))));
 }
 
-fn drawings(hub: &HubState, node: &Node) -> Vec<NodeId> {
-    hub.hub().map(|h| h.drawings_of(node.id)).unwrap_or_default()
+fn drawings(_hub: &HubState, node: &Node) -> Vec<NodeId> {
+    node.drawings.clone()
 }
 
-/// The name, what it is, and who saved it last.
+fn metadata(ui: &mut Ui, node: &Node) {
+    egui::ScrollArea::vertical().id_salt("hub_metadata").show(ui, |ui| {
+        if let Some(owner) = &node.owner {
+            ui_kit::value_row(ui, tr!("hub.owner"), owner);
+        }
+        if let Some(modified) = node.modified {
+            ui_kit::value_row(ui, tr!("library.modified"), &saved(modified));
+        }
+        if let Some(size) = node.size {
+            ui_kit::value_row(ui, tr!("library.size"), &tr!("library.bytes", n = &size.to_string()));
+        }
+        ui_kit::value_row(ui, tr!("library.location"), &node.location);
+        ui_kit::value_row(
+            ui,
+            tr!("library.access"),
+            if node.abilities.edit {
+                tr!("library.writable")
+            } else if node.abilities.download {
+                tr!("library.read_only")
+            } else {
+                tr!("library.preview_only")
+            },
+        );
+    });
+}
+
+/// The name, what it is, and its modification time.
 fn head(ui: &Ui, rect: Rect, node: &Node) {
     let t = Tokens::get();
     let inner = rect.shrink2(vec2(t.space_14, t.space_12));
     let line = |top: f32, height: f32| Rect::from_min_size(inner.min + vec2(0.0, top), vec2(inner.width(), height));
-    ui_kit::paint_text(ui, line(0.0, 22.0), &node.name, ui_kit::type_face::semibold(t.font_heading + 2.0), t.text, false);
+    ui_kit::paint_text(ui, line(0.0, 22.0), &node.name, ui_kit::type_face::semibold(t.font_heading), t.text, false);
     let kind = line(24.0, 18.0);
     let icon = Rect::from_center_size(pos2(kind.left() + 7.0, kind.center().y), Vec2::splat(14.0));
     crate::icons::paint_icon(ui.painter(), icon, kind_icon(node), 1.0);
     ui_kit::paint_text(ui, kind.with_min_x(kind.left() + 20.0), kind_name(node), FontId::proportional(t.font_label), t.text_dim, false);
-    if let Some(last) = node.latest() {
-        let text = tr!("hub.last_saved", when = &saved(last.saved), who = author(last.author));
-        ui_kit::paint_text(ui, line(48.0, 18.0), &text, FontId::proportional(t.font_label), t.text, false);
+    if let Some(modified) = node.modified {
+        ui_kit::paint_text(ui, line(48.0, 18.0), &saved(modified), FontId::proportional(t.font_label), t.text, false);
     }
 }
 
@@ -133,36 +164,51 @@ fn head(ui: &Ui, rect: Rect, node: &Node) {
 fn tabs(hub: &HubState, ui: &Ui, strip: Rect, node: &Node, tab: &mut Tab) {
     let t = Tokens::get();
     ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, t.primary_border(t.border));
+    let caps = hub.hub().map(|hub| hub.capabilities).unwrap_or_default();
     let all = [
-        (Tab::Versions, "hub:tab_versions", tr!("hub.versions"), node.versions.len()),
-        (Tab::Uses, "hub:tab_uses", tr!("hub.uses"), node.uses.len()),
-        (Tab::Drawings, "hub:tab_drawings", tr!("hub.drawings"), drawings(hub, node).len()),
+        (Tab::Summary, "hub:tab_summary", tr!("hub.summary"), 0, true),
+        (Tab::Versions, "hub:tab_versions", tr!("hub.versions"), node.versions.len(), caps.versions),
+        (Tab::Uses, "hub:tab_uses", tr!("hub.uses"), node.uses.len(), caps.uses),
+        (Tab::Drawings, "hub:tab_drawings", tr!("hub.drawings"), node.drawings.len(), caps.drawings),
     ];
     let mut x = strip.left();
     let mut under = None;
-    for (this, handle, label, count) in all {
+    for (this, handle, label, count, enabled) in all {
         let current = *tab == this;
         let font = if current { ui_kit::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
-        let ink = if current { t.text } else { t.text_dim };
+        let ink = if !enabled {
+            t.text_dim.gamma_multiply(0.5)
+        } else if current {
+            t.text
+        } else {
+            t.text_dim
+        };
         let name = ui.painter().layout_no_wrap(label.to_string(), font, ink);
-        let count = ui.painter().layout_no_wrap(count.to_string(), FontId::proportional(t.font_small), t.text_dim);
-        let width = name.size().x + t.space_4 + count.size().x + 2.0 * t.space_8;
+        let count = ui.painter().layout_no_wrap(
+            if enabled && this != Tab::Summary { count.to_string() } else { String::new() },
+            FontId::proportional(t.font_small),
+            t.text_dim,
+        );
+        let width = name.rect.width() + t.space_4 + count.rect.width() + 2.0 * t.space_8;
         let rect = Rect::from_min_size(pos2(x, strip.top()), vec2(width, strip.height()));
-        let response = ui.interact(rect, Id::unique(("sc_hub_tab", handle)), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        let response = ui.interact(rect, Id::unique(("sc_hub_tab", handle)), if enabled { Sense::click() } else { Sense::hover() });
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
         crate::scenario::publish_target(handle, rect);
         if response.hovered() && !current {
             ui.painter().rect_filled(rect.shrink2(vec2(0.0, t.space_4)), t.control_radius, t.hover);
         }
         let middle = rect.center().y;
-        let after = rect.left() + t.space_8 + name.size().x + t.space_4;
+        let after = rect.left() + t.space_8 + name.rect.width() + t.space_4;
         ui.painter().galley(pos2(rect.left() + t.space_8, middle - name.size().y / 2.0), name, ink);
         ui.painter().galley(pos2(after, middle - count.size().y / 2.0), count, t.text_dim);
-        if response.clicked() {
+        if response.clicked() && enabled {
             *tab = this;
         }
         if *tab == this {
             under = Some((rect.left() - strip.left(), rect.right() - strip.left()));
+        }
+        if !enabled {
+            response.backing_on_hover_text(tr!("hub.unsupported"));
         }
         x = rect.right();
     }
@@ -194,7 +240,7 @@ fn versions(ui: &mut Ui, node: &Node) {
                 let badge = Rect::from_center_size(pos2(rect.left() + t.space_24, middle), vec2(34.0, 20.0));
                 let (fill, ink) = if current { (t.accent_soft, t.accent) } else { (t.card_fill, t.text_dim) };
                 ui.painter().rect_filled(badge, t.control_radius, fill);
-                let number = format!("v{}", version.number);
+                let number = version.label.clone();
                 ui.painter().text(badge.center(), Align2::CENTER_CENTER, number, ui_kit::type_face::semibold(t.font_small), ink);
                 let left = badge.right() + t.space_10;
                 let mut right = rect.right() - t.space_12;
@@ -203,9 +249,16 @@ fn versions(ui: &mut Ui, node: &Node) {
                     right = tag.left() - t.space_8;
                 }
                 let note = Rect::from_min_max(pos2(left, middle - 17.0), pos2(right, middle));
-                ui_kit::paint_text(ui, note, version.note, FontId::proportional(t.font_label), t.text, false);
+                ui_kit::paint_text(ui, note, &version.note, FontId::proportional(t.font_label), t.text, false);
                 let by = Rect::from_min_max(pos2(left, middle), pos2(right, middle + 16.0));
-                ui_kit::paint_text(ui, by, &format!("{} · {}", author(version.author), saved(version.saved)), small.clone(), t.text_dim, false);
+                ui_kit::paint_text(
+                    ui,
+                    by,
+                    &[version.author.clone(), version.saved.map(saved)].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                    small.clone(),
+                    t.text_dim,
+                    false,
+                );
             }
         },
     );
@@ -232,7 +285,7 @@ fn links(hub: &HubState, ui: &mut Ui, ids: &[NodeId], none: &str) -> Option<Act>
             }
             let icon = Rect::from_center_size(pos2(rect.left() + t.space_16, rect.center().y), Vec2::splat(t.space_16));
             crate::icons::paint_icon(ui.painter(), icon, kind_icon(node), 1.0);
-            let version = node.latest().map(|v| format!("v{}", v.number)).unwrap_or_default();
+            let version = node.latest().map(|v| v.label.clone()).unwrap_or_default();
             let at = pos2(rect.right() - t.space_12, rect.center().y);
             let tag = ui.painter().text(at, Align2::RIGHT_CENTER, version, FontId::proportional(t.font_small), t.text_dim);
             let name = Rect::from_min_max(pos2(icon.right() + t.space_8, rect.top()), pos2(tag.left() - t.space_8, rect.bottom()));

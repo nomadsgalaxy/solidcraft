@@ -1,0 +1,835 @@
+//! SolidCraft-server adapter for the backend-neutral Hub model.
+use super::provider::{self, Connection, Entry, Intent, LocationId, Source, SourceId};
+use crate::{SolveApp, hub::provider as view};
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+const MAX_NODES: usize = 2_000;
+const MAX_SEARCH_PAGES: usize = 128;
+#[derive(Clone)]
+struct Binding {
+    source: Source,
+    location: LocationId,
+    entry: Option<Entry>,
+}
+struct Mutation {
+    hub: String,
+    source: Source,
+    target: Option<view::NodeId>,
+    answer: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+}
+#[derive(Default)]
+struct Scan {
+    queue: VecDeque<(Source, LocationId)>,
+    visited: HashSet<(SourceId, LocationId)>,
+    pages: usize,
+    waiting: bool,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Topology {
+    sources: Vec<(String, String, String, String)>,
+    projects: Vec<(String, String, String, String)>,
+}
+#[derive(Default)]
+pub struct Adapter {
+    topology: Option<Topology>,
+    catalog_revision: u64,
+    dirty: bool,
+    known_roots: HashSet<SourceId>,
+    hubs: BTreeMap<String, view::Hub>,
+    bindings: HashMap<(String, view::NodeId), Binding>,
+    ids: HashMap<(String, SourceId, LocationId), view::NodeId>,
+    serial: u32,
+    active: Option<String>,
+    folder: Option<view::NodeId>,
+    seen: Option<(SourceId, LocationId, String, usize)>,
+    mutation: Option<Mutation>,
+    scan: Option<Scan>,
+    limited: bool,
+}
+fn identity(source: &Source) -> String {
+    format!("solidcraft-server:{}", serde_json::to_string(&(&source.origin, &source.account.0)).unwrap_or_default())
+}
+fn connection(value: &Connection) -> view::Connection {
+    match value {
+        Connection::Connected => view::Connection::Connected,
+        Connection::Disconnected => view::Connection::Disconnected,
+        Connection::SignedOut => view::Connection::SignedOut,
+        Connection::Expired => view::Connection::Expired,
+    }
+}
+impl Adapter {
+    fn add(
+        &mut self,
+        source: &Source,
+        location: LocationId,
+        parent: Option<view::NodeId>,
+        name: String,
+        entry: Option<Entry>,
+    ) -> Option<view::NodeId> {
+        let key = identity(source);
+        if !self.hubs.contains_key(&key) {
+            return None;
+        }
+        let slot = (key.clone(), source.id.clone(), location.clone());
+        let id = if let Some(id) = self.ids.get(&slot) {
+            *id
+        } else {
+            if self.ids.len() >= MAX_NODES {
+                self.limited = true;
+                return None;
+            }
+            self.serial = self.serial.checked_add(1)?;
+            self.ids.insert(slot, self.serial);
+            self.serial
+        };
+        let folder = entry.as_ref().is_none_or(|entry| entry.kind == "folder");
+        let ready = source.connection == Connection::Connected;
+        let capabilities = entry.as_ref().map(|entry| entry.can).unwrap_or_default();
+        let kind = if folder {
+            view::Kind::Folder
+        } else if entry.as_ref().is_some_and(|entry| solidcraft_engine::io::is_design_path(&entry.locator)) {
+            view::Kind::Design { form: view::Form::Unknown }
+        } else {
+            view::Kind::File
+        };
+        if parent == Some(id) || self.hubs.get(&key).is_some_and(|hub| hub.path(parent).contains(&id)) {
+            return None;
+        }
+        let node = view::Node {
+            key: entry.as_ref().map(|entry| entry.id.0.clone()).unwrap_or_else(|| name_of_location(&location)),
+            id,
+            parent,
+            name,
+            kind,
+            abilities: view::Abilities {
+                open: ready && (entry.is_none() || capabilities.view || capabilities.list),
+                insert: ready && capabilities.download && matches!(kind, view::Kind::Design { .. }),
+                rename: ready && entry.is_some() && capabilities.moving,
+                delete: ready && entry.is_some() && capabilities.delete,
+                edit: capabilities.edit,
+                download: capabilities.download,
+            },
+            owner: entry.as_ref().and_then(|entry| entry.owner.clone()),
+            modified: entry.as_ref().and_then(|entry| entry.modified.map(view::Saved::Timestamp)),
+            size: entry.as_ref().and_then(|entry| entry.size),
+            location: entry.as_ref().map(|entry| entry.locator.clone()).unwrap_or_else(|| name_of_location(&location)),
+            count: entry.as_ref().and_then(|entry| entry.count),
+            sync: None,
+            versions: Vec::new(),
+            uses: Vec::new(),
+            drawings: Vec::new(),
+        };
+        if let Some(hub) = self.hubs.get_mut(&key) {
+            if let Some(old) = hub.nodes.iter_mut().find(|node| node.id == id) {
+                if *old != node {
+                    *old = node;
+                    self.dirty = true;
+                }
+            } else {
+                hub.nodes.push(node);
+                self.dirty = true;
+            }
+        }
+        self.bindings.insert((key, id), Binding { source: source.clone(), location, entry });
+        Some(id)
+    }
+    fn sources(&mut self, app: &SolveApp) {
+        let mut sources = app.teams.provider.sources.clone();
+        sources.sort_by_key(|source| self.active.as_deref() != Some(identity(source).as_str()));
+        let mut signature = sources
+            .iter()
+            .map(|source| (source.id.0.clone(), source.account.0.clone(), source.label.clone(), source.location.0.clone()))
+            .collect::<Vec<_>>();
+        signature.sort();
+        if self.catalog_revision != app.teams.catalog_revision || self.topology.as_ref().is_none_or(|topology| topology.sources != signature) {
+            let mut topology = Topology {
+                sources: signature,
+                projects: app
+                    .teams
+                    .project_names
+                    .iter()
+                    .map(|((origin, account, location), name)| (origin.clone(), account.0.clone(), location.0.clone(), name.clone()))
+                    .collect(),
+            };
+            topology.projects.sort();
+            if self.topology.as_ref() != Some(&topology) {
+                for hub in self.hubs.values_mut() {
+                    hub.nodes.clear();
+                }
+                self.bindings.clear();
+                self.ids.clear();
+                self.known_roots.clear();
+                self.seen = None;
+                self.folder = None;
+                self.scan = None;
+                self.limited = false;
+                self.dirty = true;
+            }
+            self.topology = Some(topology);
+            self.catalog_revision = app.teams.catalog_revision;
+        }
+        let live: HashSet<_> = sources.iter().map(identity).collect();
+        self.hubs.retain(|key, _| live.contains(key));
+        self.ids.retain(|(key, _, _), _| live.contains(key));
+        self.bindings.retain(|(key, _), _| live.contains(key));
+        for source in &sources {
+            let key = identity(source);
+            let unread = app.teams.attention_counts.get(&(source.origin.clone(), source.account.clone())).copied().unwrap_or(0);
+            if !self.hubs.contains_key(&key) {
+                self.dirty = true;
+            }
+            let hub = self.hubs.entry(key.clone()).or_insert_with(|| view::Hub {
+                id: key.clone(),
+                name: format!("{} · {}", source.origin, source.account.0),
+                nodes: Vec::new(),
+                connection: connection(&source.connection),
+                attention: unread,
+                capabilities: Default::default(),
+            });
+            let changed = hub.connection != connection(&source.connection);
+            let attention_changed = hub.attention != unread;
+            hub.connection = connection(&source.connection);
+            hub.attention = unread;
+            if changed || attention_changed {
+                self.seen = None;
+                self.dirty = true;
+            }
+
+            if matches!(source.connection, Connection::SignedOut | Connection::Expired) {
+                if !hub.nodes.is_empty() {
+                    hub.nodes.clear();
+                    self.dirty = true;
+                }
+                self.bindings.retain(|(account, _), _| account != &key);
+                continue;
+            }
+            for ((_, _), binding) in self.bindings.iter_mut() {
+                if binding.source.id == source.id {
+                    binding.source = source.clone();
+                }
+            }
+            if changed {
+                for node in &mut hub.nodes {
+                    if let Some(binding) = self.bindings.get(&(key.clone(), node.id)) {
+                        let can = binding.entry.as_ref().map(|entry| entry.can).unwrap_or_default();
+                        node.abilities.open = source.connection == Connection::Connected && (binding.entry.is_none() || can.view || can.list);
+                        node.abilities.rename = source.connection == Connection::Connected && binding.entry.is_some() && can.moving;
+                        node.abilities.delete = source.connection == Connection::Connected && binding.entry.is_some() && can.delete;
+                        node.abilities.insert =
+                            source.connection == Connection::Connected && can.download && matches!(node.kind, view::Kind::Design { .. });
+                    }
+                }
+            }
+            let root = self.add(source, source.location.clone(), None, source.label.clone(), None);
+            if !self.known_roots.contains(&source.id)
+                && app.teams.team_sources.contains(&source.id)
+                && let Some(root) = root
+            {
+                for ((origin, account, location), name) in &app.teams.project_names {
+                    if origin == &source.origin && account == &source.account && location.0.starts_with(&(source.location.0.clone() + "/")) {
+                        self.add(source, location.clone(), Some(root), name.clone(), None);
+                    }
+                }
+            }
+        }
+        if self.active.as_ref().is_none_or(|key| !self.hubs.contains_key(key)) {
+            self.active = self.hubs.keys().next().cloned();
+            self.folder = None;
+            self.scan = None;
+        }
+    }
+    fn activate(&mut self, app: &mut SolveApp, binding: &Binding) {
+        if app.teams.provider.active.as_ref() != Some(&binding.source.id) {
+            super::switch_source(app, Some(binding.source.id.clone()));
+        }
+    }
+    fn browse(&mut self, app: &mut SolveApp, hub: &str, node: Option<view::NodeId>) {
+        self.scan = None;
+        self.active = Some(hub.into());
+        self.folder = node;
+        if let Some(binding) = node.and_then(|node| self.bindings.get(&(hub.into(), node))).cloned() {
+            if !matches!(binding.source.connection, Connection::Connected | Connection::Disconnected) {
+                return;
+            }
+            self.activate(app, &binding);
+            app.teams.provider.filter.clear();
+            app.teams.provider.browse(binding.location);
+        } else if node.is_none() {
+            let preferred = app
+                .teams
+                .provider
+                .sources
+                .iter()
+                .find(|source| identity(source) == hub && source.location.0.starts_with("path:users/"))
+                .or_else(|| app.teams.provider.sources.iter().find(|source| identity(source) == hub))
+                .map(|source| source.id.clone());
+            super::switch_source(app, preferred);
+        }
+        self.seen = None;
+    }
+    fn search(&mut self, app: &mut SolveApp, hub: &str, query: &str) {
+        self.scan = None;
+        if query.trim().is_empty() {
+            self.browse(app, hub, self.folder);
+            return;
+        }
+        let mut scan = Scan::default();
+        for source in &app.teams.provider.sources {
+            if identity(source) == hub && source.connection == Connection::Connected && source.location.0 != "recent" {
+                scan.queue.push_back((source.clone(), source.location.clone()));
+            }
+        }
+        app.teams.provider.filter.clear();
+        self.scan = Some(scan);
+        self.seen = None;
+        // Starting a new scan cancels the previous list, not an open document or save.
+        app.teams.provider.invalidate();
+    }
+    fn resolve(&self, hub: &str, key: &str) -> Option<(view::NodeId, Binding)> {
+        let id = self.hubs.get(hub)?.nodes.iter().find(|node| node.key == key)?.id;
+        Some((id, self.bindings.get(&(hub.into(), id))?.clone()))
+    }
+    fn action(&mut self, app: &mut SolveApp, request: view::Request) {
+        use view::Request::*;
+        app.hub.error = None;
+        app.teams.error = None;
+        let target = match &request {
+            Open { document, .. } | Insert { document, .. } => document.unwrap_or(app.session.uid),
+            _ => app.session.uid,
+        };
+        let details = matches!(&request, Details { .. });
+        let insert = matches!(&request, Insert { .. });
+        match request {
+            Choose { hub } => {
+                if self.hubs.contains_key(&hub) {
+                    if self.active.as_deref() != Some(&hub) {
+                        for old in self.hubs.values_mut() {
+                            old.nodes.clear();
+                        }
+                        self.ids.clear();
+                        self.bindings.clear();
+                        self.known_roots.clear();
+                        self.seen = None;
+                        self.limited = false;
+                        self.dirty = true;
+                        self.active = Some(hub.clone());
+                        self.sources(app);
+                    }
+                    self.browse(app, &hub, None);
+                }
+            }
+            Browse { hub, node } => {
+                if self.hubs.contains_key(&hub) {
+                    let target = node.as_deref().and_then(|key| self.resolve(&hub, key)).map(|(id, _)| id);
+                    if node.is_none() || target.is_some() {
+                        self.browse(app, &hub, target);
+                    }
+                }
+            }
+            Search { hub, query } => {
+                if self.active.as_deref() == Some(&hub) {
+                    self.search(app, &hub, &query);
+                }
+            }
+            Refresh { hub } => {
+                if self.active.as_deref() == Some(&hub) {
+                    if self.folder.is_none()
+                        && let Some(source) = app.teams.provider.sources.iter().find(|source| identity(source) == hub)
+                    {
+                        app.teams.account_actions.push(super::AccountAction::Refresh(source.id.clone()));
+                    }
+                    self.seen = None;
+                    self.browse(app, &hub, self.folder);
+                    app.teams.attention_at = 0.0;
+                }
+            }
+            More { hub } => {
+                if self.active.as_deref() == Some(&hub)
+                    && let Some(listing) = &app.teams.provider.listing
+                    && let Some(cursor) = listing.next_cursor.clone()
+                {
+                    app.teams.provider.list(listing.location.id.clone(), Some(cursor), "name".into(), false);
+                }
+            }
+            Open { hub, node, .. } | Details { hub, node } | Insert { hub, node, .. } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(entry) = binding.entry.clone() else { return };
+                if binding.source.connection != Connection::Connected || !entry.can.view || (!details && target != app.session.uid) {
+                    return;
+                }
+                self.scan = None;
+                self.activate(app, &binding);
+                if details {
+                    app.teams.provider.queue(Intent::Describe { item: entry.id, locator: entry.locator });
+                } else if insert && entry.can.download {
+                    app.teams.provider.queue(Intent::Insert { item: entry, target_document: target, at: [0.0; 3] });
+                } else if !insert {
+                    app.teams.provider.queue(Intent::Open { item: entry, target_document: target });
+                }
+            }
+            CreateFolder { hub, parent, name } => {
+                let Some((_, binding)) = parent.as_deref().and_then(|key| self.resolve(&hub, key)) else { return };
+                if self.mutation.is_some() || binding.source.connection != Connection::Connected {
+                    return;
+                }
+                let valid = app.teams.provider.source().is_some_and(|source| source.id == binding.source.id)
+                    && app
+                        .teams
+                        .provider
+                        .listing
+                        .as_ref()
+                        .is_some_and(|listing| listing.location.id == binding.location && listing.can.create_folder);
+                if !valid {
+                    return;
+                }
+                let Some(folder) = binding.location.0.strip_prefix("path:") else { return };
+                let path = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+                self.mutate(app, hub, binding.source, "PUT", format!("/folder/{}", provider::path(&path)), None, None);
+            }
+            Rename { hub, node, name } => {
+                let Some((node, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(entry) = binding.entry.filter(|entry| entry.can.moving) else { return };
+                let parent = entry.locator.rsplit_once('/').map_or("", |(parent, _)| parent);
+                let to = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+                self.mutate(
+                    app,
+                    hub,
+                    binding.source,
+                    "POST",
+                    format!("/files/{}:move", provider::path(&entry.locator)),
+                    Some(json!({"to":to})),
+                    Some(node),
+                );
+            }
+            Delete { hub, node } => {
+                let Some((node, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(entry) = binding.entry.filter(|entry| entry.can.delete) else { return };
+                let kind = if entry.kind == "folder" { "folder" } else { "files" };
+                self.mutate(app, hub, binding.source, "DELETE", format!("/{kind}/{}", provider::path(&entry.locator)), None, Some(node));
+            }
+            Notifications { hub } => {
+                if self.active.as_deref() == Some(&hub)
+                    && let Some(source) = app
+                        .teams
+                        .provider
+                        .sources
+                        .iter()
+                        .find(|source| identity(source) == hub && source.connection == Connection::Connected)
+                        .cloned()
+                {
+                    self.activate(app, &Binding { location: source.location.clone(), source, entry: None });
+                    super::notifications::begin(app);
+                }
+            }
+            Toggle { .. } | View { .. } | Connect => {}
+        }
+    }
+    fn mutate(
+        &mut self,
+        app: &mut SolveApp,
+        hub: String,
+        source: Source,
+        method: &'static str,
+        endpoint: String,
+        body: Option<serde_json::Value>,
+        target: Option<view::NodeId>,
+    ) {
+        if self.mutation.is_some() || source.connection != Connection::Connected {
+            return;
+        }
+        let Some(transport) = &app.services.team_http else { return };
+        self.scan = None;
+        let (sender, answer) = std::sync::mpsc::channel();
+        transport(
+            crate::review_pins::server::Request { origin: source.origin.clone(), account: source.account.clone(), method, endpoint, body },
+            sender,
+        );
+        self.mutation = Some(Mutation { hub, source, target, answer });
+    }
+    fn poll_mutation(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        let Some(pending) = self.mutation.take() else { return };
+        match pending.answer.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.mutation = Some(pending);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            result => {
+                let current = app.teams.provider.sources.iter().any(|source| {
+                    source.id == pending.source.id && source.account == pending.source.account && source.connection == Connection::Connected
+                });
+                if !current || self.active.as_deref() != Some(&pending.hub) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(_)) => {
+                        // A path is an identity: refresh the parent instead of retargeting a tab.
+                        let back = if pending.target.is_some() && pending.target == self.folder {
+                            pending.target.and_then(|node| self.hubs.get(&pending.hub).and_then(|hub| hub.node(node))).and_then(|node| node.parent)
+                        } else {
+                            self.folder
+                        };
+                        self.seen = None;
+                        app.hub.folder = back;
+                        self.browse(app, &pending.hub, back);
+                    }
+                    Ok(Err(error)) => app.hub.error = Some(error),
+                    Err(_) => app.hub.error = Some(tr!("library.unavailable").into()),
+                }
+            }
+        }
+    }
+    fn listing(&mut self, app: &mut SolveApp) {
+        let (Some(source), Some(listing)) = (app.teams.provider.source(), app.teams.provider.listing.as_ref()) else { return };
+        let stamp = (source.id.clone(), listing.location.id.clone(), listing.listing_revision.clone(), listing.entries.len());
+        if self.seen.as_ref() == Some(&stamp) {
+            return;
+        }
+        self.seen = Some(stamp);
+        let (source, listing) = (source.clone(), listing.clone());
+        if source.connection != Connection::Connected && source.connection != Connection::Disconnected {
+            return;
+        }
+        let mut parent = None;
+        for ancestor in &listing.ancestors {
+            let name = ancestor.name.clone().unwrap_or_else(|| source.label.clone());
+            parent = self.add(&source, ancestor.id.clone(), parent, name, None);
+        }
+        if parent.is_none() {
+            parent =
+                self.add(&source, listing.location.id.clone(), None, listing.location.name.clone().unwrap_or_else(|| source.label.clone()), None);
+        }
+        if listing.location.id == source.location {
+            self.known_roots.insert(source.id.clone());
+        }
+        if let Some(parent) = parent {
+            let keep =
+                listing
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        if entry.kind == "folder" {
+                            LocationId(format!("path:{}", entry.locator))
+                        } else {
+                            LocationId(format!("item:{}", entry.id.0))
+                        }
+                    })
+                    .collect::<HashSet<_>>();
+            self.prune(&identity(&source), parent, &keep);
+        }
+        for entry in &listing.entries {
+            let location =
+                if entry.kind == "folder" { LocationId(format!("path:{}", entry.locator)) } else { LocationId(format!("item:{}", entry.id.0)) };
+            let name = app
+                .teams
+                .project_names
+                .get(&(source.origin.clone(), source.account.clone(), location.clone()))
+                .cloned()
+                .unwrap_or_else(|| entry.name.clone());
+            let node = self.add(&source, location.clone(), parent, name, Some(entry.clone()));
+            if let (Some(scan), Some(_)) = (&mut self.scan, node)
+                && entry.kind == "folder"
+            {
+                scan.queue.push_back((source.clone(), location));
+            }
+        }
+        if let Some(scan) = &mut self.scan {
+            scan.waiting = false;
+            if let Some(cursor) = listing.next_cursor.clone()
+                && listing.entries.len() < provider::MAX_ITEMS
+                && scan.pages < MAX_SEARCH_PAGES
+            {
+                scan.pages += 1;
+                scan.waiting = true;
+                app.teams.provider.list(listing.location.id, Some(cursor), "name".into(), false);
+            }
+        }
+        // Detail responses are applied separately and never change the listing's navigation.
+        if let Some(detail) = app.teams.provider.detail.clone() {
+            let location = LocationId(format!("item:{}", detail.id.0));
+            self.add(&source, location, parent, detail.name.clone(), Some(detail));
+        }
+    }
+    fn prune(&mut self, hub_id: &str, parent: view::NodeId, keep: &HashSet<LocationId>) {
+        let Some(hub) = self.hubs.get(hub_id) else { return };
+        let gone = hub
+            .nodes
+            .iter()
+            .filter(|node| node.parent == Some(parent))
+            .filter_map(|node| {
+                let binding = self.bindings.get(&(hub_id.into(), node.id))?;
+                (!keep.contains(&binding.location)).then_some(node.id)
+            })
+            .collect::<HashSet<_>>();
+        if gone.is_empty() {
+            return;
+        }
+        self.dirty = true;
+        let all =
+            hub.nodes.iter().filter(|node| hub.path(Some(node.id)).iter().any(|id| gone.contains(id))).map(|node| node.id).collect::<HashSet<_>>();
+        if let Some(hub) = self.hubs.get_mut(hub_id) {
+            hub.nodes.retain(|node| !all.contains(&node.id));
+        }
+        self.bindings.retain(|(hub, id), _| hub != hub_id || !all.contains(id));
+        self.ids.retain(|(hub, _, _), id| hub != hub_id || !all.contains(id));
+    }
+    fn advance_scan(&mut self, app: &mut SolveApp) {
+        let Some(mut scan) = self.scan.take() else { return };
+        if scan.waiting && app.teams.provider.loading {
+            self.scan = Some(scan);
+            return;
+        }
+        if scan.waiting {
+            scan.waiting = false;
+        }
+        if scan.pages >= MAX_SEARCH_PAGES || self.ids.len() >= MAX_NODES {
+            self.limited = true;
+            return;
+        }
+        while let Some((source, location)) = scan.queue.pop_front() {
+            if !scan.visited.insert((source.id.clone(), location.clone())) {
+                continue;
+            }
+            let binding = Binding { source, location: location.clone(), entry: None };
+            self.activate(app, &binding);
+            app.teams.provider.filter.clear();
+            app.teams.provider.browse(location);
+            scan.pages += 1;
+            scan.waiting = true;
+            self.scan = Some(scan);
+            return;
+        }
+    }
+    pub fn tick(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        self.sources(app);
+        if app.hub.open
+            && app.teams.provider.active.is_none()
+            && let Some(hub) = self.active.clone()
+        {
+            self.browse(app, &hub, None);
+        }
+        for request in crate::hub::take_requests(&mut app.hub, "solidcraft-server") {
+            self.action(app, request);
+        }
+        self.poll_mutation(app, ctx);
+        if app.teams.provider.listing.is_none()
+            && matches!(app.teams.provider.error, Some(provider::Failure::Unavailable | provider::Failure::InvalidResponse))
+            && let (Some(source), Some(location)) = (app.teams.provider.source(), app.teams.provider.location.as_ref())
+            && let Some(parent) = self.ids.get(&(identity(source), source.id.clone(), location.clone())).copied()
+        {
+            self.prune(&identity(source), parent, &HashSet::new());
+            self.limited |= self.scan.is_some();
+        }
+        self.listing(app);
+        self.advance_scan(app);
+        if let (Some(source), Some(entry)) = (app.teams.provider.source().cloned(), app.teams.provider.detail.clone()) {
+            let key = (identity(&source), source.id.clone(), LocationId(format!("item:{}", entry.id.0)));
+            let parent = self.ids.get(&key).and_then(|id| self.hubs.get(&key.0).and_then(|hub| hub.node(*id))).and_then(|node| node.parent);
+            let mut entry = entry;
+            if let Some(cached) =
+                self.ids.get(&key).and_then(|id| self.bindings.get(&(key.0.clone(), *id))).and_then(|binding| binding.entry.as_ref())
+            {
+                entry.owner = entry.owner.or_else(|| cached.owner.clone());
+                entry.modified = entry.modified.or(cached.modified);
+                entry.size = entry.size.or(cached.size);
+                entry.etag = entry.etag.or_else(|| cached.etag.clone());
+            }
+            self.add(&source, key.2, parent, entry.name.clone(), Some(entry));
+        }
+        let current = app.teams.bindings.get(&app.session.uid);
+        for hub in self.hubs.values_mut() {
+            for node in &mut hub.nodes {
+                let Some(source) = self.bindings.get(&(hub.id.clone(), node.id)) else { continue };
+                let allowed = source.source.connection == Connection::Connected
+                    && source.entry.as_ref().is_some_and(|entry| entry.can.download)
+                    && matches!(node.kind, view::Kind::Design { .. })
+                    && current.is_none_or(|binding| {
+                        binding.origin != source.source.origin || source.entry.as_ref().is_none_or(|entry| entry.id != binding.item.id)
+                    });
+                if node.abilities.insert != allowed {
+                    node.abilities.insert = allowed;
+                    self.dirty = true;
+                }
+            }
+        }
+        if self.dirty {
+            let hubs = self.hubs.values().cloned().collect::<Vec<_>>();
+            crate::hub::install_provider(&mut app.hub, "solidcraft-server", hubs, self.active.as_deref());
+            self.dirty = false;
+        }
+        if app.hub.identity().as_ref().is_none_or(|id| !self.hubs.contains_key(id)) {
+            self.scan = None;
+            return;
+        }
+        app.hub.loading = app.teams.provider.loading || self.scan.is_some() || self.mutation.is_some();
+        app.hub.limited = self.limited;
+        if let Some(error) = &app.teams.error {
+            app.hub.error = Some(error.clone());
+        }
+        app.hub.more = !self.limited
+            && !app.hub.is_searching()
+            && self.scan.is_none()
+            && (app.hub.tree_view() || self.folder == app.hub.folder && self.folder.is_some())
+            && app
+                .teams
+                .provider
+                .listing
+                .as_ref()
+                .is_some_and(|listing| listing.next_cursor.is_some() && listing.entries.len() < provider::MAX_ITEMS);
+        app.hub.can_create_folder = self.folder == app.hub.folder
+            && self.folder.is_some()
+            && self.scan.is_none()
+            && self.mutation.is_none()
+            && app.teams.provider.listing.as_ref().is_some_and(|listing| listing.can.create_folder);
+        app.hub.pictures.retain(|(hub, _), _| !self.hubs.contains_key(hub));
+        if let Some(hub) = self.active.clone() {
+            for node in app.hub.visible.clone() {
+                let Some(binding) = self.bindings.get(&(hub.clone(), node)).cloned() else { continue };
+                let Some(entry) = binding.entry else { continue };
+                if entry.thumbnail
+                    && app
+                        .teams
+                        .provider
+                        .source()
+                        .is_some_and(|source| source.account == binding.source.account && source.origin == binding.source.origin)
+                    && let Some(art) = super::thumbnail(&mut app.teams, &entry)
+                {
+                    app.hub.pictures.insert((hub.clone(), entry.id.0.clone()), art);
+                }
+            }
+        }
+    }
+}
+fn name_of_location(location: &LocationId) -> String {
+    location.0.strip_prefix("path:").unwrap_or(&location.0).to_owned()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (SolveApp, Adapter, egui::Context) {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let context = crate::fonts::test_context();
+        super::super::install_sources(&mut app,"https://cad.example.org",serde_json::from_value(json!({"account":{"id":"member","name":null},"unread":2,"sources":[{"kind":"team","name":"Example team","location":"path:teams/example","projects":[{"name":"Fixture project","location":"path:teams/example/fixture"}]}]})).unwrap());
+        let mut adapter = Adapter::default();
+        adapter.tick(&mut app, &context);
+        (app, adapter, context)
+    }
+    fn listing(app: &mut SolveApp, ctx: &egui::Context, revision: &str, entries: serde_json::Value) {
+        let request = app.teams.provider.drain().into_iter().find(|request| matches!(request.intent, Intent::List { .. })).unwrap();
+        let Intent::List { location, .. } = request.intent else { panic!("listing required") };
+        let listing=serde_json::from_value(json!({"location":{"location":location.0,"name":"Fixture project"},"ancestors":[{"location":"path:teams/example","name":"Example team"},{"location":"path:teams/example/fixture","name":"Fixture project"}],"can":{"list":true,"save":true,"create_folder":true},"entries":entries,"next_cursor":null,"revision":revision})).unwrap();
+        super::super::accept_response(app, ctx, provider::Response { ticket: request.ticket, result: Ok(provider::Payload::Listing(listing)) });
+    }
+    #[test]
+    fn refreshing_server_previews_preserves_another_providers_art() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let mut other = app.hub.hubs[0].clone();
+        other.id = "other-backend".into();
+        let key = (other.id.clone(), other.nodes[0].key.clone());
+        crate::hub::install_provider(&mut app.hub, "other-provider", vec![other], None);
+        let picture = crate::ui_kit::PreviewTextures::load(
+            &ctx,
+            "other-preview",
+            crate::ui_kit::PreviewImage { picture: egui::ColorImage::filled([1, 1], egui::Color32::WHITE), shadow: None },
+        );
+        app.hub.pictures.insert(key.clone(), picture.art());
+        adapter.tick(&mut app, &ctx);
+        assert!(app.hub.pictures.contains_key(&key));
+    }
+    #[test]
+    fn metadata_uses_the_real_wire_fields_and_optional_abilities() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let id = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        app.run("hub.action", json!({"action":"browse","hub":id,"node":"teams/example/fixture"})).unwrap();
+        adapter.tick(&mut app, &ctx);
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":"teams/example/fixture/Bracket.sc","path":"teams/example/fixture/Bracket.sc","name":"Bracket.sc","kind":"file","owner":"member","modified":1797000000000_u64,"size":2048,"etag":"\"one\"","can":{"view":true,"download":true,"move":true,"delete":false}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        let item = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Bracket.sc").unwrap();
+        assert_eq!(item.owner.as_deref(), Some("member"));
+        assert_eq!(item.modified, Some(view::Saved::Timestamp(1797000000000)));
+        assert!(item.abilities.open && item.abilities.insert && item.abilities.rename);
+        assert!(!item.abilities.delete);
+        assert!(item.versions.is_empty() && item.sync.is_none());
+        assert_eq!(app.hub.folder, Some(project));
+        assert!(app.hub.can_create_folder);
+        assert!(
+            adapter.bindings.values().filter_map(|binding| binding.entry.as_ref()).any(|entry| entry.thumbnail),
+            "an absent thumbnail flag means try the optional endpoint"
+        );
+    }
+    #[test]
+    fn fresh_pages_remove_old_path_identities_and_private_children() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":"teams/example/fixture/Old.sc","path":"teams/example/fixture/Old.sc","name":"Old.sc","kind":"file","can":{"view":true}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        let old = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Old.sc").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(
+            &mut app,
+            &ctx,
+            "two",
+            json!([{"id":"teams/example/fixture/New.sc","path":"teams/example/fixture/New.sc","name":"New.sc","kind":"file","can":{"view":true}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        assert!(app.hub.hubs[0].nodes.iter().all(|node| node.id != old));
+        assert!(!adapter.bindings.contains_key(&(hub.clone(), old)));
+        assert!(app.hub.hubs[0].nodes.iter().find(|node| node.name == "New.sc").unwrap().id != old);
+        super::super::sign_out_origin(&mut app, "https://cad.example.org");
+        adapter.tick(&mut app, &ctx);
+        assert!(app.hub.hubs[0].nodes.is_empty());
+    }
+    #[test]
+    fn folder_creation_keeps_the_browse_location_and_checks_its_abilities() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        app.hub.folder = Some(project);
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(&mut app, &ctx, "one", json!([]));
+        adapter.tick(&mut app, &ctx);
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = requests.clone();
+        app.services.team_http = Some(Box::new(move |request, done| {
+            captured.borrow_mut().push(request);
+            let _ = done.send(Ok(json!({})));
+        }));
+        adapter
+            .action(&mut app, view::Request::CreateFolder { hub: hub.clone(), parent: Some("teams/example/fixture".into()), name: "Parts".into() });
+        let request = requests.borrow()[0].clone();
+        assert_eq!(request.endpoint, "/folder/teams/example/fixture/Parts");
+        assert_eq!(request.account.0, "member");
+        adapter.tick(&mut app, &ctx);
+        assert_eq!(app.hub.folder, Some(project));
+        assert_eq!(app.teams.provider.location.as_ref().unwrap().0, "path:teams/example/fixture");
+    }
+    #[test]
+    fn insertion_intents_never_follow_a_later_tab_switch() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":"teams/example/fixture/Bracket.sc","path":"teams/example/fixture/Bracket.sc","name":"Bracket.sc","kind":"file","can":{"view":true,"download":true}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        let wrong = app.session.uid.saturating_add(1);
+        adapter.action(&mut app, view::Request::Insert { hub, node: "teams/example/fixture/Bracket.sc".into(), document: Some(wrong) });
+        assert!(app.teams.provider.drain().iter().all(|request| !matches!(request.intent, Intent::Insert { .. })));
+    }
+}

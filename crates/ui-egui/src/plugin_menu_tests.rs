@@ -2952,6 +2952,9 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // This fixture has no plugin package. Its asynchronous preview error would move Cancel
+    // during the window-position check, so keep the preview out of this test.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));
@@ -2968,6 +2971,7 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.frames(2);
     assert!(h.app.plugin_menu.dialogs.is_empty(), "Cancel closes the old instance");
     open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let reopened = h.app.plugin_menu.dialog().unwrap();
     assert_ne!(reopened.id, first_serial, "a new run gets a new serial");

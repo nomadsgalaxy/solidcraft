@@ -148,7 +148,7 @@ fn component_and_path_required(schema: &mut Schema) {
 /// The schema asks for `path` or `document` (`path_or_document_required`): the design to link is
 /// a file or one the caller holds in memory.
 fn path_or_document_required(schema: &mut Schema) {
-    schema.insert("anyOf".into(), json!([{"required": ["path"]}, {"required": ["document"]}]));
+    schema.insert("anyOf".into(), json!([{"required": ["path"]}, {"required": ["document"]}, {"required":["design_data"]}]));
 }
 
 /// Select a source configuration row, or follow the saved source state with `null`.
@@ -193,6 +193,16 @@ impl JsonSchema for Translation {
     }
 }
 
+/// Portable provider identity for an embedded component source.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackendReference {
+    pub backend: String,
+    pub source: String,
+    pub item: String,
+    pub revision: Option<String>,
+}
+
 /// Insert a design file as a new component linked to it: its solid bodies as placed in that
 /// design, and a copy of its design properties. The link remembers the file, so
 /// `component.update_links` can read it again. One undo step. With `reuse`, a design already
@@ -206,6 +216,9 @@ impl JsonSchema for Translation {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_or_document_required)]
 pub struct InsertDesignKeys {
+    /// Provider identity for an embedded design. Only with `document` or `design_data`, never a cache file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<BackendReference>,
     // Optional in the type and required in the schema (`path_or_document_required`).
     /// The design (`.sc`) to link, by file path.
     #[serde(default, deserialize_with = "path_required", skip_serializing_if = "Option::is_none")]
@@ -216,6 +229,9 @@ pub struct InsertDesignKeys {
     #[serde(default, deserialize_with = "design_document", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "document_schema")]
     pub document: Option<String>,
+    /// Base64-encoded saved design bytes, including container assets. Not with path or document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_data: Option<String>,
     /// Source configuration row, by name or stable id. Omitted or null follows the source's
     /// saved state. The link stores the resolved id, so renaming the row keeps the selection.
     #[serde(default, deserialize_with = "configuration")]
@@ -794,6 +810,8 @@ pub struct LinkSource {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum LinkInfo {
+    /// A provider-managed source whose geometry is embedded, with no device-local path.
+    ProviderManaged { component: u64, name: Option<String>, reference: BackendReference },
     /// The file was looked for.
     Looked {
         /// The component, by id.

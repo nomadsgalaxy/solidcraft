@@ -222,6 +222,16 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
     if !free.is_finite() || !free.is_positive() || free.width() <= 40.0 || free.max.x.abs().max(free.max.y.abs()) > 1.0e7 {
         return None;
     }
+    let mut content = egui::Ui::new(
+        ui.ctx().clone(),
+        egui::Id::unique(("toast_content", ui.scope_id(), extras.close)),
+        egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(free),
+    );
+    if !ui.is_enabled() {
+        content.disable();
+    }
+    content.set_clip_rect(ui.clip_rect().union(free).intersect(ui.ctx().content_rect()));
+    let ui = &content;
     let t = Tokens::get();
     let corner = place == Place::Corner;
     // The lead (dot or spinner) is centred in the first `space_14` of a `2 × space_14` column, the

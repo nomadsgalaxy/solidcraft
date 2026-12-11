@@ -395,7 +395,7 @@ pub const SEARCH_FIELD: Page = Page {
     id: "search-field",
     title: "Search field",
     group: Group::Inputs,
-    items: &["search_field", "menu_filter"],
+    items: &["search_field", "bounded_search_field", "menu_filter"],
     what: "A field that filters a list as you type, with a magnifier and a clear button. `menu_filter` is the compact one at the top of a long menu.",
     usage: r#"
 ui_kit::search_field(ui, ui.scope_id().with("search"), &mut query, "Search parameters");
@@ -405,7 +405,7 @@ ui_kit::menu_filter(ui, ui.scope_id().with("filter"), &mut query, "Filter");
     donts: &["Don't clear the query when the list refreshes."],
     demo: |ui, d| {
         state(ui, "Default", |ui| {
-            ui_kit::search_field(ui, ui.scope_id().with("search"), &mut d.search, "Search parameters");
+            ui_kit::bounded_search_field(ui, ui.scope_id().with("search"), &mut d.search, "Search parameters", 256);
         });
         state(ui, "Menu filter", |ui| {
             ui_kit::menu_filter(ui, ui.scope_id().with("filter"), &mut d.search, "Filter");

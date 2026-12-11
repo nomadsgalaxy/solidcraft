@@ -6358,8 +6358,21 @@ fn is_default_gear_clearance(v: &f64) -> bool {
 /// A component whose contents come from a design or STEP source file: where that file
 /// is, and the Import feature in the component that holds its bodies (Update Links replaces
 /// them; Break Link keeps them and forgets the file).
+/// A provider-managed source. It contains no credential, account session or device cache path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendReference {
+    pub backend: String,
+    pub source: String,
+    pub item: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DesignLink {
+    /// An opaque provider identity. Its bodies stay embedded; file-path update does not resolve it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<BackendReference>,
     /// The source file: relative to this design's folder once this design is saved, else as
     /// given (`/` separates folders).
     pub path: String,

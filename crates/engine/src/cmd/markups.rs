@@ -72,7 +72,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MarkupChanged>)
         .noundo()
         .doc_only()
-        .params("markup: id or guid; text (at most 280 characters from anyone but its maker); by?; set? → markup, status"),
+        .params("markup: id or guid; text (at most 4000 characters); by?; set? → markup, status"),
     CommandSpec::new("markup.image", "Markup Picture", crate::checked!("markup.image", markup_image))
         .icon("render_image")
         .contract(&IMAGE)

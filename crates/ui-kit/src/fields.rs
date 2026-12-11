@@ -2287,10 +2287,15 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
 
 /// Search input with native accessibility and a stable caller ID. Tokens: cell_editor tokens.
 pub fn search_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {
+    bounded_search_field(ui, id, value, hint, usize::MAX)
+}
+
+/// The shared search field with a caller's protocol limit, including paste and the text menu.
+pub fn bounded_search_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, max_chars: usize) -> Response {
     let t = Tokens::get();
     let catalog = super::layout::in_catalog(ui);
     let height = if catalog { t.space_16 + t.space_2 } else { t.control_height };
-    let limit = if catalog { 128 } else { usize::MAX };
+    let limit = max_chars.min(if catalog { 128 } else { usize::MAX });
     let editor = text_input(egui::TextEdit::singleline(value))
         .id(id)
         .char_limit(limit)

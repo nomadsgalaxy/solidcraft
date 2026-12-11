@@ -336,6 +336,9 @@ generator.insert                  an ordering code inserted as a parametric part
 generator.list                    lists installed generator packages: crates/engine/tests/unit/generator/tests.rs and crates/engine/tests/unit/cmd/generator_tests.rs
 generator.parse                   reads an ordering code against a package, no geometry: crates/engine/tests/unit/generator/tests.rs and crates/engine/tests/unit/cmd/generator_tests.rs
 generator.template                tries a field template alone: crates/engine/tests/unit/cmd/generator_tests.rs and crates/engine/tests/unit/generator/code_template_tests.rs
+hub.action                        Hub host intents, no kernel work: crates/engine/src/cmd/hub.rs and crates/ui-egui/src/teams/hub.rs tests
+hub.connect                       opens account settings only interactively: crates/ui-egui/src/hub/tests.rs
+hub.inspect                       reads the provider catalog: apps/solidcraft/src/team_accounts_live_tests.rs
 inspect.accessibility             display analysis: shading
 inspect.analysis                  display analysis: which one is on
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs
@@ -369,8 +372,13 @@ layout.reset                      application panel layout; no geometry (engine/
 layout.save                       application panel layout; no geometry (engine/UI/MCP tests)
 layout.workspace.select           application panel layout; no geometry (engine/UI/MCP tests)
 library.apply                     material and appearance libraries
+library.create_folder             provider folder intent, no design geometry: crates/engine/src/cmd/library.rs and crates/ui-egui/src/teams/hub.rs tests
 library.export                    material and appearance libraries
 library.inspect                   material and appearance libraries
+library.navigate                  provider location intent: crates/engine/src/cmd/library.rs and crates/ui-egui/src/parts_library/provider.rs tests
+library.open                      provider open intent: crates/engine/src/cmd/library.rs and apps/solidcraft/src/team_accounts_live_tests.rs
+library.refresh                   provider refresh intent: crates/ui-egui/src/parts_library/provider.rs and crates/ui-egui/src/teams/hub.rs tests
+library.source                    account-scoped provider selection: crates/engine/src/cmd/library.rs and crates/ui-egui/src/parts_library/provider.rs tests
 markup.add                        review markups: crates/engine/src/cmd/markups_tests.rs
 markup.delete                     review markups: crates/engine/src/cmd/markups_tests.rs
 markup.edit                       review markups: crates/engine/src/cmd/markups_tests.rs
@@ -755,6 +763,12 @@ tab.window.move_to_display        positions a native window; no geometry
 tab.window.options                reads pop-out presentation settings; no geometry
 tab.window.rename                 changes a window label; no geometry
 tab.window.set_options            changes pop-out presentation settings; no geometry
+teams.accounts                    account settings, no geometry: crates/ui-egui/tests/scenarios/hub_connect.json and crates/ui-egui/src/hub/tests.rs
+teams.cancel                      cancels native sign-in: apps/solidcraft/src/team_accounts.rs tests
+teams.connect                     native account sign-in: apps/solidcraft/src/team_accounts.rs tests
+teams.devices                     device-portal host intent, no geometry: apps/solidcraft/src/team_accounts.rs and apps/solidcraft-cli/tests/action_matrix.rs
+teams.review                      server Review intent, no geometry: crates/engine/src/cmd/library.rs and apps/solidcraft/src/team_accounts_live_tests.rs
+teams.sign_out                    native account cleanup, no geometry: apps/solidcraft/src/team_accounts.rs tests
 timeline.dependents               a listing of dependents
 timeline.export_script            writes the history as a script
 timeline.inspect                  a listing of the timeline

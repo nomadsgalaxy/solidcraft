@@ -6277,10 +6277,12 @@ dependencies = [
 name = "solidcraft"
 version = "0.58.3"
 dependencies = [
+ "base64 0.22.1",
  "block2 0.6.2",
  "eframe",
  "egui",
  "embed-resource",
+ "getrandom 0.2.17",
  "hidapi",
  "interprocess",
  "keyring",
@@ -6299,6 +6301,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
@@ -6318,6 +6321,7 @@ dependencies = [
  "solidcraft-viewport-gpu",
  "solidcraft-window-gpu",
  "ureq",
+ "url",
  "windows-sys 0.61.2",
  "winit",
  "winreg",

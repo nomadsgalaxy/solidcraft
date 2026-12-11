@@ -12801,7 +12801,11 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     }
     obstacles.extend(readout);
     obstacles.extend(app.operations.rect);
-    let view = window_message_rect(app, viewport);
+    let mut view = window_message_rect(app, viewport);
+    // The Hub can leave a phone's view narrower than a readable window-level notice.
+    if app.hub.open && view.width() < crate::ui_kit::toast::WIDTH {
+        view.min.x = ui.ctx().content_rect().left();
+    }
     let mut free = crate::viewport_layout::free_rect(view, &obstacles).shrink(t.space_8);
     if ToastPlace::current(ui.ctx()) == ToastPlace::Corner {
         free = corner_free(view, &obstacles);

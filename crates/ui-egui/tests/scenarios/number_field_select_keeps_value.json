@@ -3,6 +3,8 @@
  {"call": "engine.execute", "params": {"command": "document.units", "params": {"units": "in"}}},
  {"call": "ui.prefs", "params": {"dimension_input": "window", "dimension_step_mm": 1.0, "dimension_step_deg": 1.23456}},
  {"click": {"handle": "titlebar:preferences"}},
+  {"until": {"shown_handles": ["menu:settings"]}},
+  {"click": {"handle": "menu:settings"}},
  {"click": {"handle": "prefs:page:Sketch"}},
  {"frames": 3},
  {"note": "The angle step: the click scrolls the row into view. Clicking the length step beside it leaves the angle."},

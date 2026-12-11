@@ -89,6 +89,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "path: a .sc design, or a file an installed importer plugin reads (format?: its plugin.entry, default the importer that claims the extension; options?: its declared options) → a new component linked to it, holding its solid bodies as placed in that design, its canvases and decals where the design shows them, and a copy of its design properties; \
          document?: the design itself, as its JSON, for a design open in the session that has no file yet: its bodies come in as they are and the link names no file (not with path); \
+         design_data?: base64 saved-design bytes, including binary assets, instead of document or path; \
+         reference?: {backend, source, item, revision?} with document or design_data: retain a provider source identity without a cache path; its bodies stay embedded; \
          configuration?: a row name or id (null or omitted: the saved source state); parameters?: {name: expression} values to build the design with on top of the row (kept with the link; refused outside the limits the design declares); name? (default: the design's name); parent?: component id or name (default: the active one); \
          translate?: [x,y,z] in mm from the destination parent's origin (default [0,0,0], also with reuse); \
          axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z]; \
@@ -340,6 +342,9 @@ pub(super) fn leave_out_linked_bodies(design: &mut std::borrow::Cow<'_, Document
 /// what it read cannot tell, and keeps them until Update Links makes that record. `None` when it
 /// is that file, and for a link whose bodies are gone.
 fn link_file_problem(doc: &Document, comp: u64, link: &DesignLink, from: Option<&str>) -> Option<String> {
+    if link.reference.is_some() {
+        return Some(solidcraft_ui_text::format_with_shared_english("document.provider_source", &[]));
+    }
     let records = match doc.feature(link.feature).filter(|f| f.component == comp).map(|f| &f.kind) {
         Some(FeatureKind::Import { records, .. }) => records.is_some(),
         _ => return None,
@@ -1257,6 +1262,9 @@ pub(super) fn read_left_out_bodies_with_repairs(
 /// The Import feature and face names the file of `link` gives now, and whether that file
 /// changed since the link last read it, for a design opened from `from`; `mode` as in [`source_bodies`].
 fn left_out_bodies(link: &DesignLink, from: Option<&str>, mode: StepImportMode, validation: solidcraft_kernel::Validation) -> Result<LeftOut> {
+    if link.reference.is_some() {
+        return Err(EngineError::Other(solidcraft_ui_text::format_with_shared_english("document.provider_source", &[])));
+    }
     link_refused(from, &link.path)?;
     let file = resolve(from, &link.path);
     if link.step_names.is_some() {
@@ -2537,8 +2545,8 @@ fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
 enum Source {
     /// A saved design, by path.
     File(PathBuf),
-    /// A design held in memory: its name, and its JSON as the caller holds it.
-    Session { name: String, text: String },
+    /// A design held in memory: its name and saved bytes (JSON or a container).
+    Session { name: String, bytes: Vec<u8> },
 }
 
 impl Source {
@@ -2557,18 +2565,17 @@ impl Source {
             Source::Session { .. } => None,
         }
     }
-    /// The bytes of the design: the file's, or the JSON the caller holds, under the design size
+    /// The bytes of the design: the file's, or the bytes the caller holds, under the design size
     /// limit as a file is.
     fn bytes(&self, own: Option<&str>) -> Result<Vec<u8>> {
         match self {
             Source::File(file) => read_link(file, own, false),
-            Source::Session { text, .. } => {
-                let bytes = text.as_bytes().to_vec();
+            Source::Session { bytes, .. } => {
                 let limit = solidcraft_io::limits::max_design_bytes();
                 if bytes.len() > limit {
                     return Err(bad("component.insert_design", format!("the design is larger than the design size limit ({limit} bytes)")));
                 }
-                Ok(bytes)
+                Ok(bytes.clone())
             }
         }
     }
@@ -4078,6 +4085,27 @@ fn placement_transform(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_
 pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.insert_design";
     let selection = configuration_key(p, None, cmd)?;
+    let reference = p
+        .get("reference")
+        .map(|value| -> Result<solidcraft_doc::BackendReference> {
+            if p.get("document").is_none() && p.get("design_data").is_none() {
+                return Err(bad(cmd, "reference requires an embedded document"));
+            }
+            let input: crate::schema::component_link::BackendReference =
+                serde_json::from_value(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            let opaque = |value: &str, max: usize| !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control);
+            if !opaque(&input.backend, 64)
+                || !input.backend.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'_'))
+                || !opaque(&input.source, 4096)
+                || !opaque(&input.item, 4096)
+                || input.revision.as_ref().is_some_and(|value| !opaque(value, 1024))
+            {
+                return Err(bad(cmd, "invalid provider reference"));
+            }
+            Ok(solidcraft_doc::BackendReference { backend: input.backend, source: input.source, item: input.item, revision: input.revision })
+        })
+        .transpose()?;
+
     // Refuse unsupported inputs even when optional session contract checking is off. Use the
     // published keys so a future supported parameter needs no separate allowlist.
     if let Some(params) = p.as_object() {
@@ -4090,17 +4118,28 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let given_parameters = link_parameters(p, &std::collections::BTreeMap::new(), cmd)?;
     // The design to link: a file, or the design the caller holds in memory (one open in this
     // session that has no file yet, #16829).
-    let (given, held) = match (p.get("path"), p.get("document")) {
-        (Some(_), Some(_)) => return Err(bad(cmd, "give `path` or `document`, not both")),
-        (Some(path), None) => {
+    let (given, held) = match (p.get("path"), p.get("document"), p.get("design_data")) {
+        (Some(path), None, None) => {
             let given = path.as_str().filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "`path` is required"))?;
             (Some(given), None)
         }
-        (None, Some(document)) => {
+        (None, Some(document), None) => {
             let text = document.as_str().filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(cmd, "`document` must be the design's JSON"))?;
-            (None, Some(text.to_string()))
+            (None, Some(text.as_bytes().to_vec()))
         }
-        (None, None) => return Err(bad(cmd, "`path` or `document` is required")),
+        (None, None, Some(data)) => {
+            let limit = solidcraft_io::limits::max_design_bytes().min(128 << 20);
+            let encoded = data
+                .as_str()
+                .filter(|text| !text.is_empty() && text.len() <= limit.div_ceil(3).saturating_mul(4))
+                .ok_or_else(|| bad(cmd, "`design_data` must be base64 design bytes under the design size limit"))?;
+            let bytes = solidcraft_doc::canvas::base64_decode(encoded)
+                .filter(|bytes| !bytes.is_empty() && bytes.len() <= limit)
+                .ok_or_else(|| bad(cmd, "invalid or oversized base64 design bytes"))?;
+            (None, Some(bytes))
+        }
+        (None, None, None) => return Err(bad(cmd, "`path`, `document` or `design_data` is required")),
+        _ => return Err(bad(cmd, "give only one of `path`, `document` or `design_data`")),
     };
     let importer = match given {
         Some(given) => insert_importer(s, p, given)?,
@@ -4129,9 +4168,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Source::File(file)
         }
-        (None, Some(text)) => {
+        (None, Some(bytes)) => {
             let name = str_(p, "name").filter(|n| !n.trim().is_empty()).unwrap_or("the design").to_string();
-            Source::Session { name, text }
+            Source::Session { name, bytes }
         }
         // One of the two is always there: the pair comes from the match above.
         (_, _) => return Err(bad(cmd, "`path` or `document` is required")),
@@ -4360,6 +4399,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     // A link that keeps the design's structure says so from the start, also while the design
     // has no components yet: it takes them up when the design gets some.
     let link = DesignLink {
+        reference,
         path: link_path,
         feature: id,
         configuration: configuration.and_then(|c| c.row),
@@ -4901,6 +4941,22 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     // Phase 1: classify target links and snapshot `before` states upfront before any mutation.
     let mut targets: Vec<TargetLink> = Vec::with_capacity(links.len());
     for (comp, link) in links {
+        if link.reference.is_some() {
+            let error = solidcraft_ui_text::format_with_shared_english("document.provider_source", &[]);
+            if !go_on {
+                return Err(bad(cmd, error));
+            }
+            let cname = s
+                .doc
+                .components
+                .iter()
+                .find(|component| component.id == comp)
+                .map(|component| component.name.clone())
+                .unwrap_or_else(|| comp.to_string());
+            targets.push(TargetLink::Failed { comp, cname, error });
+            continue;
+        }
+
         if solidcraft_doc::progress::cancelled() {
             break;
         }
@@ -7133,6 +7189,7 @@ fn take_design(
     s.doc_mut().links.insert(
         comp,
         DesignLink {
+            reference: None,
             path: file.to_string_lossy().into_owned(),
             file_sha256: Some(read),
             configuration: configuration.and_then(|c| c.row),
@@ -7238,6 +7295,11 @@ fn importer_needs(importer: &solidcraft_doc::LinkImporter, status: &crate::plugi
 }
 
 enum ListEntry {
+    Provider {
+        c: u64,
+        name: Option<String>,
+        reference: solidcraft_doc::BackendReference,
+    },
     Empty {
         c: u64,
         name: Option<String>,
@@ -7294,6 +7356,10 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
 
     for (&c, l) in &s.doc.links {
         let name = comp_names.get(&c).cloned();
+        if let Some(reference) = &l.reference {
+            entries.push(ListEntry::Provider { c, name, reference: reference.clone() });
+            continue;
+        }
         // A design that came from this session has no file: it is not looked for.
         if l.path.is_empty() {
             entries.push(ListEntry::Empty { c, name, configuration: l.configuration });
@@ -7450,6 +7516,19 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
     let links: Vec<LinkInfo> = entries
         .into_iter()
         .map(|entry| match entry {
+            ListEntry::Provider { c, name, reference } => {
+                recorded_stamps.insert(c, None);
+                LinkInfo::ProviderManaged {
+                    component: c,
+                    name,
+                    reference: crate::schema::component_link::BackendReference {
+                        backend: reference.backend,
+                        source: reference.source,
+                        item: reference.item,
+                        revision: reference.revision,
+                    },
+                }
+            }
             ListEntry::Empty { c, name, configuration } => {
                 recorded_stamps.insert(c, None);
                 let (structure, flexible) = keeping(c);
@@ -13176,3 +13255,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "component_backend_reference_tests.rs"]
+mod backend_reference_tests;

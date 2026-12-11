@@ -1,0 +1,141 @@
+//! The Hub's backend-neutral read model. Locators and credentials belong to adapters.
+use serde::Serialize;
+use std::collections::HashSet;
+
+pub type NodeId = u32;
+pub use solidcraft_engine::schema::hub::Request;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum Connection {
+    #[default]
+    Connected,
+    Disconnected,
+    SignedOut,
+    Expired,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Abilities {
+    pub open: bool,
+    pub insert: bool,
+    pub rename: bool,
+    pub delete: bool,
+    pub edit: bool,
+    pub download: bool,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Capabilities {
+    pub versions: bool,
+    pub uses: bool,
+    pub drawings: bool,
+    pub upload: bool,
+    pub copy: bool,
+    pub moving: bool,
+    pub sync_state: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Form {
+    Unknown,
+    Part,
+    Assembly,
+    Unified,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Kind {
+    Folder,
+    Design { form: Form },
+    Drawing,
+    File,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum NameError {
+    Empty,
+    Taken,
+    Invalid,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Sync {
+    Synced,
+    ToSend,
+    ToReceive,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Saved {
+    Timestamp(u64),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Version {
+    pub id: String,
+    pub label: String,
+    pub author: Option<String>,
+    pub saved: Option<Saved>,
+    pub note: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Node {
+    /// Backend identity, distinct from the row id used by a view.
+    pub key: String,
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub name: String,
+    pub kind: Kind,
+    pub abilities: Abilities,
+    pub owner: Option<String>,
+    pub modified: Option<Saved>,
+    pub size: Option<u64>,
+    pub location: String,
+    pub count: Option<usize>,
+    pub sync: Option<Sync>,
+    pub versions: Vec<Version>,
+    pub uses: Vec<NodeId>,
+    pub drawings: Vec<NodeId>,
+}
+impl Node {
+    pub fn is_folder(&self) -> bool {
+        self.kind == Kind::Folder
+    }
+    pub fn latest(&self) -> Option<&Version> {
+        self.versions.last()
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Hub {
+    /// Opaque to the panel; an adapter chooses its own identity scheme.
+    pub id: String,
+    pub name: String,
+    pub nodes: Vec<Node>,
+    pub connection: Connection,
+    pub attention: usize,
+    pub capabilities: Capabilities,
+}
+impl Hub {
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|node| node.id == id)
+    }
+    pub fn children(&self, parent: Option<NodeId>) -> Vec<NodeId> {
+        self.nodes.iter().filter(|node| node.parent == parent).map(|node| node.id).collect()
+    }
+    pub fn path(&self, mut id: Option<NodeId>) -> Vec<NodeId> {
+        let mut path = Vec::new();
+        let mut visited = HashSet::new();
+        while let Some(next) = id {
+            if path.len() >= 32 || !visited.insert(next) {
+                break;
+            }
+            let Some(node) = self.node(next) else { break };
+            path.push(next);
+            id = node.parent;
+        }
+        path.reverse();
+        path
+    }
+    pub fn search(&self, query: &str) -> Vec<NodeId> {
+        let query = query.to_lowercase();
+        let mut seen = HashSet::new();
+        self.nodes.iter().filter(|node| node.name.to_lowercase().contains(&query) && seen.insert(node.key.clone())).map(|node| node.id).collect()
+    }
+    pub fn files_in(&self, id: NodeId) -> usize {
+        self.node(id)
+            .and_then(|node| node.count)
+            .unwrap_or_else(|| self.nodes.iter().filter(|node| node.parent == Some(id) && !node.is_folder()).count())
+    }
+}

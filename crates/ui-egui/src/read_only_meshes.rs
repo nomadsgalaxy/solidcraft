@@ -43,6 +43,26 @@ impl SolveApp {
         Ok(())
     }
 
+    /// An authenticated library preview opens beside the current design, keeping its dirty buffer.
+    pub fn open_display_meshes(&mut self, mut meshes: Vec<MeshData>, name: &str) -> Result<(), String> {
+        validate(&meshes)?;
+        for mesh in &mut meshes {
+            mesh.corner_normals = Default::default();
+            mesh.fan_diagonals = Default::default();
+        }
+        let mut doc = Document { name: name.to_owned(), ..Default::default() };
+        doc.add_feature(FeatureKind::MeshImport { file: String::new(), meshes }, None).map_err(|e| e.to_string())?;
+        let mut session = solidcraft_engine::Session::new(doc);
+        session.read_only = true;
+        session.mark_saved();
+        if !crate::documents::adopt_in_new_tab(self, session) {
+            return Err(crate::tr!("library.unavailable").into());
+        }
+        self.home.open = false;
+        self.fitted = false;
+        Ok(())
+    }
+
     /// Pick display triangles for a comment pin; this cannot select or change a design entity.
     pub fn display_pin(&self, ui: &egui::Ui) -> Option<[f64; 3]> {
         let rect = self.viewport.rect?;
@@ -121,5 +141,21 @@ mod tests {
         bad.positions = vec![0., 0.].into();
         assert!(validate(&[bad]).is_err());
         assert!(validate(&[mesh()]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod library_preview_tests {
+    #[test]
+    fn a_library_preview_preserves_the_current_dirty_design() {
+        let mut app = crate::test_support::sample_app();
+        let previous = app.session.uid;
+        app.session.mark_unsaved();
+        assert!(app.session.is_dirty());
+        app.open_display_meshes(Vec::new(), "Preview").unwrap();
+        assert_ne!(app.session.uid, previous);
+        assert!(app.session.read_only && app.session.path.is_none());
+        let kept = app.docs.background().find(|s| s.uid == previous).unwrap();
+        assert!(kept.is_dirty());
     }
 }

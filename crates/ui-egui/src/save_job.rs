@@ -137,6 +137,10 @@ impl Saving {
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    if crate::teams::preview_blocks(app, command) {
+        app.set_status(tr!("library.preview_no_download"), true);
+        return false;
+    }
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {
@@ -154,7 +158,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         given.entry("preview").or_insert(Value::Bool(true));
         given.entry("cache_level").or_insert(Value::from(level));
     }
-    if app.services.persist_design.is_some() {
+    if app.services.persist_design.is_some() || (remote_target(app, &params) && app.services.persist_remote.is_some()) {
         return match start_host(app, command, params, None, None) {
             Ok(()) => true,
             Err(e) => {
@@ -220,10 +224,34 @@ pub(crate) fn start_host(
     reply: Option<Sender<Value>>,
     check: Option<solidcraft_engine::schema::ParamCheck>,
 ) -> Result<(), String> {
+    if crate::teams::preview_blocks(app, command) {
+        return Err(tr!("library.preview_no_download").into());
+    }
     if app.file_picker_busy() || app.file_load_holds() || host_pending(app, app.session.uid) {
         return Err("a file operation is in progress".into());
     }
-    let persist = app.services.persist_design.as_ref().ok_or("no host design storage")?;
+    let target = params.get("path").and_then(Value::as_str).or(app.session.path.as_deref());
+    let binding = target
+        .and_then(|path| app.services.remote_binding.as_ref().and_then(|resolve| resolve(path)))
+        .or_else(|| app.teams.bindings.get(&app.session.uid).filter(|binding| binding.matches_path(target)).cloned());
+    if binding.as_ref().is_some_and(|binding| {
+        !app.teams.provider.sources.iter().any(|source| {
+            source.origin == binding.origin
+                && source.account == binding.account
+                && matches!(
+                    source.connection,
+                    crate::parts_library::provider::Connection::Connected | crate::parts_library::provider::Connection::Disconnected
+                )
+        })
+    }) {
+        return Err(tr!("library.signin_save").into());
+    }
+    let persist = if remote_target(app, &params) {
+        app.services.persist_remote.as_ref().or(app.services.persist_design.as_ref())
+    } else {
+        app.services.persist_design.as_ref()
+    }
+    .ok_or("no host design storage")?;
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     let original_path = app.session.path.clone();
     let original_name = app.session.doc.name.clone();
@@ -267,8 +295,16 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
     let HostSaving { command, copy, original_name, value, reply, check, .. } = save;
     let owns = |session: &Session| session.uid == copy.uid && session.document_id == copy.document_id;
     let active = owns(&app.session);
+    if app.teams.bindings.contains_key(&copy.uid) {
+        if result.is_err() {
+            app.teams.save_failed.insert(copy.uid);
+        } else {
+            app.teams.save_failed.remove(&copy.uid);
+        }
+    }
     let mut dirty = false;
     let result = result.map(|()| {
+        saved_binding(app, &copy);
         let owner =
             if active { Some(&mut app.session) } else { app.docs.background_mut().find(|slot| owns(&slot.session)).map(|slot| &mut slot.session) };
         if let Some(owner) = owner {
@@ -341,6 +377,7 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
             let mut background_saved_path: Option<String> = None;
             let (r, cancelled) = match *outcome {
                 Some((copy, Ok(v))) => {
+                    saved_binding(app, &copy);
                     active_outcome = app.session.uid == copy.uid && app.session.document_id == copy.document_id;
                     if active_outcome {
                         let previous = app.session.path.clone();
@@ -607,7 +644,27 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
     let mut started = 0usize;
     let mut errors = Vec::new();
     for mut target in targets {
-        let Some(persist) = app.services.persist_design.as_ref() else { break };
+        let remote =
+            target.copy.path.as_deref().is_some_and(|path| app.services.remote_binding.as_ref().is_some_and(|resolve| resolve(path).is_some()));
+        let persist =
+            if remote { app.services.persist_remote.as_ref().or(app.services.persist_design.as_ref()) } else { app.services.persist_design.as_ref() };
+        let Some(persist) = persist else {
+            errors.push((target.name, "no host design storage".into()));
+            continue;
+        };
+        if let Some(binding) = target.copy.path.as_deref().and_then(|path| app.services.remote_binding.as_ref().and_then(|resolve| resolve(path)))
+            && !app.teams.provider.sources.iter().any(|source| {
+                source.origin == binding.origin
+                    && source.account == binding.account
+                    && matches!(
+                        source.connection,
+                        crate::parts_library::provider::Connection::Connected | crate::parts_library::provider::Connection::Disconnected
+                    )
+            })
+        {
+            errors.push((target.name, tr!("library.signin_save").to_owned()));
+            continue;
+        }
         let original_path = target.copy.path.clone();
         let original_name = target.copy.doc.name.clone();
         let original_revision = target.copy.revision;
@@ -658,13 +715,25 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     if let Some(given) = params.as_object_mut() {
         given.entry("preview").or_insert(Value::Bool(true));
     }
-    let (targets, skipped) = collect_save_all_targets(app);
+    let (mut targets, skipped) = collect_save_all_targets(app);
     if targets.is_empty() {
         report_save_all_status(app, &[], &skipped, &[], 0);
         return false;
     }
     if app.services.persist_design.is_some() {
         return start_all_host(app, targets, skipped, &params);
+    }
+    let remote_started = if app.services.persist_remote.is_some() {
+        let (remote, local): (Vec<_>, Vec<_>) = targets.into_iter().partition(|target| {
+            target.copy.path.as_deref().is_some_and(|path| app.services.remote_binding.as_ref().is_some_and(|resolve| resolve(path).is_some()))
+        });
+        targets = local;
+        !remote.is_empty() && start_all_host(app, remote, Vec::new(), &params)
+    } else {
+        false
+    };
+    if targets.is_empty() {
+        return remote_started;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -705,7 +774,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
             app.saving = Some(Saving { command: "file.save_all", done: SaveDone::All { done: rx, skipped }, progress });
             return true;
         }
-        false
+        remote_started
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -743,8 +812,14 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     if app.agent_chat.following_document && !app.preferences.agent_shared_session {
         return Err("cannot save all design tabs during an assistant turn unless shared session across tabs is enabled".into());
     }
-    if app.services.persist_design.is_some() {
-        return Err("file.save_all cannot run synchronously with browser host storage".into());
+    if app.services.persist_design.is_some()
+        || (app.services.persist_remote.is_some()
+            && std::iter::once(&app.session).chain(app.docs.background()).any(|session| {
+                session.is_dirty()
+                    && session.path.as_deref().is_some_and(|path| app.services.remote_binding.as_ref().is_some_and(|resolve| resolve(path).is_some()))
+            }))
+    {
+        return Err(tr!(app, "library.save_all_async").into());
     }
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let pending_uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
@@ -861,6 +936,26 @@ fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
     }
 }
 
+/// Change a document's transport binding only after its new destination acknowledged the save.
+fn saved_binding(app: &mut SolveApp, copy: &Session) {
+    if let Some(binding) = copy.path.as_deref().and_then(|path| app.services.remote_binding.as_ref().and_then(|resolve| resolve(path))) {
+        app.teams.bindings.insert(copy.uid, binding);
+    } else if app.teams.bindings.get(&copy.uid).is_some_and(|binding| copy.path.as_deref() != Some(binding.engine_path.as_str())) {
+        app.teams.bindings.remove(&copy.uid);
+    }
+    app.teams.save_failed.remove(&copy.uid);
+}
+
+fn remote_bound(app: &SolveApp) -> bool {
+    app.teams.bindings.get(&app.session.uid).is_some_and(|binding| binding.matches_path(app.session.path.as_deref()))
+}
+
+pub(crate) fn remote_target(app: &SolveApp, params: &Value) -> bool {
+    let target = params.get("path").and_then(Value::as_str).or(app.session.path.as_deref());
+    target.is_some_and(|path| app.services.remote_binding.as_ref().is_some_and(|resolve| resolve(path).is_some()))
+        || (remote_bound(app) && target == app.session.path.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     // Only the `#[cfg(unix)]` tests translate a string.
@@ -881,6 +976,82 @@ mod tests {
             receive
         }));
         writes
+    }
+
+    fn team_binding(path: &str) -> crate::parts_library::provider::DocumentBinding {
+        use crate::parts_library::provider::{AccountId, DocumentBinding, SourceId};
+        DocumentBinding {
+            origin: "https://cad.example".into(),
+            account: AccountId("reviewer".into()),
+            source: SourceId("project".into()),
+            item: serde_json::from_value(json!({"id":"part.solidcraft","path":"part.solidcraft","name":"part.solidcraft","kind":"file","can":{"view":true,"download":true,"edit":true}})).unwrap(),
+            engine_path: path.into(),
+        }
+    }
+
+    #[test]
+    fn native_save_all_waits_for_the_team_server_acknowledgement() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.services.persist_remote = h.app.services.persist_design.take();
+        let path = h.dir.join("part.solidcraft").to_string_lossy().into_owned();
+        let bound = path.clone();
+        h.app.services.remote_binding = Some(Box::new(move |path| (path == bound).then(|| team_binding(path))));
+        h.app.session.path = Some(path.clone());
+        h.app.session.mark_unsaved();
+        h.app.teams.bindings.insert(h.app.session.uid, team_binding(&path));
+        h.app.teams.provider.sources.push(crate::parts_library::provider::Source {
+            id: crate::parts_library::provider::SourceId("project".into()),
+            account: crate::parts_library::provider::AccountId("reviewer".into()),
+            origin: "https://cad.example".into(),
+            label: "Example".into(),
+            location: crate::parts_library::provider::LocationId("recent".into()),
+            connection: crate::parts_library::provider::Connection::Connected,
+            unread: 0,
+        });
+        assert!(super::run_save_all(&mut h.app, &json!({})).is_err());
+        assert!(super::start_all(&mut h.app));
+        assert!(h.app.session.is_dirty());
+        assert!(!std::path::Path::new(&path).exists());
+        let (destination, _, done) = writes.borrow_mut().pop().unwrap();
+        assert_eq!(destination, path);
+        done.send(Err("conflict".into())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(h.app.session.is_dirty());
+        assert!(h.app.teams.save_failed.contains(&h.app.session.uid));
+        assert!(super::start_all(&mut h.app));
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(!h.app.session.is_dirty());
+        assert!(!h.app.teams.save_failed.contains(&h.app.session.uid));
+    }
+
+    #[test]
+    fn saving_a_local_copy_of_a_signed_out_team_document_rebinds_only_after_acknowledgement() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        let remote = h.dir.join("remote-cache.solidcraft").to_string_lossy().into_owned();
+        let local = h.dir.join("local-copy.solidcraft").to_string_lossy().into_owned();
+        h.app.session.path = Some(remote.clone());
+        h.app.session.mark_unsaved();
+        h.app.teams.bindings.insert(h.app.session.uid, team_binding(&remote));
+        let original = remote.clone();
+        h.app.services.remote_binding = Some(Box::new(move |path| (path == original).then(|| team_binding(path))));
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path":local})));
+        assert_eq!(h.app.session.path.as_deref(), Some(remote.as_str()));
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Err("disk unavailable".into())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(h.app.session.is_dirty());
+        assert_eq!(h.app.teams.bindings.get(&h.app.session.uid).unwrap().engine_path, remote);
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path":local})));
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(h.app.session.path.as_deref(), Some(local.as_str()));
+        assert!(!h.app.session.is_dirty());
+        assert!(!h.app.teams.bindings.contains_key(&h.app.session.uid));
     }
 
     #[test]

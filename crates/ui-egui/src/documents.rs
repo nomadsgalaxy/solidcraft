@@ -4135,7 +4135,19 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
         .iter()
         .zip(&paths)
         .zip(&security)
-        .map(|(((_, dirty), path), security)| tab_place(path.as_deref(), *dirty, security.as_deref()))
+        .map(|(((_, dirty), path), security)| {
+            let binding = path.as_ref().and_then(|path| app.teams.bindings.values().find(|binding| &binding.engine_path == path));
+            if let Some(binding) = binding {
+                let mut location = format!("{}\n{} · {}", binding.item.name, binding.origin, binding.account.0);
+                if app.teams.changed_accounts.contains(&(binding.origin.clone(), binding.account.clone())) {
+                    location.push('\n');
+                    location.push_str(tr!("library.account_changed"));
+                }
+                tab_place(Some(&location), *dirty, security.as_deref())
+            } else {
+                tab_place(path.as_deref(), *dirty, security.as_deref())
+            }
+        })
         .collect();
     let selected = if child || app.docs.slots.is_empty() { 0 } else { app.docs.active };
     let mut rename = app.menu.rename.take();

@@ -1,281 +1,260 @@
-use serde_json::json;
-
 use super::*;
-use crate::scenario::{Harness, rect_of};
-
-fn click(h: &mut Harness, handle: &str) {
-    h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
-    h.frames(3);
-}
-
-fn press(h: &mut Harness, key: &str) {
-    h.step(&json!({ "key": key })).unwrap();
-    h.frames(3);
-}
-
-/// A harness with the panel open and its slide over, on the Start page or beside a design.
-fn opened_panel(home: bool) -> Harness {
-    let mut h = Harness::new();
-    h.app.preferences.language = "en".into();
-    h.app.home.open = home;
-    h.frames(3);
-    click(&mut h, "appbar:hub");
-    h.frames(40);
-    h
-}
-
-fn shown(h: &Harness) -> Vec<String> {
-    let hub = h.app.hub.hub().unwrap();
-    h.app.hub.layout(300.0).0.iter().map(|p| hub.node(p.id).unwrap().name.clone()).collect()
-}
-
-/// The bar's button opens and closes the panel, and what is beside it makes room, on the Start page
-/// and in a design.
-#[test]
-fn the_bars_button_opens_the_hub_and_the_window_makes_room() {
-    for home in [true, false] {
-        let mut h = opened_panel(home);
-        let beside = |h: &Harness| if home { rect_of("home:page").unwrap() } else { h.app.shell.content.unwrap() };
-        let panel = rect_of("hub:panel").unwrap();
-        assert!(h.app.hub.open && (panel.width() - WIDTH).abs() < 1.5, "{panel:?}");
-        assert!((beside(&h).left() - panel.right()).abs() < 1.5, "home {home}: {:?} beside {panel:?}", beside(&h));
-        click(&mut h, "hub:close");
-        h.frames(40);
-        assert!(!h.app.hub.open && beside(&h).left() < 1.0, "home {home}: {:?}", beside(&h));
+use provider::{Abilities, Capabilities, Form, Kind, Node, Saved};
+use serde_json::json;
+fn node(id: NodeId, parent: Option<NodeId>, name: &str, folder: bool) -> Node {
+    Node {
+        key: format!("example-{id}"),
+        id,
+        parent,
+        name: name.into(),
+        kind: if folder { Kind::Folder } else { Kind::Design { form: Form::Unknown } },
+        abilities: Abilities { open: true, insert: !folder, download: true, edit: true, rename: true, delete: true },
+        owner: (!folder).then(|| "member".into()),
+        modified: (!folder).then_some(Saved::Timestamp(1_797_000_000_000)),
+        size: (!folder).then_some(4096),
+        location: "Example team / Fixture project / Parts".into(),
+        count: None,
+        sync: None,
+        versions: vec![],
+        uses: vec![],
+        drawings: vec![],
     }
 }
-
-#[test]
-fn folders_open_and_the_path_leads_back() {
-    let mut h = opened_panel(true);
-    click(&mut h, "hub:item:Rover");
-    h.frames(40);
-    click(&mut h, "hub:item:Chassis");
-    h.frames(40);
-    assert_eq!(shown(&h), ["Air grille", "Base plate", "Side bracket", "Side bracket drawing"]);
-    click(&mut h, "hub:path:Rover");
-    h.frames(40);
-    assert_eq!(shown(&h), ["Arm", "Chassis", "Electronics", "Rover hinge", "Rover hinge drawing", "Wheel hub"]);
-    click(&mut h, "hub:path:top");
-    assert_eq!(h.app.hub.folder, None);
+fn catalog() -> Hub {
+    Hub {
+        id: "example-hub".into(),
+        name: "Example hub".into(),
+        nodes: vec![
+            node(1, None, "Example team", true),
+            node(2, Some(1), "Fixture project", true),
+            node(3, Some(2), "Parts", true),
+            node(4, Some(3), "Bracket.sc", false),
+        ],
+        connection: Connection::Connected,
+        attention: 2,
+        capabilities: Capabilities::default(),
+    }
 }
-
+fn fixture(app: &mut SolveApp) {
+    app.home.open = false;
+    app.preferences.library_open = false;
+    app.hub.open = true;
+    install_provider(&mut app.hub, "example-provider", vec![catalog()], Some("example-hub"));
+    app.hub.folder = Some(3);
+    app.hub.can_create_folder = true;
+}
 #[test]
-fn a_new_folder_is_named_in_place_and_a_taken_name_is_refused() {
-    let mut h = opened_panel(true);
-    click(&mut h, "hub:new_folder");
+fn a_new_window_has_no_invented_hubs_or_open_panel() {
+    assert!(mock::hubs().iter().all(|hub| !hub.name.is_empty()));
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    assert!(app.hub.hubs.is_empty());
+    assert!(!app.hub.open);
+    app.run("hub.action", json!({"action":"toggle","visible":true})).unwrap();
+    assert!(app.hub.open);
+    assert!(app.hub.hubs.is_empty());
+    app.run("hub.connect", json!({})).unwrap();
+    assert!(!app.teams.accounts_open);
+    app.start("hub.connect");
+    assert!(app.teams.accounts_open);
+}
+#[test]
+fn one_provider_cannot_take_another_catalog_or_request_queue() {
+    let mut state = HubState::default();
+    install_provider(&mut state, "one", vec![catalog()], Some("example-hub"));
+    state.requests.push(Request::Open { hub: "example-hub".into(), node: "example-4".into(), document: Some(1) });
+    let mut collision = catalog();
+    collision.name = "Other provider".into();
+    install_provider(&mut state, "two", vec![collision], None);
+    assert_eq!(state.hub().unwrap().name, "Example hub");
+    assert!(take_requests(&mut state, "two").is_empty());
+    assert_eq!(take_requests(&mut state, "one").len(), 1);
+    install_provider(&mut state, "one", vec![], None);
+    assert!(state.hubs.is_empty());
+}
+#[test]
+fn removed_paths_drop_selection_but_do_not_reuse_it_for_a_rename() {
+    let mut state = HubState::default();
+    install_provider(&mut state, "one", vec![catalog()], Some("example-hub"));
+    state.selected = Some(4);
+    let mut changed = catalog();
+    changed.nodes.retain(|node| node.id != 4);
+    changed.nodes.push(node(5, Some(3), "New bracket.sc", false));
+    install_provider(&mut state, "one", vec![changed], Some("example-hub"));
+    assert_eq!(state.selected, None);
+    state.selected = Some(5);
+    state.deleting = Some(5);
+    let mut replacement = catalog();
+    let mut reused = node(5, Some(3), "Different source.sc", false);
+    reused.key = "different-identity".into();
+    replacement.nodes.push(reused);
+    install_provider(&mut state, "one", vec![replacement], Some("example-hub"));
+    assert!(state.selected.is_none() && state.deleting.is_none());
+}
+#[test]
+fn searching_deduplicates_the_same_item_in_recent_and_project_views() {
+    let mut hub = catalog();
+    let mut copy = hub.node(4).unwrap().clone();
+    copy.id = 5;
+    copy.parent = None;
+    hub.nodes.push(copy);
+    assert_eq!(hub.search("bracket"), vec![4]);
+    assert!(hub.search("no result").is_empty());
+}
+#[test]
+fn malformed_tree_parent_cycles_are_bounded() {
+    let mut hub = catalog();
+    hub.nodes[0].parent = Some(3);
+    assert!(hub.path(Some(3)).len() <= 3);
+    let mut open = HashSet::new();
+    open.extend([1, 2, 3]);
+    let mut rows = vec![];
+    unfold(&hub, Some(3), 0, &open, &mut rows);
+    assert!(rows.len() <= 2_000);
+}
+#[test]
+fn phone_hub_keeps_save_failure_notices_readable() {
+    let mut h = crate::scenario::Harness::new();
+    fixture(&mut h.app);
+    h.call("ui.resize", json!({"width":390,"height":844}));
+    h.call("ui.prefs", json!({"layout":"compact"}));
+    h.app.set_status("A newer save exists. Save As to keep your changes.", true);
     h.frames(20);
-    h.frame_with(vec![egui::Event::Text("rover".into())]);
-    press(&mut h, "Enter");
-    assert_eq!(h.app.hub.edit.as_ref().unwrap().error, Some(NameError::Taken));
-    h.frame_with(vec![egui::Event::Text(" 2".into())]);
-    press(&mut h, "Enter");
-    assert!(h.app.hub.edit.is_none() && shown(&h).contains(&"rover 2".to_string()), "{:?}", shown(&h));
-    click(&mut h, "hub:new_folder");
+    let toast = crate::scenario::rect_of("toast").unwrap();
+    assert!(h.ctx.content_rect().contains_rect(toast));
+    assert!(
+        toast.width() > h.ctx.content_rect().width() / 2.0 && toast.height() < 150.0,
+        "the notice must not wrap down the remaining viewport: {toast:?}"
+    );
+    let panel = crate::scenario::rect_of("hub:panel").unwrap();
+    assert!(crate::scenario::rect_of("ribbon:search").is_none_or(|search| search.left() >= panel.right()));
+    h.step(&json!({"click":{"handle":"hub:close"}})).unwrap();
+    assert!(!h.app.hub.open);
+}
+
+#[test]
+fn real_panel_layouts_cover_desktop_phone_themes_and_optional_details() {
+    use crate::ui_kit::{test_raster, test_textures_update};
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("en");
+    assert_ne!(tr!("hub.summary"), "hub.summary");
+    let previous = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        for (device, width, height) in [("desktop", 1280.0, 720.0), ("phone", 390.0, 844.0)] {
+            for scene in ["root", "large", "compact", "grid", "tree", "details", "disconnected"] {
+                let mut app = crate::test_support::sample_app();
+                let ctx = crate::fonts::test_context();
+                fixture(&mut app);
+                app.preferences.theme = if dark { "dark" } else { "light" }.into();
+                app.ui.dark = dark;
+                ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+                app.header = if device == "phone" { crate::toolbar::HeaderLayout::COMPACT } else { crate::toolbar::HeaderLayout::DESKTOP };
+                if device == "phone" {
+                    crate::prefs::control(&mut app, &json!({"layout":"compact"})).unwrap();
+                    app.run("view.browser", json!({"visible":false})).unwrap();
+                }
+                match scene {
+                    "root" => app.hub.folder = None,
+                    "compact" => app.hub.view = View::Compact,
+                    "grid" => app.hub.view = View::Grid,
+                    "tree" => {
+                        app.hub.view = View::Tree;
+                        app.hub.unfolded.extend([1, 2, 3]);
+                    }
+                    "details" => app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary }),
+                    "disconnected" => app.hub.hubs[0].connection = Connection::Disconnected,
+                    _ => {}
+                }
+                let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+                let mut textures = HashMap::new();
+                let mut image = None;
+                for frame in 0..20 {
+                    let mut output =
+                        ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                            app.logic(ui.ctx());
+                            app.ui(ui);
+                        });
+                    test_textures_update(&mut textures, &output.textures_delta);
+                    output.textures_delta.clear();
+                    if frame == 19 {
+                        image = Some(test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                    }
+                }
+                let panel = crate::scenario::rect_of("hub:panel").unwrap();
+                let footer = crate::scenario::rect_of("hub:status").unwrap();
+                assert!(bounds.contains_rect(panel), "{device}/{scene}: {panel:?}");
+                assert!(panel.contains_rect(footer), "{device}/{scene}: {footer:?}");
+                assert!(panel.height() > height * 0.6);
+                if scene == "details" {
+                    let card = crate::scenario::rect_of("hub:details").unwrap();
+                    assert!(bounds.contains_rect(card), "{device}/{scene}: {card:?}");
+                }
+                if let Ok(directory) = std::env::var("SOLIDCRAFT_HUB_CAPTURE_DIR") {
+                    std::fs::create_dir_all(&directory).unwrap();
+                    image
+                        .unwrap()
+                        .save(std::path::Path::new(&directory).join(format!("hub-{scene}-{device}-{}.png", if dark { "dark" } else { "light" })))
+                        .unwrap();
+                }
+            }
+        }
+    }
+    solidcraft_theme::set_dark(previous);
+}
+
+#[test]
+fn closing_account_settings_cancels_discovery_before_a_browser_url_arrives() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.library_host = true;
+    h.app.start("hub.connect");
+    h.frame();
+    h.app.teams.authorization_url = None;
+    h.frame_with(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(!h.app.teams.accounts_open);
+    assert!(h.app.teams.account_actions.iter().any(|action| matches!(action, crate::teams::AccountAction::Cancel)));
+}
+
+#[test]
+fn keyboard_opens_a_design_and_the_details_card_stays_inside_a_phone_window() {
+    let mut h = crate::scenario::Harness::new();
+    fixture(&mut h.app);
+    h.call("ui.resize", json!({"width":390,"height":844}));
+    h.call("ui.prefs", json!({"layout":"compact"}));
     h.frames(20);
-    press(&mut h, "Escape");
-    assert!(h.app.hub.edit.is_none() && h.app.hub.open && h.app.home.open, "Esc gives up only the name");
-}
-
-#[test]
-fn every_view_lists_the_folder_and_the_tree_unfolds_in_place() {
-    let mut h = opened_panel(false);
-    let folder = shown(&h);
-    for (handle, view) in [("hub:view_compact", View::Compact), ("hub:view_grid", View::Grid), ("hub:view_large", View::Large)] {
-        click(&mut h, handle);
-        assert_eq!((h.app.hub.view, shown(&h)), (view, folder.clone()));
-    }
-    click(&mut h, "hub:view_tree");
-    h.frames(40);
-    click(&mut h, "hub:item:Rover");
-    h.frames(40);
-    assert!(shown(&h).contains(&"Chassis".to_string()) && shown(&h).contains(&"Archive".to_string()));
-    click(&mut h, "hub:item:Rover");
-    assert_eq!(shown(&h), folder);
-}
-
-#[test]
-fn the_search_finds_designs_in_other_folders_and_esc_clears_then_closes_it() {
-    let mut h = opened_panel(true);
-    click(&mut h, "hub:search_toggle");
+    h.ctx.memory_mut(|memory| memory.request_focus(Id::unique(("sc_hub_row", 0usize, 4u32))));
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.hub.requests.iter().any(|request| matches!(request,Request::Open {node,..} if node=="example-4")));
+    h.ctx.memory_mut(|memory| memory.request_focus(Id::unique(("sc_hub_arrow", 0usize, 4u32))));
+    h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(20);
-    h.frame_with(vec![egui::Event::Text("grille".into())]);
-    h.frames(3);
-    assert_eq!(shown(&h), ["Air grille", "Fan grille"]);
-    press(&mut h, "Escape");
-    assert!(h.app.hub.searching && h.app.hub.query.is_empty());
-    press(&mut h, "Escape");
-    assert!(!h.app.hub.searching && h.app.hub.open && h.app.home.open);
+    let details = crate::scenario::rect_of("hub:details").unwrap();
+    assert!(h.ctx.content_rect().contains_rect(details), "{details:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.hub.details.is_none());
 }
 
 #[test]
-fn another_hub_shows_its_own_top_folder() {
-    let mut h = opened_panel(true);
-    click(&mut h, "hub:item:Rover");
-    click(&mut h, "hub:switch");
-    h.frames(5);
-    click(&mut h, "hub:to:2");
-    assert_eq!((h.app.hub.active, h.app.hub.folder), (2, None));
-    assert_eq!(shown(&h), ["House", "Desk vent"]);
-}
-
-#[test]
-fn a_synchronisation_settles_every_design() {
-    let mut h = opened_panel(true);
-    click(&mut h, "hub:sync");
-    assert!(h.app.hub.sync.is_some() && !h.app.hub.hub().unwrap().unsynced().is_empty());
-    let start = h.app.hub.sync.as_ref().unwrap().start;
-    advance(&mut h.app.hub, start + SETTLE_S * 1.5);
-    assert_eq!(h.app.hub.sync.as_ref().unwrap().done, 1, "designs arrive one after another");
-    advance(&mut h.app.hub, start + 60.0);
-    assert!(h.app.hub.sync.is_none() && h.app.hub.hub().unwrap().unsynced().is_empty());
-}
-
-fn named(h: &Harness, name: &str) -> NodeId {
-    h.app.hub.hub().unwrap().nodes.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("no {name}")).id
-}
-
-/// Pick `entry` in the menu on `name`'s right button.
-fn menu(h: &mut Harness, name: &str, entry: &str) {
-    h.step(&json!({"click": {"handle": format!("hub:item:{name}")}, "button": "right"})).unwrap();
-    h.frames(5);
-    click(h, entry);
-}
-
-/// Wait for the design being built to be shown or inserted.
-fn built(h: &mut Harness) {
-    assert!(h.app.hub.opening.is_some(), "a design is being built");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while h.app.hub.opening.is_some() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        h.frame();
-    }
-    h.frames(5);
-}
-
-#[test]
-fn a_design_opens_under_its_hub_name() {
-    let mut h = opened_panel(true);
-    let id = named(&h, "Mounting plate");
-    let mut hub = std::mem::take(&mut h.app.hub);
-    open(&mut h.app, &mut hub, id);
-    h.app.hub = hub;
-    built(&mut h);
-    assert_eq!(h.app.session.doc.name, "Mounting plate");
-    assert!(!h.app.home.open && h.app.hub.open, "the hub stays beside the design");
-}
-
-/// Only designs have the arrow; it opens and closes their card, whose tabs list the versions, the
-/// designs used and the drawings.
-#[test]
-fn the_arrow_opens_a_designs_card_and_folders_have_none() {
-    let mut h = opened_panel(false);
-    assert!(rect_of("hub:more:Rover").is_none() && rect_of("hub:more:Motor flange").is_some());
-    click(&mut h, "hub:item:Rover");
-    h.frames(40);
-    click(&mut h, "hub:more:Rover hinge");
-    h.frames(30);
-    let card = rect_of("hub:details").unwrap();
-    assert!(card.height() > 280.0, "unfolded: {card:?}");
-    let tab = |h: &Harness| h.app.hub.details.as_ref().map(|d| d.tab);
-    assert_eq!(tab(&h), Some(details::Tab::Versions));
-    click(&mut h, "hub:tab_drawings");
-    assert_eq!(tab(&h), Some(details::Tab::Drawings));
-    assert!(rect_of("hub:link:Rover hinge drawing").is_some());
-    click(&mut h, "hub:tab_uses");
-    assert!(rect_of("hub:link:Side bracket").is_some());
-    click(&mut h, "hub:more:Rover hinge");
-    assert_eq!(tab(&h), None, "the arrow closes the card it opened");
-    click(&mut h, "hub:more:Rover hinge");
-    h.frames(30);
-    press(&mut h, "Escape");
-    assert!(tab(&h).is_none() && h.app.hub.open, "Esc closes only the card");
-}
-
-#[test]
-fn every_view_shows_the_card_from_the_right_button() {
-    let mut h = opened_panel(false);
-    for view in ["hub:view_compact", "hub:view_grid", "hub:view_tree", "hub:view_large"] {
-        click(&mut h, view);
-        h.frames(40);
-        menu(&mut h, "Cable cover", "hub:menu_details");
-        h.frames(30);
-        assert!(h.app.hub.details.is_some() && rect_of("hub:details").is_some_and(|r| r.height() > 280.0), "{view}");
-        press(&mut h, "Escape");
-        assert!(h.app.hub.details.is_none(), "{view}");
-    }
-}
-
-#[test]
-fn a_copy_and_a_move_are_put_in_the_folder_shown() {
-    let mut h = opened_panel(false);
-    menu(&mut h, "Motor flange", "hub:menu_copy");
-    h.frames(40);
-    click(&mut h, "hub:put");
-    h.frames(40);
-    assert!(shown(&h).contains(&"Motor flange 2".to_string()) && h.app.hub.carried.is_none());
-    menu(&mut h, "Motor flange 2", "hub:menu_move");
-    h.frames(40);
-    click(&mut h, "hub:put");
-    assert!(h.app.hub.carried.is_some(), "it is in this folder already");
-    click(&mut h, "hub:item:Archive");
-    h.frames(40);
-    click(&mut h, "hub:put");
-    h.frames(40);
-    assert_eq!(shown(&h), ["Motor flange 2"]);
-}
-
-#[test]
-fn deleting_asks_first() {
-    let mut h = opened_panel(false);
-    menu(&mut h, "Rover", "hub:menu_delete");
-    h.frames(10);
-    assert!(h.app.hub.deleting.is_some());
-    press(&mut h, "Escape");
-    assert!(h.app.hub.deleting.is_none() && shown(&h).contains(&"Rover".to_string()), "Esc keeps it");
-    menu(&mut h, "Rover", "hub:menu_delete");
-    h.frames(10);
-    press(&mut h, "Enter");
-    assert!(h.app.hub.deleting.is_none() && !shown(&h).contains(&"Rover".to_string()));
-}
-
-#[test]
-fn a_new_version_is_listed_and_waits_to_be_sent() {
-    let mut h = opened_panel(false);
-    menu(&mut h, "Motor flange", "hub:menu_version");
-    let id = named(&h, "Motor flange");
-    let node = h.app.hub.hub().unwrap().node(id).unwrap();
-    assert_eq!((node.versions.len(), node.sync), (13, mock::Sync::ToSend));
-}
-
-/// Insert adds the design to the open one, as a component beside what is there.
-#[test]
-fn a_design_is_inserted_beside_the_open_one() {
-    let mut h = opened_panel(false);
-    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
-    for (name, components) in [("Motor flange", 1), ("Bench hinge", 2)] {
-        let before = h.app.session.world_state().unwrap();
-        let right = before.bodies.iter().map(|b| b.mesh_bounds().max.x).fold(f64::MIN, f64::max);
-        menu(&mut h, name, "hub:menu_insert");
-        built(&mut h);
-        let after = h.app.session.world_state().unwrap();
-        assert!(after.bodies.len() > before.bodies.len(), "{name}: {:?}", h.app.status);
-        let new = after.bodies.iter().filter(|b| before.bodies.iter().all(|old| old.name != b.name));
-        let left = new.map(|b| b.mesh_bounds().min.x).fold(f64::MAX, f64::min);
-        assert!((left - right - 20.0).abs() < 0.5, "{name}: {left} beside {right}");
-        assert_eq!(h.app.session.doc.occurrences.iter().filter(|o| o.parent == ROOT).count(), components);
-    }
-    assert_eq!(form_of(&h.app.session), Form::Unified);
-}
-
-/// Create drawing adds a drawing to the hub and shows it, with its views.
-#[test]
-fn a_drawing_is_created_and_shown() {
-    let mut h = opened_panel(false);
-    menu(&mut h, "Motor flange", "hub:menu_drawing");
-    built(&mut h);
-    assert!(shown(&h).contains(&"Motor flange drawing 2".to_string()));
-    let doc = &h.app.session.doc;
-    assert_eq!((doc.drawings.len(), doc.drawings[0].name.as_str()), (1, "Motor flange drawing 2"), "{:?}", h.app.status);
-    assert!(h.app.session.open_drawing.is_some());
+fn refreshing_one_provider_does_not_reassign_another_hubs_thumbnail() {
+    let ctx = crate::fonts::test_context();
+    let picture = ui_kit::PreviewTextures::load(
+        &ctx,
+        "example-preview",
+        ui_kit::PreviewImage { picture: egui::ColorImage::filled([1, 1], egui::Color32::WHITE), shadow: None },
+    );
+    let mut state = HubState::default();
+    install_provider(&mut state, "one", vec![catalog()], Some("example-hub"));
+    let mut other = catalog();
+    other.id = "other-hub".into();
+    install_provider(&mut state, "two", vec![other], Some("other-hub"));
+    state.pictures.insert(("example-hub".into(), "example-4".into()), picture.art());
+    state.pictures.insert(("other-hub".into(), "example-4".into()), picture.art());
+    install_provider(&mut state, "one", vec![catalog()], Some("example-hub"));
+    assert!(!state.pictures.contains_key(&("example-hub".into(), "example-4".into())));
+    assert!(state.pictures.contains_key(&("other-hub".into(), "example-4".into())));
 }

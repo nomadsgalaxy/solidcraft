@@ -178,6 +178,14 @@ fn badges_of(reply: &Value) -> HashMap<u64, LinkBadge> {
 /// fine, so it gets the outlined badge and a note saying why.
 pub(crate) fn badge_of(link: &Value) -> Option<(u64, LinkBadge)> {
     let component = link["component"].as_u64()?;
+    if let Some(reference) = link.get("reference") {
+        let source = reference["source"].as_str()?;
+        let item = reference["item"].as_str()?;
+        return Some((
+            component,
+            LinkBadge { state: LinkState::Unchecked, note: Some("document.provider_source"), file: format!("{source} / {item}") },
+        ));
+    }
     let file = link["file"].as_str()?.to_string();
     let (state, note) = match (link["found"].as_bool(), link["changed"].as_bool()) {
         (Some(false), _) => (LinkState::Missing, Some("ui.link_missing")),

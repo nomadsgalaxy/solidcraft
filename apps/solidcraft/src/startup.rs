@@ -1542,6 +1542,7 @@ mod tests {
         let ctx = egui::Context::default();
         let solve = solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
         let mut app = crate::App {
+            teams: Default::default(),
             prefs_writer: crate::PrefsWriter::read(solve.prefs()),
             solve,
             setup: Default::default(),

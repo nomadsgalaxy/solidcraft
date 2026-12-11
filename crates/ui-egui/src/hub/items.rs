@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
-use super::mock::{self, Form, Kind, Node, Saved, Sync};
-use super::{Act, HubState, UPLOAD_S, View, animated, details, name_error, name_field, turning_arrows};
+use super::provider::{Form, Kind, Node, Saved, Sync};
+use super::{Act, HubState, View, animated, details, name_error, name_field, turning_arrows};
 use crate::SolveApp;
 use crate::ui_kit::{self, BackingTooltipExt as _, Item, Menu, PartCard, PartCardSize, PartFace, PreviewArt};
 
@@ -39,6 +39,7 @@ struct Face {
 }
 
 pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) -> Option<Act> {
+    hub.visible.clear();
     let ctx = ui.ctx().clone();
     let t = Tokens::get();
     if hub.motion.as_ref().is_some_and(|m| (now - m.start) as f32 > MOVE_S + STAGGER_S * STAGGERED as f32) || !animated(&ctx) {
@@ -56,6 +57,7 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
     }
     let view = hub.shown_view();
     let mut act = None;
+    hub.visible.clear();
     // Each folder keeps its own scroll position; the tree has one for the whole hub.
     let salt = ("sc_hub_list", hub.active, hub.folder.filter(|_| view != View::Tree));
     egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
@@ -79,6 +81,7 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
                 continue;
             }
             let Some(node) = hub.hub().and_then(|h| h.node(place.id)).cloned() else { continue };
+            hub.visible.insert(node.id);
             let face = face(app, hub, &ctx, &node, now);
             let mut cell = ui.new_child(UiBuilder::new().id_salt(("sc_hub_item", hub.active, node.id)).max_rect(rect));
             cell.multiply_opacity(opacity);
@@ -101,42 +104,30 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
     act
 }
 
-fn face(app: &mut SolveApp, hub: &HubState, ctx: &egui::Context, node: &Node, now: f64) -> Face {
-    let art = match node.kind {
-        Kind::Design { sample: Some(i), .. } => crate::home::sample_art(app, ctx, i),
-        Kind::Design { sample: None, .. } => hub.pictures.get(&(hub.active, node.id)).map(|textures| textures.art()),
-        Kind::Folder | Kind::Drawing { .. } => None,
+fn face(app: &mut SolveApp, hub: &HubState, _ctx: &egui::Context, node: &Node, _now: f64) -> Face {
+    let detail = if hub.query().is_some() {
+        node.location.clone()
+    } else if node.is_folder() {
+        node.count.map(|n| if n == 1 { tr!("hub.files_one").to_owned() } else { tr!("hub.files", n = &n.to_string()) }).unwrap_or_default()
+    } else {
+        [node.owner.clone(), node.modified.map(saved)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     };
-    let detail = match hub.hub() {
-        Some(active) if hub.query().is_some() => {
-            let names: Vec<&str> = active.path(node.parent).into_iter().filter_map(|id| active.node(id)).map(|n| n.name.as_str()).collect();
-            if names.is_empty() { active.name.to_string() } else { names.join(" › ") }
-        }
-        Some(active) if node.is_folder() => match active.files_in(node.id) {
-            1 => tr!("hub.files_one").to_string(),
-            n => tr!("hub.files", n = &n.to_string()),
-        },
-        _ => node.latest().map(|v| format!("v{} · {} · {}", v.number, author(v.author), saved(v.saved))).unwrap_or_default(),
-    };
-    let no_insert = match node.kind {
-        Kind::Design { sample: None, .. } => Some(tr!("hub.insert_itself").to_string()),
-        _ if app.home.open => Some(tr!("hub.insert_needs_design").to_string()),
-        _ => None,
+    let no_insert = if !node.abilities.insert {
+        Some(tr!("hub.insert_unavailable").to_owned())
+    } else if app.home.open || app.session.read_only {
+        Some(tr!("hub.insert_needs_design").to_owned())
+    } else {
+        None
     };
     Face {
-        art,
+        art: hub.identity().and_then(|id| hub.pictures.get(&(id, node.key.clone())).copied()),
         selected: hub.selected == Some(node.id),
-        upload: hub.uploads.iter().find(|(id, _)| *id == node.id).map(|(_, at)| ((now - at) / UPLOAD_S).clamp(0.0, 1.0) as f32),
-        busy: hub.sync.as_ref().is_some_and(|run| run.queue.contains(&node.id)) || hub.opening.as_ref().is_some_and(|o| o.node == node.id),
-        renaming: hub.edit.as_ref().is_some_and(|e| e.node == Some(node.id)),
+        upload: None,
+        busy: false,
+        renaming: hub.edit.as_ref().is_some_and(|edit| edit.node == Some(node.id)),
         detail,
         no_insert,
     }
-}
-
-/// An author's name, or the panel's word for the person using the app.
-pub(super) fn author(name: &'static str) -> &'static str {
-    if name == mock::ME { tr!("hub.you") } else { name }
 }
 
 /// What a file is, in words.
@@ -145,8 +136,10 @@ pub(super) fn kind_name(node: &Node) -> &'static str {
         Kind::Design { form: Form::Part, .. } => tr!("hub.kind_part"),
         Kind::Design { form: Form::Assembly, .. } => tr!("hub.kind_assembly"),
         Kind::Design { form: Form::Unified, .. } => tr!("hub.kind_unified"),
-        Kind::Drawing { .. } => tr!("hub.kind_drawing"),
+        Kind::Drawing => tr!("hub.kind_drawing"),
         Kind::Folder => tr!("hub.kind_folder"),
+        Kind::File => tr!("hub.kind_file"),
+        Kind::Design { form: Form::Unknown } => tr!("library.design_file"),
     }
 }
 
@@ -155,64 +148,59 @@ pub(super) fn kind_icon(node: &Node) -> &'static str {
         Kind::Design { form: Form::Part, .. } => "body",
         Kind::Design { form: Form::Assembly, .. } => "component",
         Kind::Design { form: Form::Unified, .. } => "box",
-        Kind::Drawing { .. } => "drawing_base_view",
+        Kind::Drawing => "drawing_base_view",
         Kind::Folder => "folder",
+        Kind::File => "new",
+        Kind::Design { form: Form::Unknown } => "component",
     }
 }
 
 /// When a design was last saved; nothing for a folder.
 fn last_saved(node: &Node) -> String {
-    node.latest().map(|v| saved(v.saved)).unwrap_or_default()
+    node.modified.map(saved).unwrap_or_default()
 }
-
-pub(super) fn saved(saved: Saved) -> String {
-    match saved {
-        Saved::Now => tr!("hub.just_now").to_string(),
-        Saved::On(day, month) => {
-            let month = solidcraft_ui_text::tr_by_id(&format!("home.month_{month:02}")).to_string();
-            tr!("home.short_date", day = &day.to_string(), month = &month)
-        }
+pub(super) fn saved(value: Saved) -> String {
+    let Saved::Timestamp(ms) = value;
+    if ms > 253_402_300_799_999 {
+        return "—".into();
     }
+    let date = solidcraft_engine::crash::utc(ms / 1000);
+    format!("{} UTC", date.get(..16).unwrap_or(&date).replace('T', " "))
 }
 
 /// The menu on an item's right button.
 fn menu_items(node: &Node, face: &Face) -> Vec<Item> {
     let item = |id: &str, label: &str, icon: &str| Item::action(id, label, icon).alias(id);
-    let open = item("hub:menu_open", tr!("hub.open"), "open");
-    let copy = item("hub:menu_copy", tr!("hub.copy"), "copy");
-    let rename = item("hub:menu_rename", tr!("hub.rename"), "rename");
-    let delete = item("hub:menu_delete", tr!("hub.delete"), "delete");
-    if node.is_folder() {
-        return vec![open, Item::sep(), copy, rename, Item::sep(), delete];
-    }
+    let denied = || Some(tr!("hub.permission_required").to_owned());
+    let unsupported = || Some(tr!("hub.unsupported").to_owned());
+    let open = item("hub:menu_open", tr!("hub.open"), "open").off_because((!node.abilities.open).then(denied).flatten());
+    let rename = item("hub:menu_rename", tr!("hub.rename"), "rename").off_because((!node.abilities.rename).then(denied).flatten());
+    let delete = item("hub:menu_delete", tr!("hub.delete"), "delete").off_because((!node.abilities.delete).then(denied).flatten());
     let mut items = vec![open];
-    let design = matches!(node.kind, Kind::Design { .. });
-    if design {
+    if matches!(node.kind, Kind::Design { .. }) {
         items.push(item("hub:menu_insert", tr!("hub.insert"), "import").off_because(face.no_insert.clone()));
     }
-    items.push(item("hub:menu_details", tr!("hub.details"), "document_browser"));
-    items.push(Item::sep());
-    let behind = (node.sync == Sync::ToReceive).then(|| tr!("hub.version_behind").to_string());
-    items.push(item("hub:menu_version", tr!("hub.new_version"), "save").off_because(behind));
-    if design {
-        items.push(item("hub:menu_drawing", tr!("hub.create_drawing"), "drawing_base_view"));
+    if !node.is_folder() {
+        items.push(item("hub:menu_details", tr!("hub.details"), "document_browser"));
     }
-    items.extend([Item::sep(), copy, item("hub:menu_move", tr!("hub.move"), "move"), rename, Item::sep(), delete]);
+    items.extend([
+        Item::sep(),
+        item("hub:menu_copy", tr!("hub.copy"), "copy").off_because(unsupported()),
+        item("hub:menu_move", tr!("hub.move"), "move").off_because(unsupported()),
+        rename,
+        Item::sep(),
+        delete,
+    ]);
     items
 }
-
 fn picked(node: &Node, item: Option<Item>) -> Option<Act> {
     match item?.id.as_str() {
-        "hub:menu_open" if node.is_folder() => Some(Act::Show(Some(node.id))),
-        "hub:menu_open" => Some(Act::Open(node.id)),
-        "hub:menu_insert" => Some(Act::Insert(node.id)),
+        "hub:menu_open" if node.is_folder() && node.abilities.open => Some(Act::Show(Some(node.id))),
+        "hub:menu_open" if node.abilities.open => Some(Act::Open(node.id)),
+        "hub:menu_insert" if node.abilities.insert => Some(Act::Insert(node.id)),
         "hub:menu_details" => Some(Act::Details(node.id)),
-        "hub:menu_version" => Some(Act::NewVersion(node.id)),
-        "hub:menu_drawing" => Some(Act::CreateDrawing(node.id)),
-        "hub:menu_copy" => Some(Act::Carry(node.id, false)),
-        "hub:menu_move" => Some(Act::Carry(node.id, true)),
-        "hub:menu_rename" => Some(Act::Rename(node.id)),
-        "hub:menu_delete" => Some(Act::Delete(node.id)),
+        "hub:menu_rename" if node.abilities.rename => Some(Act::Rename(node.id)),
+        "hub:menu_delete" if node.abilities.delete => Some(Act::Delete(node.id)),
         _ => None,
     }
 }
@@ -224,9 +212,9 @@ fn clicks(response: &Response, node: &Node, face: &Face) -> Option<Act> {
         return Some(act);
     }
     if node.is_folder() {
-        return response.clicked().then_some(Act::Show(Some(node.id)));
+        return (response.clicked() && node.abilities.open).then_some(Act::Show(Some(node.id)));
     }
-    if response.double_clicked() {
+    if node.abilities.open && (response.double_clicked() || response.has_focus() && response.ctx.input(|i| i.key_pressed(egui::Key::Enter))) {
         return Some(Act::Open(node.id));
     }
     response.clicked().then_some(Act::Select(node.id))
@@ -269,7 +257,7 @@ fn ground(ui: &Ui, hub: &HubState, rect: Rect, node: &Node, selected: bool, rest
 /// How a design stands with the hub: a tick, an arrow up (to send) or down (to receive), or turning
 /// arrows while it is on its way. `backed` sets it on a disc, over a picture.
 fn sync_mark(ui: &Ui, centre: Pos2, node: &Node, face: &Face, backed: bool, now: f64) {
-    if node.is_folder() {
+    if node.is_folder() || node.sync.is_none() {
         return;
     }
     let t = Tokens::get();
@@ -281,7 +269,8 @@ fn sync_mark(ui: &Ui, centre: Pos2, node: &Node, face: &Face, backed: bool, now:
         turning_arrows(ui, centre, 4.5, Some(now), Stroke::new(1.3, t.accent));
         return;
     }
-    let (ink, label) = match node.sync {
+    let Some(sync) = node.sync else { return };
+    let (ink, label) = match sync {
         Sync::Synced => (t.form_success, tr!("hub.synced")),
         Sync::ToSend => (t.accent, tr!("hub.to_send")),
         Sync::ToReceive => (t.warning, tr!("hub.to_receive")),
@@ -289,10 +278,10 @@ fn sync_mark(ui: &Ui, centre: Pos2, node: &Node, face: &Face, backed: bool, now:
     p.circle_filled(centre, 7.0, ink.gamma_multiply(0.18));
     let stroke = Stroke::new(1.4, ink);
     let at = |x: f32, y: f32| centre + vec2(x, y);
-    if node.sync == Sync::Synced {
+    if sync == Sync::Synced {
         p.add(egui::Shape::line(vec![at(-3.0, 0.2), at(-0.8, 2.4), at(3.2, -2.2)], stroke));
     } else {
-        let up = if node.sync == Sync::ToSend { 1.0 } else { -1.0 };
+        let up = if sync == Sync::ToSend { 1.0 } else { -1.0 };
         p.line_segment([at(0.0, 3.4 * up), at(0.0, -3.2 * up)], stroke);
         p.add(egui::Shape::line(vec![at(-2.6, -0.6 * up), at(0.0, -3.3 * up), at(2.6, -0.6 * up)], stroke));
     }
@@ -400,7 +389,7 @@ fn card(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, n
         name(hub, ui, rect.with_min_y(picture.bottom()), node, face, FontId::proportional(t.font_label), now);
     }
     sync_mark(ui, picture.right_top() + vec2(-t.space_12, t.space_12), node, face, true, now);
-    if matches!(node.kind, Kind::Drawing { .. }) {
+    if matches!(node.kind, Kind::Drawing) {
         crate::icons::paint_icon(ui.painter(), Rect::from_center_size(picture.center(), Vec2::splat(56.0)), kind_icon(node), 1.0);
     }
     progress(ui, picture.shrink(1.0), face.upload);
@@ -432,8 +421,7 @@ fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fac
     let mut line = ui.new_child(UiBuilder::new().id_salt("row").max_rect(rect.with_max_x(end)));
     let out = ui_kit::tree_row(&mut line, Id::unique(("sc_hub_tree", hub.active, node.id)), &row);
     let mut act = out.resp.as_ref().and_then(|response| clicks(response, node, face));
-    if folder && (out.fold || out.clicked) {
-        hub.show_folder(Some(node.id), now);
+    if folder && node.abilities.open && (out.fold || out.clicked) {
         act = Some(Act::Fold(node.id));
     }
     if face.renaming {

@@ -1,6 +1,8 @@
 [
   {"note": "#4146: under the theme carousel, 3D view colors draws the 3D view in the Light or Dark theme's colours whatever the window uses; it applies at once, and Cancel puts it back."},
   {"click": {"handle": "titlebar:preferences"}},
+  {"until": {"shown_handles": ["menu:settings"]}},
+  {"click": {"handle": "menu:settings"}},
   {"click": {"handle": "prefs:page:Appearance"}},
   {"expect": {"prefs": {"theme": "dark", "dark": true, "viewport_theme": "theme", "viewport_dark": true}}},
   {"widget": "Light", "near": "3D view colors"},

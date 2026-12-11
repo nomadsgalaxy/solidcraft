@@ -9,6 +9,8 @@
 //! size. The shared panel host owns its title, close, collapse and placement. Built from kit pieces
 //! only (#8206).
 
+pub mod provider;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

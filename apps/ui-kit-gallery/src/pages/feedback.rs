@@ -191,7 +191,7 @@ pub const VIEWPORT_STATUS: Page = Page {
     what: "The chips along the 3D view's edge that say a mode or analysis is on (Draft, Section, Zebra), open its settings and clear it.",
     usage: r#"
 let item = ui_kit::StatusItem { id: "draft".into(), kind: ui_kit::StatusKind::Mode, name: "Draft".into(),
-    setting: "Z · 1°".into(), has_key: true, editable: false, clear_key: None };
+    setting: "Z · 1°".into(), has_key: true, editable: false, clearable: true, clear_key: None };
 let (rect, action) = ui_kit::viewport_status_item(ui, &item, &mut presentation);
 "#,
     dos: &["Show every mode that changes what the view draws, so it is never on unnoticed."],
@@ -209,6 +209,7 @@ let (rect, action) = ui_kit::viewport_status_item(ui, &item, &mut presentation);
                 setting: setting.into(),
                 has_key: true,
                 editable: false,
+                clearable: true,
                 clear_key: None,
             };
             let (_, action) = ui_kit::viewport_status_item(ui, &item, &mut d.status);

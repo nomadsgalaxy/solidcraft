@@ -608,6 +608,7 @@ fn viewport_status_kinds_keep_shape_outline_and_typography_across_themes() {
                     setting: "Z · 1°".into(),
                     has_key: true,
                     editable: false,
+                    clearable: true,
                     clear_key: None,
                 };
                 let output = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
@@ -655,8 +656,16 @@ fn viewport_status_every_part_is_centred_within_its_pill_in_every_theme() {
                     ("Draft", "Z · 1°", true, true),
                 ] {
                     let ctx = crate::fonts::test_context();
-                    let item =
-                        StatusItem { id: "centred".into(), kind, name: name.into(), setting: setting.into(), has_key, editable, clear_key: None };
+                    let item = StatusItem {
+                        id: "centred".into(),
+                        kind,
+                        name: name.into(),
+                        setting: setting.into(),
+                        has_key,
+                        editable,
+                        clearable: true,
+                        clear_key: None,
+                    };
                     let output = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
                         viewport_status_item(ui, &item, &mut StatusPresentation::default());
                     });
@@ -743,6 +752,7 @@ fn viewport_status_close_hover_has_a_theme_fill_and_native_space_action_in_every
                 setting: "12 stripes".into(),
                 has_key: false,
                 editable: false,
+                clearable: true,
                 clear_key: None,
             };
             let mut state = StatusPresentation::default();
@@ -2919,6 +2929,7 @@ fn summary_component_uses_supplied_newest_and_aggregate_attention_at_three_and_f
                         setting: format!("{i} mm"),
                         has_key: false,
                         editable: false,
+                        clearable: true,
                         clear_key: None,
                     })
                     .collect();
@@ -3304,6 +3315,7 @@ fn status_item_actions_are_round_and_their_card_is_opaque() {
             setting: "Z · 1°".into(),
             has_key: true,
             editable: false,
+            clearable: true,
             clear_key: None,
         };
         let mut state = StatusPresentation::default();

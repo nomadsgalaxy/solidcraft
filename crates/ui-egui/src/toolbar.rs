@@ -303,6 +303,12 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let quick_ids: Vec<_> =
                 app.toolbar_custom.quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
             let action = |id, icon, tip, enabled, wide_only| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only };
+            let unread = app.teams.attention_counts.values().copied().fold(0usize, usize::saturating_add);
+            let hub_tip = if unread > 0 {
+                format!("{}: {}", tr!(app, "hub.toggle"), tr!(app, "hub.unread", n = &unread.to_string()))
+            } else {
+                tr!(app, "hub.toggle").to_owned()
+            };
             let palette_shortcut = crate::keymap::display_for(app, "ui.palette");
             // Narrow windows retain Save; Undo and Redo remain available from their shortcuts and menus.
             let bar = app_bar::AppBar {
@@ -316,7 +322,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 file_open,
                 hub_open: app.hub.open,
                 actions: vec![
-                    app_bar::BarButton { id: "hub", icon: "hub", tip: tr!(app, "hub.toggle"), enabled: idle, narrow: true, wide_only: false },
+                    app_bar::BarButton { id: "hub", icon: "hub", tip: &hub_tip, enabled: idle, narrow: true, wide_only: false },
                     action("save", "save", &save_tip, shown, false),
                     action("undo", "undo", &undo_tip, shown, true),
                     action("redo", "redo", &redo_tip, shown, true),
@@ -357,6 +363,12 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     app_bar::show_with_offers(ui, &bar, r, content, offers)
                 })
                 .inner;
+            if unread > 0
+                && let Some(item) = out.edit_items.iter().find(|item| item.id == "hub")
+            {
+                let rect = Rect::from_min_max(pos2(item.left, r.top()), pos2(item.right, r.bottom()));
+                ui_kit::attention_mark(ui.painter(), app_bar::drawn_rect(ui.ctx(), "hub", rect), Some(unread));
+            }
             fill_overflow_rows(app, &mut out.overflow_items, shown);
             if let Some(action) = app_bar::overflow_menu(ui.ctx(), &out.overflow_items, out.overflow_button) {
                 out.actions.push(action);
@@ -404,7 +416,13 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                         "save" => save(app),
                         "undo" => FileAction::Undo.run(app),
                         "redo" => FileAction::Redo.run(app),
-                        "settings" => crate::prefs::open_at(app, 0),
+                        "settings" => {
+                            if let Some(rect) = crate::scenario::rect_of("titlebar:preferences") {
+                                app.teams.settings_menu = Some((rect, true));
+                            } else {
+                                crate::prefs::open_at(app, 0);
+                            }
+                        }
                         "hub" => crate::hub::toggle(app),
                         _ => {}
                     },
@@ -645,6 +663,12 @@ pub enum FileAction {
 impl FileAction {
     /// Whether this action is available in the current document, picker and report state.
     pub fn enabled(&self, app: &SolveApp) -> bool {
+        if crate::teams::preview_only(app)
+            && (matches!(self, Self::Save | Self::SaveAs | Self::SaveJson | Self::Export(_) | Self::ExportMesh(_))
+                || matches!(self, Self::Command(id) if crate::teams::preview_blocks(app, id)))
+        {
+            return false;
+        }
         let needs_design = matches!(
             self,
             Self::NewDrawing
@@ -767,7 +791,14 @@ fn file_menu(app: &mut SolveApp, ctx: &egui::Context) {
 /// The File menu's rows, each named by what it runs ([`run_file_row`]).
 pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
-    let row = |id: &str, label: &str, key: &str, icon: &str, enabled: bool| Item::action(id, label, icon).key(key).on_if(enabled);
+    let row = |id: &str, label: &str, key: &str, icon: &str, enabled: bool| {
+        let blocked = crate::teams::preview_blocks(app, id);
+        let mut item = Item::action(id, label, icon).key(key).on_if(enabled && !blocked);
+        if blocked {
+            item.tip = Some(tr!(app, "library.preview_no_download").into());
+        }
+        item
+    };
     let button = |id: &str, label: &str, icon: &str, tip: Option<&str>| {
         let mut item = Item::action(id, label, icon);
         item.tip = tip.map(str::to_string);
@@ -787,17 +818,21 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
     rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
-    let mut recent: Vec<Item> = app
-        .home
-        .recent
-        .iter()
-        .enumerate()
-        .map(|(i, path)| {
-            let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
-            let (label, full) = recent_row_text(path, missing);
-            button(&format!("recent:{i}"), &label, "open", Some(&full))
-        })
-        .collect();
+    let mut recent: Vec<Item> =
+        app.home
+            .recent
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| crate::home::recent_visible(app, path))
+            .map(|(i, path)| {
+                let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
+                let (label, full) = app.services.remote_binding.as_ref().and_then(|resolve| resolve(path)).map_or_else(
+                    || recent_row_text(path, missing),
+                    |binding| (binding.item.name, format!("{} · {}", binding.origin, binding.account.0)),
+                );
+                button(&format!("recent:{i}"), &label, "open", Some(&full))
+            })
+            .collect();
     recent.push(Item::sep());
     recent.push(button("clear_recent", tr!(app, "ui.clear_recent"), "delete", None));
     rows.push(Item::submenu("file.open_recent", tr!(app, "ui.open_recent"), "open", recent));
@@ -911,6 +946,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     if !cfg!(target_arch = "wasm32") {
         settings.push(row("plugins.preferences", &format!("{}…", tr!(app, "ui.plugins")), "", "prefs_plugins", true));
     }
+    settings.push(row("teams.accounts", tr!("library.team_accounts"), "", "settings", true));
     rows.push(sub("file.menu.settings", tr!(app, "file_menu.settings"), "settings", settings));
     let entries = crate::plugin_slots::items(app, crate::plugin_slots::Slot::Menu("File"));
     if !entries.is_empty() {
@@ -1027,6 +1063,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
                 crate::install::start(app, offer);
             }
         }
+        "teams.accounts" => app.start("teams.accounts"),
         "settings" => FileAction::Settings.run(app),
         "shortcuts" => FileAction::Shortcuts.run(app),
         "quit" => FileAction::Quit.run(app),
@@ -1195,6 +1232,10 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
 
 /// File > Download design (browser build): the open design as a `.sc` file download.
 pub(crate) fn download_design(app: &mut SolveApp) {
+    if crate::teams::preview_only(app) {
+        app.set_status(tr!("library.preview_no_download"), true);
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1480,6 +1521,8 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
     let in_ribbon = !search_in_header(app);
+    let search_width = crate::ui_kit::CommandSearch::closed_width(ui.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref());
+    let search_fits = row.width() >= search_width + 2.0 * ribbon::CARD_INSET;
     let job_labels = [app.tr_label("Render").to_string(), app.tr_label("Cancel").to_string()];
     let jobs: Vec<(&str, &str, Result<(), String>)> = if render {
         RENDER_JOBS.iter().zip(&job_labels).map(|(id, label)| (*id, label.as_str(), crate::render_workspace::job_ready(app, id))).collect()
@@ -1506,11 +1549,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             // Render workspace's one tab can't be hidden.
             add: (!render).then_some(add_tip.as_str()),
             menu_open_from: &|rect| crate::context_menu::open_from(app, rect, &crate::context_menu::Target::Toolbar),
-            search_width: if in_ribbon {
-                crate::ui_kit::CommandSearch::closed_width(ui.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref())
-            } else {
-                0.0
-            },
+            search_width: if in_ribbon && search_fits { search_width } else { 0.0 },
             buttons: jobs
                 .iter()
                 .map(|(id, label, ready)| ribbon::TabButton { id, label, ready: ready.as_ref().map(|_| ()).map_err(String::as_str) })
@@ -1523,8 +1562,10 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     };
     // The single editor is drawn on the foreground layer by shortcut_box::show, so it
     // can grow over the ribbon without being clipped to the tab row.
-    if in_ribbon {
+    if in_ribbon && search_fits {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_ribbon_search"), out.search));
+    } else if in_ribbon {
+        ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("sc_ribbon_search")));
     }
     let mut clicked = None;
     for action in out.actions {

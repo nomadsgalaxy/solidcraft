@@ -504,3 +504,23 @@ fn admin_links_sit_in_the_side_navigation_and_grants_show_on_the_teams_page() {
     let main = html.split("<main>").nth(1).unwrap_or("");
     assert!(!main.contains("path=users%2Falice\"") && !main.contains("path=teams%2Ffixtures\""), "home and team folders have their own links");
 }
+
+#[test]
+fn device_management_distinguishes_device_sessions_and_escapes_their_names() {
+    let html = render(
+        &Page::parse("/teams/tokens", ""),
+        &me(),
+        &json!({"tokens":[
+            {"id":"device-fixture","name":"<Fixture desktop>","kind":"device","created":1796688000,"expires":1804464000},
+            {"id":"token-fixture","name":"Fixture client","created":1796688000,"expires":1804464000}
+        ]}),
+        &Value::Null,
+    );
+    assert!(html.contains("Tokens and devices"));
+    assert!(html.contains("<td>Device session</td>"));
+    assert!(html.contains("<td>Personal access token</td>"));
+    assert!(html.contains("&lt;Fixture desktop&gt;"));
+    assert!(!html.contains("<Fixture desktop>"));
+    assert!(html.contains("/tokens/device%2Dfixture"));
+    assert!(html.contains("Sign this device out."));
+}

@@ -219,15 +219,15 @@ fn a_face_left_out_by_the_marker_or_a_configuration_is_hidden_and_a_deleted_one_
 }
 
 #[test]
-fn an_agent_says_it_in_280_characters_and_only_the_maker_changes_the_note() {
+fn replies_allow_4000_characters_and_only_the_maker_changes_the_note() {
     let (mut s, _dir) = session("limits");
     let id = run(&mut s, "markup.add", json!({"at": [0.0, 0.0, 0.0], "text": "Here.", "by": "Reviewer"}))["markup"].as_u64().unwrap();
-    let e = refusal(&mut s, "markup.reply", json!({"markup": id, "text": "x".repeat(658)}));
-    assert!(e.contains("280") && e.contains("658") && e.contains("378 over"), "{e}");
+    let e = refusal(&mut s, "markup.reply", json!({"markup": id, "text": "x".repeat(4001)}));
+    assert!(e.contains("4000") && e.contains("4001") && e.contains("1 over"), "{e}");
     // The maker may write a long reply.
     run(&mut s, "markup.reply", json!({"markup": id, "text": "y".repeat(1000), "by": "Reviewer"}));
     // A closing reason is under the same rule.
-    assert!(refusal(&mut s, "markup.resolve", json!({"markup": id, "reason": "z".repeat(300)})).contains("280"));
+    assert!(refusal(&mut s, "markup.resolve", json!({"markup": id, "reason": "z".repeat(4001)})).contains("4000"));
     assert!(refusal(&mut s, "markup.edit", json!({"markup": id, "text": "Changed."})).contains("only the markup's maker"));
     run(&mut s, "markup.edit", json!({"markup": id, "text": "Changed.", "by": "Reviewer"}));
     assert_eq!(listed(&mut s)[0]["note"], "Changed.");
