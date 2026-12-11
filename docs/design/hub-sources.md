@@ -15,11 +15,16 @@ The short version:
   (`crates/ui-egui/src/parts_library/provider.rs`) with a few additions, not a new protocol.
 - Every backend declares what it can do. The panel greys out the rest, the way it already handles
   what our server doesn't do yet.
-- A Git repository is a project. A version is a commit, Sync is pull and push, Upload is a commit
-  and a push, and a conflict is a real state with a chooser, never a silent overwrite.
-- Designs stay ordinary `.solidcraft` files on a branch. Opening the clone in a file manager shows
-  the same files the panel shows.
-- Secrets live in the system keychain (or in memory in the browser), never in settings files.
+- After the panel, our server gets versions and file reservations first. Git comes after that.
+- One Git repository is one project. A version is a commit and Save is a local commit. Nothing is
+  pushed until the person presses Synchronize, the way code editing works. A conflict is a real
+  state with a chooser, never a silent overwrite.
+- Designs stay ordinary `.solidcraft` files, and people can keep any other files next to them.
+  Opening the clone in a file manager shows the same files the panel shows.
+- Two versions are compared in a side-by-side 3D viewer that highlights what moved by surface
+  proximity, not by Booleans.
+- Secrets live in the system keychain, never in settings files. In the browser a pasted token is
+  forgotten when the tab closes unless the person ticks Remember.
 - What our server lacks (versions, reservations, review and promotion, a geometric compare) follows
   designs that already work elsewhere for binary CAD files, described below on their own merits.
 
@@ -30,8 +35,9 @@ The short version:
 3. [Backends](#backends)
 4. [Sign-in per backend](#sign-in-per-backend)
 5. [The hub picker and adding a hub](#the-hub-picker-and-adding-a-hub)
-6. [Phasing and upstream](#phasing-and-upstream)
-7. [Open questions](#open-questions)
+6. [Comparing versions in 3D](#comparing-versions-in-3d)
+7. [Phasing and upstream](#phasing-and-upstream)
+8. [Open questions](#open-questions)
 
 ## Words
 
@@ -168,15 +174,10 @@ decided automatically.
 
 ### Comparing versions
 
-Picking two versions in the Versions tab could show what changed. The cheap first step is
-backend-neutral: the timeline and parameter changes from each version's design file. The second step
-is a geometric compare, also backend-neutral, by surface proximity: a point
-on one version whose nearest point on the other version's surface is further than a tolerance has
-changed, and triangles that straddle the boundary are subdivided down to about the tolerance so the
-highlight hugs a thin change (a chamfer) instead of lighting up the whole face. This works where a
-Boolean difference doesn't, because a parameter change regenerates the whole body and Booleans
-between re-exported bodies are fragile. The core is plain maths over triangle soup, so it runs over
-our own tessellation and BVH (`solidcraft_geom`) with no outside kernel. Neither step is needed for the first backends.
+Picking two versions in the Versions tab shows what changed: the timeline and parameter changes
+read from each version's design file, and a geometric compare in a side-by-side 3D viewer. Both are
+backend-neutral; they only need two versions they can open. The viewer has its own section,
+[Comparing versions in 3D](#comparing-versions-in-3d).
 
 ## Backends
 
@@ -192,13 +193,33 @@ Our server is the reference adapter: everything else is described by how it diff
 | Abilities | per item `can`, per location `can`, server-wide `capabilities` in `/info` |
 | Open | download into the app's cache (`cache_file`), bound to origin and account |
 | Save, upload | `PUT /api/v1/files/…` with `If-Match` / `If-None-Match: *` |
-| Versions | not yet; the Versions tab is greyed out |
+| Versions | not yet; the first thing to add (below) |
 | Sync state | can be worked out from a cached copy's ETag against the listing's ETag: `ToReceive` when they differ. No offline queue, so no `ToSend`. |
-| Locks, move, copy | not yet |
+| Reservations | not yet; added right after versions (below) |
+| Move, copy | not yet |
 | Comments, share | yes (phase 2) |
 
-The server's missing pieces are its own roadmap, and the Git and reservation designs below are
-written so the server can implement the same intents later instead of inventing new ones.
+#### Versions and reservations come first
+
+These are the server's next two pieces, before any Git work, and they use the same intents every
+other backend will:
+
+- **Versions.** Every acknowledged save keeps the bytes it replaced as a numbered version, with who
+  saved it, when, and an optional note from the Save dialog. `History` lists them newest first;
+  `Open` with a `version` opens one read-only. Storage is by content hash, so an unchanged save keeps
+  no new copy. History follows a rename or move (the server knows when it does one), so an item's
+  versions don't vanish when its path changes. A version is never edited; restoring an old one is a
+  new save of its bytes. Old versions are pruned only by an admin's retention setting, and the trash
+  rules still apply to the item as a whole.
+- **Reservations.** `Reserve` and `Release` on a file. A reservation is advisory while someone is
+  offline and enforced when a save is published: a save of a path someone else holds is refused with
+  who holds it and since when. Reserving again is fine for the same holder. Releasing someone else's
+  needs a manager role (or admin) and writes its own audit line. A reservation shows in the listing
+  (`Entry.lock`) and in the details card.
+- Both are new rows in the server's operation table, show up in `/info` capabilities, and are
+  covered by the same visibility rules as every other call (a hidden file is 404).
+
+Reviews (ask someone to accept a change) follow later on the same pattern.
 
 ### Git repository as a project
 
@@ -207,19 +228,18 @@ written so the server can implement the same intents later instead of inventing 
 | Hub idea | Git |
 |---|---|
 | Hub | a Git host account (GitHub as alice, a Forgejo instance as alice), or one remote added by URL |
-| Project | a repository. A hub for a host account lists the repositories the account can push to or read; a hub added by URL has one project. |
+| Project | a repository: one repository is one project. A hub for a host account lists the repositories the account can push to or read; a hub added by URL has one project. |
 | Folder | a directory in the repository, on one branch (the default branch unless the hub says otherwise) |
-| Item | a file. `.solidcraft` designs first; other files show as plain files that open with the system's app, like #4838's `docs/`. |
+| Item | a file. `.solidcraft` designs, and any other files people keep next to them (drawings as PDF, STEP exports, notes, pictures). Other files list, download and open with the system's app, and Upload accepts them too. |
 | Version | a commit that changed the file (`git log --follow -- <path>`). The label is the short commit id, the author and the commit message. |
-| Upload, Save | a commit of that one file, then a push |
-| Sync | fetch, then fast-forward or rebase local commits on top, then push |
+| Upload, Save | a local commit of that one file. Never a push. |
+| Sync | the person presses Synchronize: fetch, fast-forward or rebase local commits on top, then push |
 | Sync state | from the working tree, the local branch and its upstream: `ToSend` (committed or saved here, not pushed), `ToReceive` (newer commit upstream touching this path), `Conflict` (both) |
 | Abilities | push access gives `save`, `upload`, `create_folder`, `rename`, `move`, `delete`; read-only access gives `view`, `download` |
 | Comments, share | not in Git; greyed out. Sharing is the host's job (collaborators on the host). |
 
-One repository with several SolidCraft projects inside (#4838 lets a repository hold several project
-folders) works without anything special: the projects are just top-level folders. Whether the hub
-should show them as projects is an open question.
+Folders inside the repository are just folders. A team that wants two projects uses two
+repositories.
 
 #### Rules for touching someone's repository
 
@@ -234,8 +254,10 @@ people trust with a real repository and one they don't:
 - Default commit message `Save <name>`; the Save dialog may offer a message field. Author and
   committer are whatever the repository's Git config says.
 - A saved-but-not-pushed state survives a restart (it's a local commit), so "offline" is just Git.
-- **Every save is a commit**, which is what #18151 asks for ("a new version on every save"). Push
-  happens on Synchronize, and optionally right after each save (an open question).
+- **Every save is a local commit**, which is what #18151 asks for ("a new version on every save").
+  **Nothing is pushed on save.** Pushing happens only when the person presses Synchronize, the way
+  they'd commit and then push when editing code. The footer's count says how many commits are
+  waiting, and closing the app with unsent commits says so (they're safe, just not shared yet).
 
 #### Desktop: local clone
 
@@ -253,8 +275,7 @@ Where clones live: a hub added from a host or a URL clones into the app's data f
 old versions of big files download only when someone opens them). **Add an existing checkout**
 points the hub at a folder the person already has, and the app never moves or deletes it.
 
-If `git` isn't installed, the Git hub types say so and link to how to install it. A pure-Rust Git
-library is possible later; it's an open question, not a first-phase need.
+If `git` isn't installed, the Git hub types say so and link to how to install it.
 
 #### Browser (wasm)
 
@@ -267,20 +288,20 @@ to the **host's HTTPS API**.
   several files in a commit. The instance has to allow browser requests from the app's origin
   (its `[cors]` setting); the Add hub form checks that and explains it if it fails.
 - Plain Git over SSH or HTTPS: **not available in the browser.** The type is hidden there.
-- Saved-but-not-sent work lives in the browser's storage (IndexedDB for the queue, OPFS for file
-  bytes), keyed by hub, account and path, the way #4838 planned. "Synced" shows only after the host
+- Saves are kept in the browser's storage (IndexedDB for the list of pending commits, OPFS for file
+  bytes), keyed by hub, account and path, the way #4838 planned. As on the desktop, nothing goes to
+  the host until the person presses Synchronize, and "Synced" shows only after the host
   acknowledges the commit.
 - The write rule is the same: a file update names the blob it replaces, and a refusal is a conflict.
 
 #### Binary files and size
 
-Designs are stored **as ordinary `.solidcraft` files**, not split into another format. #4838 split
-designs into JSON plus content-addressed chunks to make Git cheaper; we don't, for three reasons:
-the clone stays readable with any tool, a design opened from the checkout is the same file the hub
-shows, and there's one format to keep compatible instead of two. The cost is that each save stores
-a whole new copy of the file. For typical part files (well under a few MB) that's fine. If it isn't,
-the fix belongs in the `.solidcraft` format itself (#626's text form), where every backend gains
-from it.
+Designs are stored **as ordinary `.solidcraft` files**, and people can save any other file types
+next to them as they like. There's no second storage format: the clone stays readable with any
+tool, and a design opened from the checkout is the same file the hub shows. The cost is that each
+save stores a whole new copy of the file. For typical part files (well under a few MB) that's fine.
+If it stops being fine, the fix belongs in the `.solidcraft` format itself (#626's text form), where
+every backend gains from it.
 
 | Case | What happens |
 |---|---|
@@ -295,13 +316,14 @@ higher limit can say so.
 
 #### Locks
 
-Git has no locks. Two options, both optional and off by default:
+Git has no locks, so Git hubs start without them: conflicts are caught when Synchronize pushes and
+handled with the chooser, and a conflict copy keeps both people's work. That's enough for small
+teams.
 
-1. **Git LFS file locking.** GitHub, Gitea and Forgejo implement the LFS locks API when LFS is on,
-   and `git lfs lock` / `unlock` works from the desktop. The panel shows "Reserved by alice" and
-   offers Reserve and Release. Hosts enforce it at push time for files marked `lockable`.
-2. **Nothing.** Conflicts are caught at push time and handled with the chooser. For small teams
-   this is usually enough.
+Later, **Git LFS file locking** can add reservations: GitHub, Gitea and Forgejo implement the LFS
+locks API when LFS is on, and `git lfs lock` / `unlock` works from the desktop. The panel would show
+"Reserved by alice" and offer Reserve and Release, and hosts enforce it at push time for files
+marked `lockable`.
 
 The behaviour that matters, whatever backend provides it, is this: a reservation is **advisory while offline and enforced when a change is
 published**. The person can keep working on a reserved file; the publish is what's refused, with
@@ -348,10 +370,6 @@ and no network.
   contract that every cloud backend implements; that issue is closed). If it lands, a hub source
   adapter onto it is one more backend, not a second panel.
 - **Google Drive, Dropbox, OneDrive, SFTP**: possible, none planned.
-- **A dedicated CAD version-control server** (whole-file commits with compare-and-set branch refs,
-  reservations, review and promotion built in). It maps onto this interface better than plain Git
-  does, at the cost of a server and a format nobody else reads. Not planned as a backend; its ideas
-  are what our own server's versions and reservations follow.
 
 ### Side by side
 
@@ -361,10 +379,10 @@ and no network.
 | thumbnails | ✓ | from file | from file, lazily | from file |
 | upload, save | ✓ | ✓ commit | ✓ commit via API | ✓ |
 | create, rename, move, delete | partly | ✓ | ✓ | ✓ |
-| versions | not yet | ✓ commits | ✓ commits | – |
+| versions | first (planned) | ✓ commits | ✓ commits | – |
 | sync, sync state | partial (ToReceive) | ✓ | ✓ | – |
 | offline | – | ✓ (local commits) | ✓ (browser queue) | ✓ |
-| locks | not yet | with LFS | with LFS, later | later, advisory |
+| locks | right after versions | later, with LFS | later, with LFS | later, advisory |
 | comments, share | ✓ | – | – | – |
 | search | server-side | `git ls-files` | host search or tree walk | walk, capped |
 
@@ -386,15 +404,16 @@ The pieces already exist on the server path and get reused, not rebuilt:
 | Backend | Desktop | Browser |
 |---|---|---|
 | SolidCraft server | browser sign-in with PKCE (existing); refresh token in the keychain. For `solidcraft-cli` and other places with no browser to hand a code back to, add a device-code sign-in (show a code, approve it in any browser). | the web app's own same-origin sign-in (existing) |
-| GitHub | **OAuth device flow** (show a code, the person approves it on github.com): no listener, no client secret. Token in the keychain. Fallback: paste a fine-grained token, with a link that pre-fills the form. | paste a fine-grained token. GitHub's OAuth endpoints don't answer browser requests, so device flow would need a small relay, which a client-only build doesn't have. |
-| Gitea, Forgejo | browser sign-in with PKCE when the instance has an OAuth app for SolidCraft; otherwise paste an access token. Token in the keychain. | paste an access token (and the instance must allow browser requests) |
+| GitHub | **paste a fine-grained token** first, with a link that opens GitHub's form with the right permission (Contents read and write) filled in. Token in the keychain. Later, once there's a registered OAuth app: the device flow (show a code, approve it on github.com). | paste a fine-grained token. GitHub's OAuth endpoints don't answer browser requests, so sign-in there stays a token. |
+| Gitea, Forgejo | **paste an access token** first. Later, browser sign-in with PKCE on instances that have an OAuth app for SolidCraft. Token in the keychain. | paste an access token (and the instance must allow browser requests) |
 | Git over SSH | the person's own SSH setup (agent, `~/.ssh/config`), used through `git`. The app never reads a private key. | not available |
 | Git over HTTPS | the person's own credential helper first. If they'd rather the app keep it, a token in the keychain, handed to `git` through a credential helper for that one command, never on a command line or in the repository's config. | not available (use the host's API) |
 | Folder | the operating system | none |
 
-In the browser there's no keychain. A pasted token is kept in memory for the session by default; a
-"remember on this device" option would store it in the browser's storage, which is weaker, so it's
-an open question whether to offer it at all.
+In the browser there's no keychain. A pasted token is kept in memory and forgotten when the tab
+closes, unless the person ticks **Remember on this device**, which stores it in the browser's
+storage for that hub. The checkbox says that's weaker than the desktop keychain, and Sign out
+forgets it either way.
 
 Signing out of a hub forgets its secret, drops its pictures and pending listings (as
 `Controller::disconnect` does), and keeps any unsent saves in local recovery, never deletes them.
@@ -434,8 +453,9 @@ Manage hubs…
 **Add a hub…** opens one kit `Window`. Its first page asks where the designs are:
 
 - **SolidCraft server**: address, then the existing browser sign-in.
-- **GitHub**: sign in (device code), then pick repositories, or let it list all of them.
-- **Gitea or Forgejo**: the instance's address, then sign-in or a token.
+- **GitHub**: paste a token (with a link that pre-fills GitHub's form), then pick repositories, or
+  let it list all of them.
+- **Gitea or Forgejo**: the instance's address, then an access token.
 - **Other Git remote** (desktop only): a remote URL and branch, or **Use a folder I already
   cloned**.
 - **Folder**: the system folder picker.
@@ -455,8 +475,86 @@ ids, in our own namespace:
 | `hub.sync` | synchronize the current hub (or one named by id) |
 | `hub.resolve` | settle a conflict with `mine`, `theirs` or `both` |
 | `hub.reserve`, `hub.release` | only on hubs with `locks` |
+| `hub.compare` | compare two versions of an item (see below) |
 
 Text goes through the message catalogs, in UK English, like every other label.
+
+## Comparing versions in 3D
+
+The Versions tab's **Compare** opens a side-by-side 3D view of two versions of a design, with the
+parts that changed highlighted. It's a Rust and egui port of a compare that's already proven on
+real parts: surface proximity with adaptive subdivision, not Booleans.
+
+### Why not Booleans
+
+The obvious way to find what changed is a Boolean difference of the two versions. It doesn't work
+well in practice: a parameter change regenerates the whole body, so the two versions share no faces
+or edges, and Booleans between nearly coincident surfaces are the case they handle worst. Comparing
+surfaces is immune to that.
+
+### How it works
+
+1. **Evaluate both versions** headlessly into meshes, without touching the open document.
+2. **Match bodies** across the versions. First by the design's own persistent body names, which
+   survive most edits. Bodies left over (renamed, or from imported files without names) are matched
+   by a similarity score from volume, area, centroid and bounding box, best pairs first. A pair
+   scoring below a threshold isn't the same body: it's one removed and one added.
+3. **Classify each pair**: unchanged, moved (same shape, centroid shifted by more than a small
+   fraction of the bounding-box diagonal), or modified.
+4. **Find the changed surface of a modified pair.** A point of version A whose nearest point on
+   version B's surface is further than the tolerance has changed, and the same the other way round.
+   A flat face is often one or two huge triangles, so classifying whole triangles would paint the
+   whole face. Instead, only triangles that straddle the boundary between near and far are
+   subdivided, down to about twice the tolerance, so the highlight hugs a thin change such as a
+   chamfer along one edge. Nearest-point queries use a spatial index over the other version's
+   triangles.
+5. **Summarise**: per body, added, removed, moved or modified, with the volume and area change.
+
+The tolerance defaults to a small fraction of the part's size and has a slider.
+
+### What the viewer shows
+
+- Two viewports side by side, A on the left and B on the right, Z up, with **linked cameras**: orbit
+  one and the other follows. The existing compare divider in the render workspace
+  (`render_workspace_compare.rs`) is the starting point for the split and its controls.
+- Unchanged surfaces in a quiet neutral; on A, removed material in one colour; on B, added material
+  in another; moved bodies outlined. Colours come from `theme::Tokens`, and the legend says what
+  each means in words, not only colour.
+- A list under the views: one row per changed body, with what happened and the volume change. A
+  click frames that body in both views.
+- Entry points: pick two versions in the Versions tab, **Compare with previous** on a version, and
+  **Compare my changes** on an open design (the unsaved state against the version it was opened
+  from).
+- Later: an overlay mode (both versions in one view), a section plane, and a parameter and timeline
+  diff next to the geometry.
+
+### What it needs from the engine
+
+- **Evaluate a design file headlessly** into per-body triangle meshes with normals and body names,
+  off the window thread, cancellable. The engine already does this for `solidcraft-cli eval`,
+  snapshots and preview meshes; the compare needs it as a library call that takes bytes and a
+  quality setting.
+- **Mesh properties per body**: volume, area, centroid, bounding box (the measure code has them).
+- **Persistent body names** across versions, as the design file keeps them.
+- **A spatial index over triangles** for nearest-point queries. `solidcraft_geom` has a BVH.
+- **Caps**, since both files are untrusted input: limits on triangles per body, subdivision depth,
+  total output triangles and time, with a clear "too large to compare in detail" result instead of
+  a hang. No panics; every number from the files is finite-checked.
+
+### Where the code lives and runs
+
+- The proximity maths (point to triangle distance, adaptive subdivision) is pure geometry and goes
+  in `solidcraft_geom` (L0). Body matching and the summary go in the engine (L4), behind a
+  `hub.compare` command that takes an item and two versions, returns the summary as JSON
+  programmatically, and only opens the viewer from the toolbar. The viewer itself is UI (L5).
+- **Desktop**: runs on a worker thread, like other long jobs, with progress and cancel.
+- **Browser**: the same code built for wasm (everything below the app already must be). It runs off
+  the frame in small steps so the page stays responsive; big parts may be slow, so the caps are
+  lower there.
+- **Server** (optional, later): the same command run headlessly by the server for a pair of versions
+  it already stores, cached by the two content hashes and the tolerance, so a team member on a slow
+  machine or in the browser gets the result instantly. Run in a separate process with a hard time
+  limit, so a hostile file can't take the server down.
 
 ## Phasing and upstream
 
@@ -466,14 +564,15 @@ half-done shows up enabled.
 | Phase | What | Depends on |
 |---|---|---|
 | 0 | **The interface.** Add `Features`, the new optional fields and intents to the provider, with tests that a host answering `Unavailable` greys the right controls. The Hub panel reads features instead of assuming the server. The prototype's mock becomes a test adapter. | the `teams-hub` work wiring the panel to our server |
-| 1 | **Folder hub.** Reuse the local folder provider. No sign-in, no network. Proves list, open, save with the compare rule, rename, move, delete. | 0 |
-| 2 | **Git, read-only, desktop.** Add an existing checkout. List the branch, show versions from `git log`, open an old version read-only, show sync state against the upstream. No network writes. | 0, `git` installed |
-| 3 | **Git, write, desktop.** Save is a commit of that file; Synchronize is fetch, rebase, push; conflicts get the chooser. SSH and HTTPS through the person's own setup. Clone from a URL. | 2 |
-| 4 | **Hosted sign-in.** GitHub (device code) and Gitea or Forgejo (PKCE or token); a host account lists repositories as projects. | 3 |
-| 5 | **Browser.** GitHub and Gitea or Forgejo through their APIs, with the browser-side queue. | 4 |
-| 6 | **LFS and locks.** LFS storage on the desktop, then Reserve and Release through the LFS locks API. The server gets the same intents. | 3 |
-| alongside | **Server versions, reservations, then reviews**, behind the same intents. They can start any time after phase 0. | 0 |
-| later | Branches and review-and-promote on Git, the geometric version compare, tags and releases with a BOM, WebDAV, S3, a shared storage contract if upstream picks one. | |
+| 1 | **Server versions.** Keep every saved version; History and open-an-old-version in the panel. | 0 |
+| 2 | **Server reservations.** Reserve and Release, enforced when a save is published. | 1 |
+| 3 | **Version compare.** The side-by-side 3D viewer, first on the desktop, then in the browser. | 1 |
+| 4 | **Git, read-only, desktop.** Add an existing checkout. List the branch, show versions from `git log`, open an old version read-only, show sync state against the upstream. No network writes. | 0, `git` installed |
+| 5 | **Git, write, desktop.** Save is a local commit of that file; Synchronize is fetch, rebase, push; conflicts get the chooser and conflict copies. SSH and HTTPS through the person's own setup. Clone from a URL. | 4 |
+| 6 | **Hosted Git hubs.** GitHub and Gitea or Forgejo with a pasted token; a host account lists repositories as projects. | 5 |
+| 7 | **Browser Git.** GitHub and Gitea or Forgejo through their APIs, with the browser-side store. | 6 |
+| any time | **Folder hub.** Reuses the local folder provider; no sign-in, no network. Small enough to slot in whenever there's room. | 0 |
+| later | OAuth sign-in for GitHub and Forgejo, LFS storage and LFS locks on Git, server reviews, branches and review-and-promote, server-side compare, tags and releases with a BOM, WebDAV, S3, a shared storage contract if upstream picks one. | |
 
 What upstream would need to agree on before any of this goes there:
 
@@ -482,14 +581,16 @@ What upstream would need to agree on before any of this goes there:
 2. **The hub source interface as the one boundary.** That fits what #7420 argued for (one contract,
    backends behind it, no second client per vendor), so it should be offered as that contract or as
    an adapter onto whatever contract maintainers choose, not as a competitor.
-3. **Plain `.solidcraft` files on a branch**, versus #4838's split format. This is the biggest
-   disagreement to settle with the #4839 author, and it should be settled before either lands.
+3. **Plain `.solidcraft` files on a branch.** #4838 stores designs in a split format of its own;
+   this plan deliberately doesn't. That difference has to be talked through with the #4839 author
+   before either lands.
 4. **Where Git code lives.** Upstream has cloud and Git saves on hold (#4839, November 2026) until the
-   maintainers decide how cloud works overall. Phases 0 and 1 don't touch cloud at all and could be
-   offered whenever the panel is. Phases 2 and up wait for that decision, and may need to be a
+   maintainers decide how cloud works overall. The interface, the folder hub and the version compare
+   don't touch cloud at all and could be offered whenever the panel is. The Git phases wait for that
+   decision, and may need to be a
    plugin or a separate crate rather than code in the main tree.
 5. **#18151's asks**, and which of them this covers: local-first and a version per save (yes, phase
-   3), reopen any version (yes, phase 2), file linking kept (yes, links are unchanged), assemblies
+   5), reopen any version (yes, phases 1 and 4), file linking kept (yes, links are unchanged), assemblies
    following new versions (only as "latest", pinned versions need the link format to carry a
    version), merge (no, waits for #626), fork (a branch, later).
 
@@ -498,17 +599,9 @@ places are #18151 (the Git hub idea) and #30104 (the panel).
 
 ## Open questions
 
-1. Is a project a whole repository, or can one repository hold several projects as folders (like
-   #4838)?
-2. Plain `.solidcraft` files on a branch (this plan's choice), or #4838's split format?
-3. Should every save push right away, or only on Synchronize? (Every save is a local commit either
-   way.)
-4. Who registers the OAuth app on GitHub (and offers one for Forgejo instances)? Without one,
-   GitHub sign-in is paste-a-token only.
-5. In the browser, may a pasted token be remembered on the device, or asked for every session?
-6. Is LFS locking worth it for the teams we have in mind, or are conflict copies enough for now?
-7. On the desktop, is requiring the system's `git` fine, or should we plan a pure-Rust Git library
-   later?
-8. When we offer this upstream, pitch it as the shared storage contract, or as an adapter onto
+1. When we offer this upstream, do we pitch it as the shared storage contract, or as an adapter onto
    whichever one maintainers pick?
-9. Should our server grow versions and reservations next, before Git?
+2. Should the server keep versions forever by default, or prune after a set time (an admin
+   setting either way)?
+3. Should the server compute compares ahead of time for teams (faster, costs server time), or only
+   when someone asks?
