@@ -973,17 +973,21 @@ fn env_switch_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// Save commands sent to a browser answer after the same host write as the toolbar.
+/// Host saves answer after the same acknowledged write as the toolbar, including native team files.
 pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
-    if app.services.persist_design.is_none() || !matches!(req.method.as_str(), "engine.execute" | "command") {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return false;
     }
     let Some(id) = save_command(&req.params) else { return false };
+    let Ok(execute) = params::parse::<params::Execute>(&req.params) else { return false };
+    let given = execute.params();
+    if app.services.persist_design.is_none() && !(app.services.persist_remote.is_some() && crate::save_job::remote_target(app, &given)) {
+        return false;
+    }
     let start = |app: &mut SolveApp| {
         let scope = request_scope_for_control(&app.session, req)?;
         let level = request_param_check(&req.method, &req.params)?;
-        let execute: params::Execute = params::parse(&req.params)?;
-        vfs::scoped(scope, || crate::save_job::start_host(app, id, execute.params(), Some(req.reply.clone()), level))
+        vfs::scoped(scope, || crate::save_job::start_host(app, id, given, Some(req.reply.clone()), level))
     };
     if let Err(e) = start(app)
         && let Outcome::Done(reply) = err(e)

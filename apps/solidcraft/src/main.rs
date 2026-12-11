@@ -57,6 +57,7 @@ mod space_mouse;
 mod startup;
 #[cfg(unix)]
 mod system_quit;
+mod team_accounts;
 mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
@@ -100,6 +101,7 @@ fn mark(step: &str) {
 }
 
 struct App {
+    teams: team_accounts::Bridge,
     solve: SolveApp,
     /// The setup still to run, a step a frame, behind the starting page (#1210).
     setup: solidcraft_ui_egui::starting::Starting<App>,
@@ -577,6 +579,7 @@ impl eframe::App for App {
             }
         }
         solidcraft_ui_egui::view_windows::prepare(&mut self.solve, ui.ctx());
+        self.teams.tick(&mut self.solve, ui.ctx());
         content_ui(&mut self.solve, ui);
         solidcraft_ui_egui::view_windows::show(&mut self.solve, ui.ctx(), frame.wgpu_render_state());
         self.solve.retain_view_pictures(frame.wgpu_render_state());
@@ -1181,6 +1184,12 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
     Services {
+        library_host: true,
+        team_origin: Some(|input| team_accounts::origin(input).ok()),
+        persist_remote: None,
+        remote_binding: None,
+        reopen_remote: None,
+        team_http: None,
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| {
             // The chooser that opens may not be the desktop's own (#10159).
             #[cfg(target_os = "linux")]
@@ -2663,6 +2672,7 @@ fn main() -> eframe::Result {
                 solidcraft_engine::crash::phase("first frame");
             });
         Ok(App {
+            teams: team_accounts::Bridge::default(),
             // Before `app` moves: the settings as read, already on disk.
             prefs_writer: PrefsWriter::read(app.prefs()),
             clear_stored_background: cleared_background,

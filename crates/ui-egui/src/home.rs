@@ -64,6 +64,7 @@ pub struct HomeState {
     /// Recover still lists the designs.
     pub recovery_banner_hidden: bool,
     thumbs: HashMap<String, Option<PreviewTextures>>,
+    private_hidden: std::collections::HashSet<String>,
     /// Keys whose picture could not be made (an empty or unreadable design). Terminal: the card
     /// shows a placeholder instead of spinning forever. Cleared when the design is opened or saved
     /// (see `add_recent`), which asks for the picture again.
@@ -142,6 +143,7 @@ impl HomeState {
 
     /// Put a design at the top of the recent list.
     pub fn add_recent(&mut self, path: &str) {
+        self.private_hidden.remove(path);
         // Opened or saved just now, so reachable: the Mac App Store build keeps a bookmark to
         // reopen it after a relaunch (#26091). A no-op in every other build.
         solidcraft_bookmarks::remember(std::path::Path::new(path));
@@ -166,6 +168,18 @@ impl HomeState {
 
     /// Drop a design from the recent list and remember that the user did so, so a host that
     /// rebuilds the list from its stored designs (the web build) does not add it back.
+    /// Drop account-private pictures, including late work, while retaining opaque recent identities.
+    pub(crate) fn hide_private(&mut self, paths: &[String]) {
+        for path in paths {
+            self.private_hidden.insert(path.clone());
+            self.thumbs.remove(path);
+            self.signed.remove(path);
+        }
+        self.queued.retain(|key| !self.private_hidden.contains(key));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.remembering.retain(|(key, _)| !self.private_hidden.contains(key));
+    }
+
     pub fn forget(&mut self, path: &str) {
         solidcraft_bookmarks::forget(std::path::Path::new(path));
         self.recent.retain(|p| !same_path_text(p, path));
@@ -386,6 +400,9 @@ pub(crate) fn remember_source(h: &mut HomeState, s: &Session, key: &str) {
 }
 
 pub(crate) fn install(h: &mut HomeState, ctx: &egui::Context, key: &str, img: Option<PreviewImage>) {
+    if h.private_hidden.contains(key) {
+        return;
+    }
     match img {
         Some(i) => {
             let tex = PreviewTextures::load(ctx, &format!("thumb:{key}"), i);
@@ -684,6 +701,13 @@ pub fn available(app: &SolveApp, path: &str) -> bool {
 }
 
 pub fn open_recent(app: &mut SolveApp, path: &str) {
+    if !crate::parts_library::can_open_bound(app, path) {
+        app.set_status(tr!("library.signin_required"), true);
+        return;
+    }
+    if app.services.reopen_remote.as_ref().is_some_and(|reopen| reopen(path, app.session.uid)) {
+        return;
+    }
     if !solidcraft_engine::io::vfs::exists(path) {
         if let Some(restore) = app.services.restore_file.as_ref().filter(|_| available(app, path)) {
             restore(path);
@@ -857,7 +881,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             install(&mut app.home, ui.ctx(), &key, sample_picture(i));
         }
     }
-    let recent = app.home.recent.clone();
+    let recent: Vec<_> = app.home.recent.iter().filter(|path| recent_visible(app, path)).cloned().collect();
     ask_present(&mut app.home, ui.ctx(), &recent);
     for path in &recent {
         if app.home.present.get(path).copied().unwrap_or(true) {
@@ -1016,7 +1040,14 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         chosen,
     })
     .collect();
-    let recent = app.home.recent.iter().enumerate().map(|(index, path)| recent_entry(app, index, path)).collect();
+    let recent = app
+        .home
+        .recent
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| recent_visible(app, path))
+        .map(|(index, path)| recent_entry(app, index, path))
+        .collect();
     let samples = solidcraft_engine::sample::samples()
         .iter()
         .enumerate()
@@ -1040,12 +1071,28 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     }
 }
 
+pub(crate) fn recent_visible(app: &SolveApp, path: &str) -> bool {
+    app.services.remote_binding.as_ref().and_then(|resolve| resolve(path)).is_none_or(|binding| {
+        app.parts_library.provider.sources.iter().any(|source| {
+            source.origin == binding.origin
+                && source.account == binding.account
+                && source.connection == crate::parts_library::provider::Connection::Connected
+        })
+    })
+}
+
 fn recent_entry<'a>(app: &'a SolveApp, index: usize, path: &'a str) -> start_page::Recent<'a, FileAction> {
     // Keep the extension so plate.step and plate.stl are not both "plate" (#9081).
-    let title = std::path::Path::new(path).file_name().map_or_else(|| path.into(), |name| name.to_string_lossy());
+    let binding = app.services.remote_binding.as_ref().and_then(|resolve| resolve(path));
+    let title = binding.as_ref().map_or_else(
+        || std::path::Path::new(path).file_name().map_or_else(|| path.into(), |name| name.to_string_lossy()),
+        |binding| std::borrow::Cow::Owned(binding.item.name.clone()),
+    );
     let missing = !available(app, path);
     let when = if app.session.path.as_deref() == Some(path) { tr!(app, "home.open_now").to_string() } else { recent_time(app, path) };
-    let shown_path: start_page::Label<'a> = if missing {
+    let shown_path: start_page::Label<'a> = if let Some(binding) = &binding {
+        format!("{} · {}", binding.origin, binding.account.0).into()
+    } else if missing {
         format!("{} · {}", tr!(app, "home.missing"), friendly_path(path)).into()
     } else if path.starts_with("/disk/") {
         app.tr_label("On your computer").into()
@@ -1055,7 +1102,7 @@ fn recent_entry<'a>(app: &'a SolveApp, index: usize, path: &'a str) -> start_pag
         friendly_path(path).into()
     };
     let mut menu = vec![(crate::ui_kit::Item::action("forget", app.tr_label("Remove from list"), "delete"), FileAction::ForgetRecent(index))];
-    if !cfg!(target_arch = "wasm32") {
+    if !cfg!(target_arch = "wasm32") && binding.is_none() {
         menu.push((crate::ui_kit::Item::action("folder", app.tr_label("Show in folder"), "folder"), FileAction::ShowInFolder(index)));
     }
     let mut kind = recent_kind(app, path);

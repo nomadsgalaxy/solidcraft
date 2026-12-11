@@ -120,8 +120,9 @@ pub struct Request {
     pub ticket: Ticket,
     pub intent: Intent,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
+    AccountChanged,
     Unavailable,
     Disconnected,
     Expired,
@@ -204,16 +205,47 @@ impl Controller {
         self.pictures.clear();
     }
     pub fn browse(&mut self, location: LocationId) {
-        self.invalidate();
         self.list(location, None, "name".into(), false);
     }
     pub fn list(&mut self, location: LocationId, cursor: Option<String>, sort: String, descending: bool) {
+        if cursor.is_none() {
+            let retained = self.listing.take().filter(|listing| {
+                listing.location.id == location
+                    && self.source().is_some_and(|source| matches!(source.connection, Connection::Connected | Connection::Disconnected))
+            });
+            self.invalidate();
+            self.listing = retained;
+        } else if self.pending.values().any(|request| matches!(request, Intent::List { .. }))
+            || self.listing.as_ref().is_some_and(|listing| listing.entries.len() >= MAX_ITEMS)
+        {
+            return;
+        }
+        if self.source().is_none_or(|s| matches!(s.connection, Connection::SignedOut | Connection::Expired)) {
+            self.loading = false;
+            return;
+        }
         self.loading = true;
         self.location = Some(location.clone());
         self.queue(Intent::List { location, cursor, filter: self.filter.clone(), sort, descending });
     }
+    pub fn clear_detail(&mut self) {
+        self.detail = None;
+        self.pending.retain(|_, intent| !matches!(intent, Intent::Describe { .. }));
+        self.requests.retain(|request| !matches!(request.intent, Intent::Describe { .. }));
+    }
     pub fn queue(&mut self, intent: Intent) {
+        if matches!(intent, Intent::Describe { .. }) {
+            self.clear_detail();
+        }
+        if matches!(intent, Intent::Open { .. }) && self.pending.values().any(|request| matches!(request, Intent::Open { .. })) {
+            return;
+        }
         let Some(source) = self.source() else { return };
+        if matches!(source.connection, Connection::SignedOut | Connection::Expired)
+            || (source.connection == Connection::Disconnected && !matches!(intent, Intent::List { .. } | Intent::Connect | Intent::SignOut))
+        {
+            return;
+        }
         let (source, account) = (source.id.clone(), source.account.clone());
         if self.pending.len() >= PAGE_SIZE {
             return;
@@ -227,6 +259,9 @@ impl Controller {
         if entry.thumbnail && self.pictures.len() < 128 && self.pictures.insert(entry.id.clone()) {
             self.queue(Intent::Thumbnail { item: entry.id.clone(), locator: entry.locator.clone(), revision: entry.etag.clone() });
         }
+    }
+    pub fn idle(&self) -> bool {
+        self.pending.is_empty()
     }
     pub fn drain(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.requests)
@@ -249,22 +284,45 @@ impl Controller {
             Ok(payload) => payload,
             Err(error) => {
                 if matches!(error, Failure::Expired) {
-                    self.listing = None;
-                    self.detail = None;
-                    self.pictures.clear();
-                    self.navigation.retain(|(id, _), _| Some(id) != self.active.as_ref());
-                    if let Some(source) = self.sources.iter_mut().find(|s| Some(&s.id) == self.active.as_ref()) {
-                        source.connection = Connection::Expired;
+                    let account = self.source().map(|source| (source.origin.clone(), source.account.clone()));
+                    self.invalidate();
+                    self.location = None;
+                    if let Some((origin, account)) = account {
+                        let ids: HashSet<_> =
+                            self.sources.iter().filter(|s| s.origin == origin && s.account == account).map(|s| s.id.clone()).collect();
+                        self.navigation.retain(|(id, _), _| !ids.contains(id));
+                        for source in self.sources.iter_mut().filter(|s| s.origin == origin && s.account == account) {
+                            source.connection = Connection::Expired;
+                        }
+                    }
+                }
+                if matches!(error, Failure::Disconnected)
+                    && let Some((origin, account)) = self.source().map(|source| (source.origin.clone(), source.account.clone()))
+                {
+                    for source in self.sources.iter_mut().filter(|source| source.origin == origin && source.account == account) {
+                        source.connection = Connection::Disconnected;
                     }
                 }
                 if matches!((&intent, &error), (Intent::List { .. }, Failure::Unavailable)) {
-                    self.listing = None;
-                    self.detail = None;
+                    self.invalidate();
                 }
                 self.error = Some(error);
                 return None;
             }
         };
+        let matches_request = match (&intent, &payload) {
+            (Intent::List { location, .. }, Payload::Listing(listing)) => *location == listing.location.id,
+            (Intent::Describe { item, .. }, Payload::Detail(detail)) => *item == detail.id,
+            (Intent::Thumbnail { item, .. }, Payload::Picture { item: returned, .. }) => item == returned,
+            (Intent::Open { item, target_document }, Payload::Opened { item: returned, target_document: target, .. }) => {
+                item.id == returned.id && target_document == target
+            }
+            _ => false,
+        };
+        if !matches_request {
+            self.error = Some(Failure::InvalidResponse);
+            return None;
+        }
         match &payload {
             Payload::Listing(listing) => {
                 if listing.entries.len() > 200 || listing.ancestors.len() > 128 {
@@ -289,9 +347,21 @@ impl Controller {
                     self.listing = Some(listing);
                 }
                 self.error = None;
+                if let Some((origin, account)) = self.source().map(|source| (source.origin.clone(), source.account.clone())) {
+                    for source in self.sources.iter_mut().filter(|source| source.origin == origin && source.account == account) {
+                        source.connection = Connection::Connected;
+                    }
+                }
             }
             Payload::Detail(entry) => {
-                self.detail = Some(entry.clone());
+                let mut detail = entry.clone();
+                if let Some(listed) = self.listing.as_ref().and_then(|l| l.entries.iter().find(|e| e.id == detail.id)) {
+                    detail.size = detail.size.or(listed.size);
+                    detail.modified = detail.modified.or(listed.modified);
+                    detail.etag = detail.etag.or(listed.etag.clone());
+                    detail.modified_by = detail.modified_by.or(listed.modified_by.clone());
+                }
+                self.detail = Some(detail);
             }
             Payload::Picture { bytes: Some(bytes), .. } if bytes.len() > MAX_PICTURE_BYTES => {
                 return None;
@@ -303,6 +373,8 @@ impl Controller {
     pub fn disconnect(&mut self, id: &SourceId) {
         if self.active.as_ref() == Some(id) {
             self.invalidate();
+            self.filter.clear();
+            self.location = None;
         }
         self.navigation.retain(|(source, _), _| source != id);
         if let Some(source) = self.sources.iter_mut().find(|s| &s.id == id) {
@@ -364,6 +436,13 @@ pub struct SourceLocation {
     pub location: LocationId,
     pub kind: String,
     pub name: Option<String>,
+    #[serde(default)]
+    pub projects: Vec<ProjectLocation>,
+}
+#[derive(Deserialize)]
+pub struct ProjectLocation {
+    pub location: LocationId,
+    pub name: Option<String>,
 }
 
 /// Exact byte encoding for a query value or one path segment.
@@ -406,6 +485,11 @@ pub struct DocumentBinding {
     pub item: Entry,
     pub engine_path: String,
 }
+impl DocumentBinding {
+    pub fn matches_path(&self, path: Option<&str>) -> bool {
+        path == Some(self.engine_path.as_str()) || (!self.item.can.download && self.engine_path.is_empty() && path.is_none())
+    }
+}
 
 #[cfg(test)]
 mod acceptance_tests {
@@ -427,6 +511,21 @@ mod acceptance_tests {
     }
     fn listing(ids: &[&str], revision: &str) -> Listing {
         serde_json::from_value(json!({"location":{"location":"shared","name":"Shared with me"},"ancestors":[],"entries":ids.iter().map(|id| json!({"id":id,"path":id,"name":id,"kind":"file","can":{"view":true}})).collect::<Vec<_>>(),"revision":revision,"next_cursor":"next"})).unwrap()
+    }
+    #[test]
+    fn a_disconnected_refresh_keeps_only_the_current_scopes_stale_listing() {
+        let mut c = controller();
+        let ticket = c.drain().remove(0).ticket;
+        c.accept(Response { ticket, result: Ok(Payload::Listing(listing(&["one"], "1"))) });
+        let item = c.listing.as_ref().unwrap().entries[0].clone();
+        c.list(LocationId("shared".into()), None, "name".into(), false);
+        let ticket = c.drain().remove(0).ticket;
+        c.accept(Response { ticket, result: Err(Failure::Disconnected) });
+        assert_eq!(c.listing.as_ref().unwrap().entries.len(), 1);
+        c.queue(Intent::Open { item, target_document: 1 });
+        assert!(c.drain().is_empty());
+        c.list(LocationId("recent".into()), None, "name".into(), false);
+        assert!(c.listing.is_none());
     }
     #[test]
     fn account_switch_rejects_an_old_response_even_for_the_same_source_id() {
@@ -502,5 +601,45 @@ mod nullable_metadata_tests {
         let ticket = c.drain().remove(0).ticket;
         c.accept(Response { ticket, result: Err(Failure::Unavailable) });
         assert_eq!(c.source().unwrap().connection, Connection::Connected);
+    }
+}
+
+/// The phase-3a server declares path identity; older `/item` replies omit the duplicate id.
+pub fn detail(mut value: serde_json::Value) -> Result<Entry, Failure> {
+    let locator = value.get("path").and_then(serde_json::Value::as_str).ok_or(Failure::InvalidResponse)?.to_owned();
+    let object = value.as_object_mut().ok_or(Failure::InvalidResponse)?;
+    object.entry("id").or_insert(serde_json::Value::String(locator));
+    serde_json::from_value(value).map_err(|_| Failure::InvalidResponse)
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+    #[test]
+    fn new_queries_and_selections_cancel_the_previous_slot_before_it_answers() {
+        let mut controller = Controller::default();
+        controller.sources.push(Source {
+            id: SourceId("example".into()),
+            account: AccountId("person".into()),
+            label: "Example".into(),
+            origin: "https://cad.example.com".into(),
+            location: LocationId("shared".into()),
+            connection: Connection::Connected,
+            unread: 0,
+        });
+        controller.select_source(Some(SourceId("example".into())));
+        let old_list = controller.drain().remove(0).ticket;
+        controller.list(LocationId("shared".into()), None, "modified".into(), true);
+        let new_list = controller.drain().remove(0).ticket;
+        assert!(!controller.is_current(&old_list));
+        assert!(controller.is_current(&new_list));
+        controller.queue(Intent::Describe { item: ItemId("first".into()), locator: "first".into() });
+        let first = controller.drain().remove(0).ticket;
+        controller.queue(Intent::Describe { item: ItemId("second".into()), locator: "second".into() });
+        let second = controller.drain().remove(0).ticket;
+        assert!(!controller.is_current(&first));
+        assert!(controller.is_current(&second));
+        controller.clear_detail();
+        assert!(!controller.is_current(&second));
     }
 }

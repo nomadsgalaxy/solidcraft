@@ -130,6 +130,7 @@ pub mod interference;
 pub mod joint_sweep;
 pub mod joints;
 pub mod libraries;
+pub mod library;
 pub mod loft_handles;
 pub mod machinability;
 pub mod markups;

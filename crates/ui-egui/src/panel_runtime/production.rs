@@ -265,7 +265,7 @@ impl Product {
             Self::PartsLibrary => vec![
                 ("refresh", "parts_library.refresh", "update"),
                 ("sort", "parts_library.sort", "sort_by"),
-                ("choose-folder", "parts_library.choose_another", "folder"),
+                ("choose-folder", "library.choose_source", "folder"),
                 ("design-folder", "parts_library.design_folder", "open"),
             ],
             Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector => Vec::new(),

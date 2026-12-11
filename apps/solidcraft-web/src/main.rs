@@ -24,6 +24,8 @@ mod files;
 #[cfg(target_arch = "wasm32")]
 mod form_check_worker;
 #[cfg(target_arch = "wasm32")]
+mod http_body;
+#[cfg(target_arch = "wasm32")]
 mod install;
 #[cfg(any(target_arch = "wasm32", test))]
 mod keep;
@@ -547,7 +549,7 @@ mod web {
         launch: crate::Launch,
         linked: crate::linked::Download,
         preview: crate::preview::BrowserPreview,
-        data_panel: crate::teams::data::Bridge,
+        team_library: crate::teams::data::Bridge,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
@@ -1579,11 +1581,45 @@ mod web {
                     // Replacing a file chosen here: saved over the version listed, so a change
                     // someone made since is still refused.
                     let listed = files.server.entries.borrow().iter().find(|e| e.path == rel).map(|e| e.etag.clone());
-                    match listed {
-                        Some(tag) => files.server.etags.borrow_mut().insert(rel.clone(), tag),
-                        None => files.server.etags.borrow_mut().remove(&rel),
+                    let subject = files.server.user.borrow().clone();
+                    let key = match crate::server::fresh_path(&subject, &rel) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            files.say(error, true);
+                            files.wake();
+                            return;
+                        }
                     };
-                    crate::server::finish_save(&files, Some(&rel));
+                    match listed {
+                        Some(tag) => files.server.etags.borrow_mut().insert(key.clone(), tag),
+                        None => files.server.etags.borrow_mut().remove(&key),
+                    };
+                    if !subject.is_empty() {
+                        files.server.subjects.borrow_mut().insert(key.clone(), subject);
+                    }
+                    files.server.items.borrow_mut().insert(
+                        key.clone(),
+                        solidcraft_ui_egui::parts_library::provider::Entry {
+                            id: solidcraft_ui_egui::parts_library::provider::ItemId(rel.clone()),
+                            name: value.clone(),
+                            kind: "file".into(),
+                            locator: rel.clone(),
+                            modified: None,
+                            modified_by: None,
+                            size: None,
+                            count: None,
+                            etag: files.server.etags.borrow().get(&key).cloned(),
+                            thumbnail: false,
+                            can: solidcraft_ui_egui::parts_library::provider::Capabilities {
+                                view: true,
+                                download: true,
+                                edit: true,
+                                comment: true,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                    crate::server::finish_save(&files, Some(&key));
                 }
                 _ => {}
             }
@@ -1925,14 +1961,14 @@ mod web {
                     }
                 });
             }
-            let data_covers =
-                if self.launch.persists() && self.files.server.available() { self.data_panel.show(&mut self.app, ui, &self.files) } else { false };
+            if self.launch.persists() && self.files.server.available() {
+                self.team_library.tick(&mut self.app, ui.ctx(), &self.files);
+            }
             if self.launch.view_only {
                 self.app.read_only_ui(ui);
                 self.preview.pins(&self.app, ui);
-            } else if !data_covers {
+            } else {
                 self.app.ui(ui);
-                self.data_panel.pin_ui(&mut self.app, ui);
             }
             self.app.retain_view_pictures(frame.wgpu_render_state());
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
@@ -2092,7 +2128,7 @@ mod web {
                                 // window, which also leads to the computer and the browser's files.
                                 if opener.server.available() && disk::opens_design(&exts) {
                                     opener.server.panel.set(true);
-                                    crate::server::refresh(&opener);
+                                    crate::server::prepare_picker(&opener);
                                     return Box::pin(std::future::ready(None));
                                 }
                                 match disk::open_route(disk::supported(), &exts) {
@@ -2212,7 +2248,7 @@ mod web {
                             launch,
                             linked,
                             preview,
-                            data_panel: crate::teams::data::Bridge::default(),
+                            team_library: crate::teams::data::Bridge::default(),
                             full_url,
                             api,
                             form_check_worker,

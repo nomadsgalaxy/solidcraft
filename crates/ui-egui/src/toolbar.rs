@@ -371,6 +371,17 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let available = app_bar::interaction_only(ui, |ui| crate::parts_library::app_bar_toggle(app, ui, rect));
                     if available && let Some(response) = ui.ctx().read_response(id) {
                         app_bar::paint_item(ui, rect, app_bar::Control::Documents, &response, 1.0, "documents");
+                        let unread = app.parts_library.attention_counts.values().fold(0usize, |total, count| total.saturating_add(*count));
+                        if unread > 0 {
+                            crate::ui_kit::attention_mark(ui.painter(), rect, Some(unread));
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    ui.is_enabled(),
+                                    tr!(app, "library.unread_status", name = tr!(app, "parts_library.title"), count = &unread.to_string()),
+                                )
+                            });
+                        }
                     }
                 }
             }
@@ -402,7 +413,13 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                         "save" => save(app),
                         "undo" => FileAction::Undo.run(app),
                         "redo" => FileAction::Redo.run(app),
-                        "settings" => crate::prefs::open_at(app, 0),
+                        "settings" => {
+                            if let Some(rect) = crate::scenario::rect_of("titlebar:preferences") {
+                                app.parts_library.settings_menu = Some((rect, true));
+                            } else {
+                                crate::prefs::open_at(app, 0);
+                            }
+                        }
                         _ => {}
                     },
                     app_bar::BarAction::Help { x } => {
@@ -642,6 +659,12 @@ pub enum FileAction {
 impl FileAction {
     /// Whether this action is available in the current document, picker and report state.
     pub fn enabled(&self, app: &SolveApp) -> bool {
+        if crate::parts_library::preview_only(app)
+            && (matches!(self, Self::Save | Self::SaveAs | Self::SaveJson | Self::Export(_) | Self::ExportMesh(_))
+                || matches!(self, Self::Command(id) if crate::parts_library::preview_blocks(app, id)))
+        {
+            return false;
+        }
         let needs_design = matches!(
             self,
             Self::NewDrawing
@@ -764,7 +787,14 @@ fn file_menu(app: &mut SolveApp, ctx: &egui::Context) {
 /// The File menu's rows, each named by what it runs ([`run_file_row`]).
 pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
-    let row = |id: &str, label: &str, key: &str, icon: &str, enabled: bool| Item::action(id, label, icon).key(key).on_if(enabled);
+    let row = |id: &str, label: &str, key: &str, icon: &str, enabled: bool| {
+        let blocked = crate::parts_library::preview_blocks(app, id);
+        let mut item = Item::action(id, label, icon).key(key).on_if(enabled && !blocked);
+        if blocked {
+            item.tip = Some(tr!(app, "library.preview_no_download").into());
+        }
+        item
+    };
     let button = |id: &str, label: &str, icon: &str, tip: Option<&str>| {
         let mut item = Item::action(id, label, icon);
         item.tip = tip.map(str::to_string);
@@ -784,17 +814,21 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
     rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
-    let mut recent: Vec<Item> = app
-        .home
-        .recent
-        .iter()
-        .enumerate()
-        .map(|(i, path)| {
-            let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
-            let (label, full) = recent_row_text(path, missing);
-            button(&format!("recent:{i}"), &label, "open", Some(&full))
-        })
-        .collect();
+    let mut recent: Vec<Item> =
+        app.home
+            .recent
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| crate::home::recent_visible(app, path))
+            .map(|(i, path)| {
+                let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
+                let (label, full) = app.services.remote_binding.as_ref().and_then(|resolve| resolve(path)).map_or_else(
+                    || recent_row_text(path, missing),
+                    |binding| (binding.item.name, format!("{} · {}", binding.origin, binding.account.0)),
+                );
+                button(&format!("recent:{i}"), &label, "open", Some(&full))
+            })
+            .collect();
     recent.push(Item::sep());
     recent.push(button("clear_recent", tr!(app, "ui.clear_recent"), "delete", None));
     rows.push(Item::submenu("file.open_recent", tr!(app, "ui.open_recent"), "open", recent));
@@ -908,6 +942,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     if !cfg!(target_arch = "wasm32") {
         settings.push(row("plugins.preferences", &format!("{}…", tr!(app, "ui.plugins")), "", "prefs_plugins", true));
     }
+    settings.push(row("teams.accounts", tr!("library.team_accounts"), "", "settings", true));
     rows.push(sub("file.menu.settings", tr!(app, "file_menu.settings"), "settings", settings));
     let entries = crate::plugin_slots::items(app, crate::plugin_slots::Slot::Menu("File"));
     if !entries.is_empty() {
@@ -1024,6 +1059,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
                 crate::install::start(app, offer);
             }
         }
+        "teams.accounts" => app.start("teams.accounts"),
         "settings" => FileAction::Settings.run(app),
         "shortcuts" => FileAction::Shortcuts.run(app),
         "quit" => FileAction::Quit.run(app),
@@ -1192,6 +1228,10 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
 
 /// File > Download design (browser build): the open design as a `.sc` file download.
 pub(crate) fn download_design(app: &mut SolveApp) {
+    if crate::parts_library::preview_only(app) {
+        app.set_status(tr!("library.preview_no_download"), true);
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;

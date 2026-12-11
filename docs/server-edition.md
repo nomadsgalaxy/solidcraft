@@ -250,6 +250,8 @@ Anything else answers `415`, so a repository's code, keys or notes are never ser
 
 ## The browser app with a server
 
+For team accounts in the Parts library, including desktop sign-in, see [Team files in the Parts library](teams-parts-library.md).
+
 When the page comes from `serve` (it asks `GET api/v1/health` at start; the static image and
 solidcraft.io answer 404 there), it gets a **folder browser** for the server's folder, the way a
 desktop app has a file dialog:
@@ -269,9 +271,10 @@ desktop app has a file dialog:
   it never overwrites their change silently;
 - with `--dir DESIGN.sc`, that design opens when the page starts.
 
-To the engine such a design is the file `/server/<path>`, the way a design on the computer's disk
-is `/disk/<id>/<name>` (`apps/solidcraft-web/src/disk.rs`): it saves there like anywhere, and what
-it wrote is forwarded to the server (`apps/solidcraft-web/src/server.rs`). The service worker
+Designs read from the server live under `/server/` in the engine's virtual filesystem, with a
+separate path and version for each opened tab. Writes to those paths are forwarded to the server
+(`apps/solidcraft-web/src/server.rs`). Files picked from the computer use `/disk/<id>/<name>`
+(`apps/solidcraft-web/src/disk.rs`). The service worker
 leaves `api/` requests alone. Without a server nothing changes: designs stay in the browser's
 storage, exactly as now.
 

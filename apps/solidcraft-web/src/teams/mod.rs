@@ -681,13 +681,11 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
             out += &collaboration::activity(data, false);
         }
         "tokens" => {
-            out += &heading(
-                solidcraft_ui_egui::tr!("teams.personal_access_tokens"),
-                solidcraft_ui_egui::tr!("teams.use_a_token_to_connect_an_agent_its_secret_is_shown_once_when_you_create_it"),
-            );
+            out += &heading(solidcraft_ui_egui::tr!("teams.tokens_and_devices"), solidcraft_ui_egui::tr!("teams.tokens_and_devices_help"));
             out += &table(
                 &[
                     solidcraft_ui_egui::tr!("teams.name"),
+                    solidcraft_ui_egui::tr!("teams.kind"),
                     solidcraft_ui_egui::tr!("teams.created"),
                     solidcraft_ui_egui::tr!("teams.expires"),
                     solidcraft_ui_egui::tr!("teams.actions"),
@@ -695,15 +693,25 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                 rows(&data["tokens"])
                     .iter()
                     .map(|t| {
+                        let device = text(t, "kind") == "device";
                         vec![
                             escape(text(t, "name")),
+                            escape(if device {
+                                solidcraft_ui_egui::tr!("teams.token_kind_device")
+                            } else {
+                                solidcraft_ui_egui::tr!("teams.token_kind_pat")
+                            }),
                             escape(&when(&t["created"])),
                             escape(&when(&t["expires"])),
                             action(
                                 solidcraft_ui_egui::tr!("teams.revoke"),
                                 "DELETE",
                                 &format!("/tokens/{}", segment(text(t, "id"))),
-                                solidcraft_ui_egui::tr!("teams.revoke_this_token_connected_agents_will_lose_access"),
+                                if device {
+                                    solidcraft_ui_egui::tr!("teams.revoke_device_hint")
+                                } else {
+                                    solidcraft_ui_egui::tr!("teams.revoke_this_token_connected_agents_will_lose_access")
+                                },
                             ),
                         ]
                     })

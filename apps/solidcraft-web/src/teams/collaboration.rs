@@ -193,7 +193,7 @@ pub(super) fn activity(data: &Value, notifications: bool) -> String {
             "<li><article><header><strong>{}</strong> <time>{}</time></header><p>{}</p>",
             escape(text(item, "actor")),
             escape(&when(&item["time"])),
-            escape(solidcraft_ui_egui::data_panel::activity_label(text(item, "kind")))
+            escape(solidcraft_ui_egui::team_protocol::activity_label(text(item, "kind")))
         );
         // The API supplies only targets this reader can reach. Never expand audit 'before/after'.
         if !text(item, "path").is_empty() {

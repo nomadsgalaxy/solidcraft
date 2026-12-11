@@ -2963,6 +2963,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             // Picked here, an order sets what the Parts Library's Sort by menu sets.
             if let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::prefs::LibrarySort::from_id) {
                 app.preferences.library_sort = sort;
+                let _ = app.run("library.refresh", json!({}));
             }
         }
         "ui.historyPlayButton" => {

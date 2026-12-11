@@ -9,7 +9,16 @@
 //! size. The shared panel host owns its title, close, collapse and placement. Built from kit pieces
 //! only (#8206).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod local;
+pub mod notifications;
+pub mod picker;
 pub mod provider;
+mod team_ui;
+#[cfg(test)]
+mod teams_tests;
+pub use team_ui::{AccountAction, accept_response, accounts_window, bind_document, command, install_sources, sign_out_origin};
+use team_ui::{attention, detail_card, remote_breadcrumb, remote_entry, remote_refresh, remote_sort, source_control};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -136,6 +145,29 @@ type Listing = (PathBuf, Result<Vec<Entry>, String>);
 
 #[derive(Default)]
 pub struct LibraryState {
+    pub provider: provider::Controller,
+    pub picker: Option<picker::Picker>,
+    pub(crate) folder_job:
+        Option<(provider::SourceId, provider::AccountId, provider::LocationId, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
+    pub notifications: Option<notifications::Notifications>,
+    pub notification_open: Option<(provider::Source, provider::ItemId, u64)>,
+    pub attention_counts: HashMap<(String, provider::AccountId), usize>,
+    attention_pending: Vec<(String, provider::AccountId, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
+    attention_at: f64,
+    pub bindings: HashMap<u64, provider::DocumentBinding>,
+    pub save_failed: std::collections::HashSet<u64>,
+    pub changed_accounts: std::collections::HashSet<(String, provider::AccountId)>,
+    team_sources: std::collections::HashSet<provider::SourceId>,
+    project_names: HashMap<(String, provider::AccountId, provider::LocationId), String>,
+    pending_binding: Option<(String, provider::Source, provider::Entry)>,
+    pub accounts_open: bool,
+    pub settings_menu: Option<(egui::Rect, bool)>,
+    pub account_status: Option<String>,
+    pub authorization_url: Option<String>,
+    pub devices_url: Option<String>,
+    pub server_url: String,
+    source_menu: bool,
+    pub account_actions: Vec<AccountAction>,
     /// The folder being shown: the library folder or one inside it.
     pub current: Option<PathBuf>,
     pub entries: Vec<Entry>,
@@ -148,16 +180,37 @@ pub struct LibraryState {
     pub(crate) shown: Option<egui::Rect>,
     listed: Option<(PathBuf, f64)>,
     #[cfg(not(target_arch = "wasm32"))]
-    listing: Option<std::sync::mpsc::Receiver<Listing>>,
+    local: local::Host,
     thumbs: HashMap<String, Option<crate::ui_kit::PreviewTextures>>,
+    thumb_revisions: HashMap<String, Option<String>>,
+    remote_refreshed_at: f64,
     queued: Vec<String>,
     /// The card grid drawn last frame, and the slide from the grid before it.
     grid: Option<Grid>,
     slide: Option<(Grid, f64)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pictures: Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    slow_pictures: Vec<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
+}
+
+pub(crate) fn can_open_bound(app: &SolveApp, path: &str) -> bool {
+    app.services.remote_binding.as_ref().and_then(|resolve| resolve(path)).is_none_or(|binding| {
+        app.parts_library.provider.sources.iter().any(|source| {
+            source.origin == binding.origin
+                && source.account == binding.account
+                && matches!(source.connection, provider::Connection::Connected | provider::Connection::Disconnected)
+        })
+    })
+}
+
+/// A preview has display meshes, without permission to save or export a document copy.
+pub(crate) fn preview_only(app: &SolveApp) -> bool {
+    app.parts_library
+        .bindings
+        .get(&app.session.uid)
+        .is_some_and(|binding| !binding.item.can.download && binding.matches_path(app.session.path.as_deref()))
+}
+pub(crate) fn preview_blocks(app: &SolveApp, command: &str) -> bool {
+    preview_only(app)
+        && (matches!(command, "file.save" | "file.save_as" | "file.save_mesh" | "file.package" | "save" | "save_as" | "package" | "download")
+            || command.starts_with("file.export"))
 }
 
 /// Read a folder: its subfolders, then its designs and parts (hidden files left out). The entries
@@ -221,6 +274,12 @@ fn root(app: &SolveApp) -> Option<PathBuf> {
 
 /// Show the library from `folder` (kept in the preferences).
 pub fn set_folder(app: &mut SolveApp, folder: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    app.parts_library.local.clear();
+    if app.parts_library.provider.active.is_some() {
+        app.parts_library.provider.select_source(None);
+        app.parts_library.thumbs.clear();
+    }
     app.preferences.library_folder = folder.to_string();
     app.preferences.library_open = true;
     app.preferences.library_subfolder.clear();
@@ -268,9 +327,12 @@ fn enter(app: &mut SolveApp, ctx: &egui::Context, dir: PathBuf) {
 
 /// The folder is being read and nothing from it has come in yet.
 fn reading(app: &SolveApp) -> bool {
+    if app.parts_library.provider.active.is_some() {
+        return app.parts_library.provider.loading && app.parts_library.entries.is_empty();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        app.parts_library.listing.is_some() && app.parts_library.entries.is_empty()
+        app.parts_library.local.listing && app.parts_library.entries.is_empty()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -281,6 +343,18 @@ fn reading(app: &SolveApp) -> bool {
 
 /// Read the shown folder again when it changed or the listing is old.
 fn refresh(app: &mut SolveApp, ctx: &egui::Context, force: bool) {
+    if app.parts_library.provider.active.is_some() {
+        let connected = app
+            .parts_library
+            .provider
+            .source()
+            .is_some_and(|s| matches!(s.connection, provider::Connection::Connected | provider::Connection::Disconnected));
+        if connected && (force || (crate::now_ms() - app.parts_library.remote_refreshed_at >= RESCAN_MS && app.parts_library.provider.idle())) {
+            remote_refresh(app);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(RESCAN_MS as u64));
+        return;
+    }
     let Some(dir) = current(app) else { return };
     let now = crate::now_ms();
     let fresh = app.parts_library.listed.as_ref().is_some_and(|(d, at)| *d == dir && now - at < RESCAN_MS);
@@ -288,28 +362,30 @@ fn refresh(app: &mut SolveApp, ctx: &egui::Context, force: bool) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if !force && app.parts_library.listing.is_some() && app.parts_library.listed.as_ref().is_some_and(|(d, _)| *d == dir) {
+    if !force && app.parts_library.local.listing && app.parts_library.listed.as_ref().is_some_and(|(d, _)| *d == dir) {
         return;
     }
     app.parts_library.listed = Some((dir.clone(), now));
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // A share can be slow: list it off the window thread.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        let spawned = std::thread::Builder::new().name("library".into()).spawn(move || {
-            let listing = list(&dir);
-            let _ = tx.send((dir, listing));
-            ctx.request_repaint();
-        });
-        if spawned.is_ok() {
-            app.parts_library.listing = Some(rx);
-        }
+        let Some(root) = root(app) else { return };
+        app.parts_library.local.clear();
+        app.parts_library.local.queue(
+            root,
+            provider::Intent::List {
+                location: provider::LocationId(dir.to_string_lossy().into_owned()),
+                cursor: None,
+                filter: String::new(),
+                sort: "name".into(),
+                descending: false,
+            },
+        );
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        take_listing(app, (dir.clone(), list(&dir)));
+        let _ = dir;
+        app.parts_library.error = Some(tr!("library.unavailable").into());
     }
 }
 
@@ -336,99 +412,75 @@ fn take_listing(app: &mut SolveApp, (dir, listing): Listing) {
 
 /// Per frame: listings and pictures that came in.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    attention(app, ctx);
     // Escape over the library lets the selected card go. It is read here, at the start of the frame,
     // over where the card was drawn last frame: a handler drawn before the panel can consume the key.
+    if app.parts_library.pending_binding.as_ref().is_some_and(|(path, _, _)| app.session.path.as_ref() == Some(path))
+        && let Some((_, source, item)) = app.parts_library.pending_binding.take()
+    {
+        bind_document(app, source, item);
+    }
     let last = app.parts_library.shown.take();
     let over = last.is_some_and(|rect| ctx.input(|i| i.pointer.latest_pos()).is_some_and(|at| rect.contains(at)));
     if app.parts_library.selected.is_some() && over && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.parts_library.selected = None;
-    }
-    if !app.preferences.library_open {
-        return;
+        app.parts_library.provider.clear_detail();
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(rx) = &app.parts_library.listing
-            && let Ok(l) = rx.try_recv()
+        for value in app.parts_library.local.tick(ctx) {
+            if app.parts_library.provider.active.is_some() {
+                continue;
+            }
+            match value {
+                local::ResultValue::Listing(dir, result) => take_listing(app, (dir, result)),
+                local::ResultValue::Picture(key, image) => crate::home::install_texture(&mut app.parts_library.thumbs, ctx, &key, image),
+                local::ResultValue::Failed(error) => app.set_status(error, true),
+                local::ResultValue::Resolved(provider::Intent::Open { item, target_document })
+                    if app.session.uid == target_document && !app.file_picker_busy() && !app.file_load_holds() =>
+                {
+                    crate::home::open_recent(app, &item.locator)
+                }
+                local::ResultValue::Resolved(provider::Intent::Insert { item, target_document, at })
+                    if app.session.uid == target_document && !app.file_picker_busy() && !app.file_load_holds() =>
+                {
+                    let path = Path::new(&item.locator);
+                    match insert(app, path, Vec3::new(at[0], at[1], at[2])) {
+                        Ok(()) => say_inserted(app, path),
+                        Err(error) => app.set_status(error, true),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if app.preferences.library_open
+            && app.parts_library.provider.active.is_none()
+            && let Some(root) = root(app)
         {
-            app.parts_library.listing = None;
-            take_listing(app, l);
-        }
-        let mut done = false;
-        while let Some(rx) = &app.parts_library.pictures {
-            match rx.try_recv() {
-                Ok((key, img)) => crate::home::install_texture(&mut app.parts_library.thumbs, ctx, &key, img),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    done = true;
-                    break;
-                }
+            for key in std::mem::take(&mut app.parts_library.queued) {
+                app.parts_library.thumbs.insert(key.clone(), None);
+                app.parts_library
+                    .local
+                    .queue(root.clone(), provider::Intent::Thumbnail { item: provider::ItemId(key.clone()), locator: key, revision: None });
             }
         }
-        if done {
-            app.parts_library.pictures = None;
-        }
-        let thumbs = &mut app.parts_library.thumbs;
-        app.parts_library.slow_pictures.retain(|rx| {
-            loop {
-                match rx.try_recv() {
-                    Ok((key, img)) => crate::home::install_texture(thumbs, ctx, &key, img),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break true,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
-                }
-            }
-        });
-        start_pictures(&mut app.parts_library);
     }
-    refresh(app, ctx, false);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn start_pictures(l: &mut LibraryState) {
-    if l.pictures.is_some() || l.queued.is_empty() {
-        return;
+    if app.preferences.library_open {
+        refresh(app, ctx, false);
     }
-    // A big import can take minutes: it gets its own thread so the other cards don't wait on it.
-    let (slow, keys): (Vec<String>, Vec<String>) =
-        std::mem::take(&mut l.queued).into_iter().partition(|k| std::fs::metadata(k).is_ok_and(|m| m.len() > SLOW_PICTURE_BYTES));
-    if !slow.is_empty() {
-        // Held as blank until drawn, so a card doesn't queue it again.
-        for key in &slow {
-            l.thumbs.insert(key.clone(), None);
-        }
-        if let Some(rx) = spawn_pictures(slow) {
-            l.slow_pictures.push(rx);
-        }
-    }
-    if !keys.is_empty() {
-        for key in &keys {
-            l.thumbs.insert(key.clone(), None);
-        }
-        l.pictures = spawn_pictures(keys);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-const SLOW_PICTURE_BYTES: u64 = 16 * 1024 * 1024;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("library pictures".into()).spawn(move || {
-        for key in keys {
-            let img = std::panic::catch_unwind(|| crate::home::part_picture(&key)).ok().flatten();
-            if tx.send((key, img)).is_err() {
-                return;
-            }
-        }
-    });
-    spawned.is_ok().then_some(rx)
 }
 
 fn thumb(l: &mut LibraryState, key: &str) -> Option<crate::ui_kit::PreviewArt> {
     match l.thumbs.get(key) {
         Some(t) => t.as_ref().map(crate::ui_kit::PreviewTextures::art),
         None => {
+            if l.provider.active.is_some() {
+                let entry = l.provider.listing.as_ref().and_then(|listing| listing.entries.iter().find(|e| e.id.0 == key)).cloned();
+                if let Some(entry) = entry {
+                    l.provider.thumbnail(&entry);
+                }
+                return None;
+            }
             if !l.queued.iter().any(|k| k == key) {
                 l.queued.push(key.to_string());
             }
@@ -492,16 +544,29 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
     if ctx.input(|i| i.pointer.primary_released())
         && let Some(d) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
     {
-        match insert(app, &d.0, at) {
-            Ok(()) => say_inserted(app, &d.0),
-            Err(e) => app.set_status(e, true),
-        }
+        queue_local_action(app, &d.0, Some(at));
     }
     proj.to_screen(at)
 }
 
+fn queue_local_action(app: &mut SolveApp, path: &Path, at: Option<Vec3>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(root) = root(app) {
+        let item = local::item(path);
+        let target_document = app.session.uid;
+        let intent = match at {
+            Some(at) => provider::Intent::Insert { item, target_document, at: [at.x, at.y, at.z] },
+            None => provider::Intent::Open { item, target_document },
+        };
+        app.parts_library.local.queue(root, intent);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, path, at);
+}
+
 /// The status after a part is dropped on the view. The part's file name is shown as it is: the
 /// status translator would rewrite a name that holds an English engine sentence.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 fn say_inserted(app: &mut SolveApp, part: &Path) {
     let name = part.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
     app.set_localized_status(tr!("parts_library.inserted", name = &name), false);
@@ -536,6 +601,7 @@ struct Acts {
     close: bool,
     refresh: bool,
     choose: bool,
+    accounts: bool,
     design_folder: bool,
     enter: Option<PathBuf>,
     open: Option<PathBuf>,
@@ -561,7 +627,7 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// The app bar's documents button (`|||`) is there: a desktop build with a folder picker, outside
 /// the Start page.
 pub(crate) fn available(app: &SolveApp) -> bool {
-    !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some() && !app.home.open
+    !app.home.open && (app.services.pick_folder.is_some() || cfg!(target_arch = "wasm32") || app.services.library_host)
 }
 
 /// Show or hide the panel, as the app bar's documents button and `view.parts_library` do.
@@ -606,8 +672,11 @@ pub(crate) fn app_bar_toggle(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::
 pub(crate) fn header_action(app: &mut SolveApp, id: &str) {
     match id {
         // The next tick reads it again.
-        "refresh" => app.parts_library.listed = None,
-        "choose-folder" => choose_folder(app),
+        "refresh" => {
+            app.parts_library.listed = None;
+            remote_refresh(app);
+        }
+        "choose-folder" => app.parts_library.source_menu = true,
         "design-folder" => {
             if let Some(dir) = app.session.path.as_deref().and_then(|p| Path::new(p).parent()).map(|d| d.to_string_lossy().to_string()) {
                 set_folder(app, &dir);
@@ -625,7 +694,10 @@ fn take(app: &mut SolveApp, ctx: &egui::Context, acts: Acts) {
         refresh(app, ctx, true);
     }
     if acts.choose {
-        choose_folder(app);
+        app.parts_library.source_menu = true;
+    }
+    if acts.accounts {
+        app.start("teams.accounts");
     }
     if acts.design_folder
         && let Some(dir) = app.session.path.as_deref().and_then(|p| Path::new(p).parent()).map(|d| d.to_string_lossy().to_string())
@@ -634,23 +706,51 @@ fn take(app: &mut SolveApp, ctx: &egui::Context, acts: Acts) {
     }
     if let Some(p) = acts.select {
         // A second click on the selected card lets it go.
-        app.parts_library.selected = if app.parts_library.selected.as_ref() == Some(&p) { None } else { Some(p) };
+        app.parts_library.selected = if app.parts_library.selected.as_ref() == Some(&p) { None } else { Some(p.clone()) };
+        app.parts_library.provider.clear_detail();
+        if app.parts_library.selected.is_some()
+            && let Some(entry) = remote_entry(app, &p)
+        {
+            app.parts_library.provider.queue(provider::Intent::Describe { item: entry.id, locator: entry.locator });
+        }
     }
     if let Some(dir) = acts.enter {
-        enter(app, ctx, dir);
+        if app.parts_library.provider.active.is_some() {
+            if let Some(item) = remote_entry(app, &dir) {
+                app.parts_library.provider.browse(provider::LocationId(format!("path:{}", item.locator)));
+                app.parts_library.entries.clear();
+            } else {
+                app.parts_library.provider.browse(provider::LocationId(dir.to_string_lossy().into_owned()));
+                app.parts_library.entries.clear();
+            }
+        } else {
+            enter(app, ctx, dir);
+        }
+        app.parts_library.selected = None;
     }
-    if let Some(p) = acts.insert
-        && let Err(e) = insert(app, &p, Vec3::ZERO)
-    {
-        app.set_status(e, true);
+    if let Some(p) = acts.insert {
+        if app.parts_library.provider.active.is_some() {
+            app.set_localized_status(tr!("library.remote_link_unavailable").into(), true);
+        } else {
+            queue_local_action(app, &p, Some(Vec3::ZERO));
+        }
     }
     if let Some(p) = acts.open {
-        crate::home::open_recent(app, &p.to_string_lossy());
+        if let Some(item) = remote_entry(app, &p) {
+            if item.can.view {
+                let _ = app.run("library.open", json!({"item":item.id.0}));
+            }
+        } else if app.parts_library.provider.active.is_none() {
+            queue_local_action(app, &p, None);
+        }
     }
 }
 
 /// The shown folder's entries the search leaves, in the library's sort order (#23334).
 fn filtered(app: &SolveApp) -> Vec<Entry> {
+    if app.parts_library.provider.active.is_some() {
+        return app.parts_library.entries.clone();
+    }
     let filter = app.parts_library.filter.to_lowercase();
     let entries = app.parts_library.entries.iter().filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter)).cloned().collect();
     sorted(entries, app.preferences.library_sort)
@@ -661,13 +761,19 @@ fn filtered(app: &SolveApp) -> Vec<Entry> {
 fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
     let t = Tokens::get();
     let top = ui.cursor().top();
-    let Some(root) = root(app) else {
+    source_control(app, ui);
+    let remote = app.parts_library.provider.active.is_some();
+    let Some(root) = root(app).or_else(|| remote.then(PathBuf::new)) else {
         no_folder(app, ui, acts);
-        footer(ui);
+        footer(ui, remote);
         return ui.cursor().top() - top;
     };
     let here = current(app).unwrap_or_else(|| root.clone());
-    breadcrumb(app, ui, &root, &here, acts);
+    if remote {
+        remote_breadcrumb(app, ui, acts);
+    } else {
+        breadcrumb(app, ui, &root, &here, acts);
+    }
     search(app, ui, acts);
     let mut size = LibrarySize::ALL.iter().position(|s| *s == app.preferences.library_size).unwrap_or(1);
     let labels: Vec<&str> = LibrarySize::ALL.iter().map(|s| solidcraft_ui_text::tr_by_id(s.label_id())).collect();
@@ -679,57 +785,97 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
             targets: &["library:size_small", "library:size_medium", "library:size_large", "library:size_list"],
             ..Default::default()
         },
-    ) {
-        app.preferences.library_size = LibrarySize::ALL[size];
+    ) && let Some(size) = LibrarySize::ALL.get(size)
+    {
+        app.preferences.library_size = *size;
     }
-    let room = ui.available_height() - crate::ui_kit::catalog_footer_height(ui) - t.space_8;
-    let list = egui::ScrollArea::vertical().id_salt("library_list").max_height(room.max(0.0)).auto_shrink([false, true]);
-    // How much taller the whole list is than the part of it that shows.
-    let mut hidden = 0.0;
-    if let Some(error) = app.parts_library.error.clone() {
-        unreadable(ui, &error, acts);
-    } else if reading(app) {
-        let out = list.show(ui, |ui| placeholders(app, ui));
-        hidden = (out.content_size.y - out.inner_rect.height()).max(0.0);
-    } else if app.parts_library.entries.is_empty() {
-        state(ui, "folder", None, tr!("parts_library.empty"));
-        if crate::ui_kit::button(ui, tr!("parts_library.choose_another"), crate::ui_kit::Button::Normal).clicked() {
-            acts.choose = true;
+    let stale = remote
+        && !app.parts_library.entries.is_empty()
+        && app.parts_library.provider.source().is_some_and(|source| source.connection == provider::Connection::Disconnected);
+    if stale {
+        ui.label(tr!("library.stale_listing"));
+        if crate::ui_kit::button(ui, tr!("teams.refresh"), crate::ui_kit::Button::Normal).clicked() {
+            acts.refresh = true;
         }
-    } else {
-        let entries = filtered(app);
-        if entries.is_empty() {
-            state(ui, "folder", Some(t.form_dim), tr!("parts_library.no_match"));
-            let clear = crate::ui_kit::button(ui, tr!("parts_library.clear_search"), crate::ui_kit::Button::Normal);
-            crate::scenario::publish_handle("library:clear_search", clear.rect.center());
-            if clear.clicked() {
-                app.parts_library.filter.clear();
+    }
+    let detail_height = if app.parts_library.selected.is_some() { (ui.available_height() * 0.4).min(t.control_height * 8.0) } else { 0.0 };
+    let header_height = ui.cursor().top() - top;
+    let layout = crate::ui_kit::CatalogLayout::new(ui, "parts_library_catalog", 2);
+    let body_height = layout.body(ui, |ui| {
+        let body_top = ui.cursor().top();
+        let page_height = if remote && app.parts_library.provider.listing.as_ref().is_some_and(|listing| listing.next_cursor.is_some()) {
+            t.control_height + ui.spacing().item_spacing.y
+        } else {
+            0.0
+        };
+        let room = ui.available_height() - page_height;
+        let list = egui::ScrollArea::vertical().id_salt("library_list").max_height(room.max(0.0)).auto_shrink([false, true]);
+        let mut hidden = 0.0;
+        if let Some(error) = app.parts_library.error.clone().filter(|_| !stale) {
+            unreadable(ui, &error, acts);
+        } else if reading(app) {
+            let out = list.show(ui, |ui| placeholders(app, ui));
+            hidden = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        } else if app.parts_library.entries.is_empty() {
+            state(ui, "folder", None, tr!("parts_library.empty"));
+            if !remote && crate::ui_kit::button(ui, tr!("parts_library.choose_another"), crate::ui_kit::Button::Normal).clicked() {
+                acts.choose = true;
             }
         } else {
-            // Only the rows in sight are laid out, and only their pictures drawn.
-            let grid =
-                card_size(app.preferences.library_size).map(|size| Grid::new(size, ui.available_width() - SCROLL_BAR, ui.spacing().item_spacing.y));
-            let now = ui.input(|i| i.time);
-            if let (Some(was), Some(grid)) = (app.parts_library.grid, grid)
-                && !was.same_columns(&grid)
-            {
-                app.parts_library.slide = Some((was, now));
-            }
-            app.parts_library.grid = grid;
-            if app.parts_library.slide.is_some_and(|(_, at)| now - at >= SLIDE) || grid.is_none() {
-                app.parts_library.slide = None;
-            }
-            let columns = grid.map_or(1, |g| g.columns);
-            let row = grid.map_or(t.control_height, |g| g.size.height());
-            let out = list.show_rows(ui, row, entries.len().div_ceil(columns), |ui, rows| list_view(app, ui, acts, &entries, rows));
-            hidden = (out.content_size.y - out.inner_rect.height()).max(0.0);
-            if hidden - out.state.clamped_offset().y > 1.0 {
-                fade_out_below(ui, out.inner_rect, t.panel);
+            let entries = filtered(app);
+            if entries.is_empty() {
+                state(ui, "folder", Some(t.form_dim), tr!("parts_library.no_match"));
+                let clear = crate::ui_kit::button(ui, tr!("parts_library.clear_search"), crate::ui_kit::Button::Normal);
+                crate::scenario::publish_handle("library:clear_search", clear.rect.center());
+                if clear.clicked() {
+                    app.parts_library.filter.clear();
+                }
+            } else {
+                // Only the rows in sight are laid out, and only their pictures drawn.
+                let grid = card_size(app.preferences.library_size)
+                    .map(|size| Grid::new(size, ui.available_width() - SCROLL_BAR, ui.spacing().item_spacing.y));
+                let now = ui.input(|i| i.time);
+                if let (Some(was), Some(grid)) = (app.parts_library.grid, grid)
+                    && !was.same_columns(&grid)
+                {
+                    app.parts_library.slide = Some((was, now));
+                }
+                app.parts_library.grid = grid;
+                if app.parts_library.slide.is_some_and(|(_, at)| now - at >= SLIDE) || grid.is_none() {
+                    app.parts_library.slide = None;
+                }
+                let columns = grid.map_or(1, |g| g.columns);
+                let row = grid.map_or(t.control_height, |g| g.size.height());
+                let out = list.show_rows(ui, row, entries.len().div_ceil(columns), |ui, rows| list_view(app, ui, acts, &entries, rows));
+                hidden = (out.content_size.y - out.inner_rect.height()).max(0.0);
+                if hidden - out.state.clamped_offset().y > 1.0 {
+                    fade_out_below(ui, out.inner_rect, t.panel);
+                }
             }
         }
-    }
-    footer(ui);
-    ui.cursor().top() - top + hidden
+        if remote
+            && let Some(cursor) = app.parts_library.provider.listing.as_ref().and_then(|l| l.next_cursor.clone())
+            && !app.parts_library.provider.loading
+            && crate::ui_kit::button(ui, tr!("library.load_more"), crate::ui_kit::Button::Normal).clicked()
+        {
+            let location = app.parts_library.provider.listing.as_ref().map(|l| l.location.id.clone());
+            if let Some(location) = location {
+                let (sort, descending) = remote_sort(app);
+                app.parts_library.provider.list(location, Some(cursor), sort, descending);
+            }
+        }
+        ui.cursor().top() - body_top + hidden
+    });
+    let mut footer_height = 0.0;
+    layout.footer(ui, |ui| {
+        let footer_top = ui.cursor().top();
+        if detail_height > 0.0 {
+            detail_card(app, ui, acts, detail_height);
+        }
+        footer(ui, remote);
+        footer_height = ui.cursor().top() - footer_top;
+    });
+    header_height + body_height + footer_height
 }
 
 /// The cards fade out at the list's foot while more of them lie below.
@@ -749,6 +895,16 @@ fn fade_out_below(ui: &egui::Ui, list: egui::Rect, panel: egui::Color32) {
 
 /// No folder chosen yet.
 fn no_folder(app: &SolveApp, ui: &mut egui::Ui, acts: &mut Acts) {
+    if cfg!(target_arch = "wasm32") {
+        state(ui, "folder", None, tr!("library.web_no_source"));
+        if let Some(error) = &app.parts_library.error {
+            ui.label(error);
+        }
+        if crate::ui_kit::button(ui, tr!("library.team_accounts"), crate::ui_kit::Button::Primary).clicked() {
+            acts.accounts = true;
+        }
+        return;
+    }
     state(ui, "folder", None, tr!("parts_library.no_folder"));
     let b = crate::ui_kit::button(ui, tr!("parts_library.choose"), crate::ui_kit::Button::Primary);
     crate::scenario::publish_handle("library:choose", b.rect.center());
@@ -788,7 +944,7 @@ fn state(ui: &mut egui::Ui, icon: &str, ink: Option<egui::Color32>, text: &str) 
 
 /// The shared panel header's status: the shown folder's item count, once a folder is chosen.
 pub(crate) fn status(app: &SolveApp) -> Option<String> {
-    root(app).map(|_| item_count(app))
+    (root(app).is_some() || app.parts_library.provider.active.is_some()).then(|| item_count(app))
 }
 
 /// The Sort by button's menu: the four card orders, the current one marked (#23334).
@@ -864,6 +1020,10 @@ fn breadcrumb(app: &SolveApp, ui: &mut egui::Ui, root: &Path, here: &Path, acts:
 fn search(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) {
     let id = egui::Id::unique("library_search");
     let r = crate::ui_kit::search_field(ui, id, &mut app.parts_library.filter, tr!("parts_library.search"));
+    if r.changed() && app.parts_library.provider.active.is_some() {
+        app.parts_library.provider.filter = app.parts_library.filter.chars().take(256).collect();
+        remote_refresh(app);
+    }
     crate::scenario::publish_handle("library:search", r.rect.center());
     let over = app.parts_library.shown.is_some_and(|c| ui.ctx().pointer_hover_pos().is_some_and(|p| c.contains(p)));
     let nothing_focused = ui.ctx().memory(|m| m.focused().is_none());
@@ -924,6 +1084,10 @@ fn placeholders(app: &SolveApp, ui: &mut egui::Ui) {
 
 /// The `rows` of `entries` in sight: cards in the size's columns, or names.
 fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[Entry], rows: std::ops::Range<usize>) {
+    let connected = app.parts_library.provider.source().is_none_or(|source| source.connection == provider::Connection::Connected);
+    ui.add_enabled_ui(connected, |ui| list_view_ready(app, ui, acts, entries, rows));
+}
+fn list_view_ready(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[Entry], rows: std::ops::Range<usize>) {
     let t = Tokens::get();
     let grid = app.parts_library.grid;
     let dragging = egui::DragAndDrop::payload::<Dragged>(ui.ctx()).map(|d| d.0.clone());
@@ -961,7 +1125,11 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                         };
                         let place = egui::Rect::from_min_size(band.unwrap_or_default() + offset, egui::vec2(grid.width, size.height()));
                         let id = if e.count == 1 { "parts_library.folder_parts_one" } else { "parts_library.folder_parts" };
-                        let parts = solidcraft_ui_text::format(id, &[("n", &e.count.to_string())]);
+                        let parts = if app.parts_library.provider.active.is_some() {
+                            String::new()
+                        } else {
+                            solidcraft_ui_text::format(id, &[("n", &e.count.to_string())])
+                        };
                         let face = if e.kind == Kind::Folder {
                             PartFace::Folder { count: &parts }
                         } else {
@@ -997,7 +1165,7 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                 // pointer from it: no right click, no double click, #4432): a primary drag carries
                 // the part to the view, which inserts it where it is let go; a double click or the
                 // menu's Open opens it as its own document (a STEP or mesh file too).
-                if r.drag_started_by(egui::PointerButton::Primary) {
+                if app.parts_library.provider.active.is_none() && r.drag_started_by(egui::PointerButton::Primary) {
                     egui::DragAndDrop::set_payload(ui.ctx(), Dragged(e.path.clone()));
                 }
                 if r.dragged_by(egui::PointerButton::Primary) {
@@ -1012,6 +1180,10 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                 insert_item.aliases.push("library:menu_insert".into());
                 let mut open_item = crate::ui_kit::Item::action("library:menu_open", tr!("parts_library.open"), "");
                 open_item.aliases.push("library:menu_open".into());
+                if let Some(item) = remote_entry(app, &e.path) {
+                    insert_item = insert_item.off_because(Some(tr!("library.remote_link_unavailable").into()));
+                    open_item = open_item.on(item.can.view);
+                }
                 if let Some(picked) = crate::ui_kit::Menu::context_items(&r, &[insert_item, open_item]) {
                     match picked.id.as_str() {
                         "library:menu_insert" => acts.insert = Some(e.path.clone()),
@@ -1025,8 +1197,13 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
 }
 
 /// The kit's catalog footer: the hint's first sentence, the whole hint on hover.
-fn footer(ui: &mut egui::Ui) {
-    crate::ui_kit::catalog_footer_with_tip(ui, tr!("parts_library.hint_short"), tr!("parts_library.hint"));
+fn footer(ui: &mut egui::Ui, remote: bool) {
+    let (hint, tip) = if remote {
+        (tr!("library.open_hint"), tr!("library.remote_link_unavailable"))
+    } else {
+        (tr!("parts_library.hint_short"), tr!("parts_library.hint"))
+    };
+    crate::ui_kit::catalog_footer_with_tip(ui, hint, tip);
 }
 
 /// Esc while the search has the focus is the search's own, whatever runs before the card this frame.
@@ -1038,6 +1215,14 @@ pub(crate) fn takes_esc(ctx: &egui::Context) -> bool {
 /// `subfolder` of it, or `insert` a listed part (`at` mm, default the origin). Returns the card's
 /// state and what the shown folder lists.
 pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    if p.get("insert").is_some() && app.parts_library.provider.active.is_some() {
+        return Err(tr!("library.remote_link_unavailable").into());
+    }
+    for (key, id) in [("source", "library.source"), ("location", "library.navigate"), ("item", "library.open")] {
+        if p.get(key).is_some() {
+            app.run(id, json!({(key):p[key]}))?;
+        }
+    }
     if let Some(folder) = p.get("folder").and_then(serde_json::Value::as_str) {
         if !Path::new(folder).is_dir() {
             return Err(format!("{folder} is not a folder"));
@@ -1098,6 +1283,12 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         Kind::Mesh => "mesh",
     };
     Ok(json!({
+        "sources": app.parts_library.provider.sources.iter().map(|source| json!({"id":source.id.0,"name":source.label,"account":source.account.0,"origin":source.origin})).collect::<Vec<_>>(),
+        "source": app.parts_library.provider.active.as_ref().map(|id| &id.0),
+        "authorization_url": app.parts_library.authorization_url,
+        "account_status": app.parts_library.account_status,
+        "devices_url": app.parts_library.devices_url,
+        "folder_pending": app.parts_library.folder_job.is_some(),
         "open": app.preferences.library_open,
         "size": app.preferences.library_size.id(),
         "sort": app.preferences.library_sort.id(),

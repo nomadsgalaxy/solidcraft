@@ -34,7 +34,7 @@ pub const MAX_MARKUPS: usize = 2000;
 pub const MAX_NOTE: usize = 4000;
 /// The longest message from anyone but the markup's maker, in characters. A longer one is refused
 /// whole, never cut.
-pub const MAX_REPLY: usize = 280;
+pub const MAX_REPLY: usize = MAX_NOTE;
 /// The most messages in a markup's thread, its note among them.
 pub const MAX_MESSAGES: usize = 200;
 /// The most pictures on a markup.
@@ -456,8 +456,7 @@ pub fn check_text(text: &str, limit: usize) -> Result<(), String> {
     }
     let n = text.chars().count();
     if n > limit {
-        let whose = if limit == MAX_REPLY { "a message from anyone but the markup's maker" } else { "a message" };
-        return Err(format!("{whose} is at most {limit} characters; this one is {n}, {} over: say it shorter", n - limit));
+        return Err(format!("a message is at most {limit} characters; this one is {n}, {} over: say it shorter", n - limit));
     }
     Ok(())
 }

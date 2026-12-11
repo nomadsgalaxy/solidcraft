@@ -64,7 +64,6 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
-pub mod data_panel;
 pub mod deferred;
 pub mod delete;
 pub mod design_properties;
@@ -133,6 +132,7 @@ mod finish_field;
 mod font_literals_tests;
 pub mod fonts;
 pub mod forms_prototype;
+pub mod team_protocol;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod gizmo;
@@ -381,7 +381,7 @@ pub(crate) mod refused_part;
 mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
-mod review_pins;
+pub mod review_pins;
 #[cfg(test)]
 mod revolve_edit_tests;
 #[cfg(test)]
@@ -701,6 +701,15 @@ impl Default for UiState {
 /// Host services injected by the app so this crate stays portable.
 #[derive(Default)]
 pub struct Services {
+    /// Host can connect to Teams without a local folder picker.
+    pub library_host: bool,
+    pub team_origin: Option<fn(&str) -> Option<String>>,
+    /// Conditional remote persistence, used only for a document bound to a team source.
+    pub persist_remote: Option<save_job::PersistDesign>,
+    pub remote_binding: Option<Box<dyn Fn(&str) -> Option<parts_library::provider::DocumentBinding>>>,
+    /// Re-resolve a host-owned recent file without borrowing the library navigation.
+    pub reopen_remote: Option<Box<dyn Fn(&str, u64) -> bool>>,
+    pub team_http: Option<review_pins::server::Transport>,
     /// HTTP for the agent chat's API agents (OpenAI-compatible and Anthropic-compatible endpoints); None: no API agents.
     pub agent_http: Option<agent_chat::backend::HttpFn>,
     /// Optional streaming (SSE) HTTP for API agents; when `None`, falls back to `agent_http`.
@@ -2207,6 +2216,64 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+        if id == "file.open" && params["path"].as_str().is_some_and(|path| !parts_library::can_open_bound(self, path)) {
+            return Err(tr!("library.signin_required").into());
+        }
+        if parts_library::preview_blocks(self, id) {
+            return Err(tr!("library.preview_no_download").into());
+        }
+        if matches!(id, "file.save" | "file.save_as") && save_job::remote_target(self, &params) {
+            let command = if id == "file.save" { "file.save" } else { "file.save_as" };
+            save_job::start_host(self, command, params, None, None)?;
+            return Ok(json!({"saving":true}));
+        }
+        if id == "teams.review" {
+            self.session.execute(id, &params).map_err(|error| error.to_string())?;
+            return review_pins::server::command(self, &params);
+        }
+        if id.starts_with("markup.")
+            && self.parts_library.bindings.get(&self.session.uid).is_some_and(|binding| binding.matches_path(self.session.path.as_deref()))
+        {
+            return Err(tr!("library.use_team_review").into());
+        }
+        if matches!(id, "library.source" | "teams.sign_out" | "teams.devices")
+            && params["source"].as_str().is_some_and(|id| !self.parts_library.provider.sources.iter().any(|source| source.id.0 == id))
+        {
+            return Err(tr!("library.unavailable").into());
+        }
+        if id == "library.open"
+            && self.parts_library.provider.source().is_some_and(|source| source.connection == parts_library::provider::Connection::Disconnected)
+        {
+            return Err(tr!("library.disconnected").into());
+        }
+        if id == "library.open"
+            && params["item"].as_str().is_some_and(|id| {
+                !self
+                    .parts_library
+                    .provider
+                    .listing
+                    .as_ref()
+                    .is_some_and(|listing| listing.entries.iter().any(|item| item.id.0 == id && item.can.view))
+            })
+        {
+            return Err(tr!("library.unavailable").into());
+        }
+        if id == "library.create_folder"
+            && (self.parts_library.folder_job.is_some()
+                || self.services.team_http.is_none()
+                || !self.parts_library.provider.source().is_some_and(|source| source.connection == parts_library::provider::Connection::Connected)
+                || !self
+                    .parts_library
+                    .provider
+                    .listing
+                    .as_ref()
+                    .is_some_and(|listing| listing.can.create_folder && listing.location.id.0.starts_with("path:")))
+        {
+            return Err(tr!("library.unavailable").into());
+        }
+        if id == "library.navigate" && self.parts_library.provider.active.is_none() {
+            return Err(tr!("library.unavailable").into());
+        }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -2616,6 +2683,17 @@ impl SolveApp {
                 }
                 "view.navigation_bar" => {
                     self.ui.show_navigation_bar = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.ui.show_navigation_bar)
+                }
+                "library.source"
+                | "library.navigate"
+                | "library.refresh"
+                | "library.open"
+                | "library.create_folder"
+                | "teams.connect"
+                | "teams.cancel"
+                | "teams.sign_out"
+                | "teams.devices" => {
+                    parts_library::command(self, id, v);
                 }
                 "view.parts_library" => {
                     self.preferences.library_open = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.preferences.library_open)
@@ -3211,6 +3289,16 @@ impl SolveApp {
         // A tool can be started outside the frame's scope (a direct `start`, a shortcut in
         // `logic`): build its hint in the user's language, not the thread default.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        if parts_library::preview_blocks(self, id) {
+            self.set_status(tr!("library.preview_no_download"), true);
+            return;
+        }
+        if id == "teams.accounts" {
+            if self.run(id, json!({})).is_ok() {
+                self.parts_library.accounts_open = true;
+            }
+            return;
+        }
         if id == brush_3d::ERASE {
             brush_3d::select_mode(self, brush_3d::Mode::Erase);
             return;
@@ -4202,7 +4290,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.surface")
+        matches!(id, "teams.accounts" | "form.prototype.create" | "form.pipe" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }
@@ -5039,6 +5127,10 @@ impl SolveApp {
     /// Open a chosen file; one whose format has import options (a STEP file, a KiCad board) asks
     /// them first (`import_options`).
     pub fn open_chosen_file(&mut self, path: &str) {
+        if !parts_library::can_open_bound(self, path) {
+            self.set_status(tr!("library.signin_required"), true);
+            return;
+        }
         self.open_path_async(path);
     }
 
@@ -5607,6 +5699,9 @@ impl SolveApp {
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
         parts_library::tick(self, ctx);
+        parts_library::accounts_window(self, ctx);
+        parts_library::picker::show(self, ctx);
+        parts_library::notifications::show(self, ctx);
         file_load::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);

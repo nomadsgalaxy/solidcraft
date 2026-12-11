@@ -140,8 +140,7 @@ pub struct MarkupEditParams {
 pub struct MarkupReplyParams {
     /// The markup.
     pub markup: MarkupRef,
-    /// The message: at most 280 characters from anyone but the markup's maker (a longer one is
-    /// refused whole), 4,000 from its maker.
+    /// The message: at most 4,000 characters. Longer messages are refused whole.
     pub text: String,
     /// Who says it. Default: `agent`.
     #[serde(default)]

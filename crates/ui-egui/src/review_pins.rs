@@ -21,6 +21,8 @@
 //! two seconds. Which face a new pin means is decided by `markup.add` on the exact geometry: the window
 //! sends the body and the point under the pointer, never a mesh triangle's face.
 
+pub mod server;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -269,6 +271,8 @@ pub(crate) struct Drawn {
 /// The window's review state; never saved in the design.
 #[derive(Default)]
 pub(crate) struct State {
+    server: Option<server::Store>,
+    server_replies: HashMap<u64, server::Resume>,
     /// `view.review`: the list, the pins, Mark this and M.
     pub open: bool,
     /// The eye: every pin taken off the model (the list stays).
@@ -371,6 +375,9 @@ pub(crate) fn register(app: &mut SolveApp) {
 
 /// Each frame while Review is on: list the set again when it or the model changed.
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
+    if server::poll(app, ctx) {
+        return;
+    }
     if !app.review.open {
         return;
     }
@@ -431,6 +438,16 @@ fn list(app: &mut SolveApp) {
 
 /// Run a `markup.*` write as this window's person; its refusal is said like any command's.
 fn write(app: &mut SolveApp, id: &str, mut params: Value) -> Option<Value> {
+    if app.review.server.is_some() {
+        let action = id.strip_prefix("markup.")?;
+        let mut intent = json!({"action":action});
+        for key in ["markup", "text", "at"] {
+            if let Some(value) = params.get(key) {
+                intent[key] = value.clone();
+            }
+        }
+        return app.run("teams.review", intent).ok();
+    }
     if let Some(p) = params.as_object_mut() {
         p.insert("by".into(), Value::String(me()));
     }
@@ -453,8 +470,15 @@ pub(crate) fn take_key(app: &mut SolveApp, key: &str) -> bool {
     true
 }
 
+fn can_comment(app: &SolveApp) -> bool {
+    app.review.server.as_ref().is_none_or(|store| store.binding.item.can.comment)
+}
+
 /// A new markup's draft on what is under `at` (a face or an edge of a solid; else the view).
 pub(crate) fn mark_at(app: &mut SolveApp, rect: Rect, at: Pos2) {
+    if !can_comment(app) {
+        return;
+    }
     let proj = crate::viewport::projection(app, rect);
     let hit = crate::viewport::pick(app, &proj, at).into_iter().find_map(|h| match h {
         crate::viewport::Hit::Face { body, point, .. } | crate::viewport::Hit::Vertex { body, point } => Some((body, None, point)),
@@ -790,7 +814,14 @@ fn pins(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::viewport::Proj, rec
 
 fn choose(app: &mut SolveApp, id: u64) {
     if app.review.chosen != Some(id) {
-        app.review.reply.clear();
+        if let Some(store) = app.review.server.as_mut() {
+            if let Some(previous) = app.review.chosen {
+                store.replies.insert(previous, std::mem::take(&mut app.review.reply));
+            }
+            app.review.reply = store.replies.remove(&id).unwrap_or_default();
+        } else {
+            app.review.reply.clear();
+        }
         app.review.ask = None;
     }
     app.review.chosen = Some(id);
@@ -814,7 +845,7 @@ fn mark_button(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) -> Option<Rect
     if !rect.contains_rect(button) {
         return None;
     }
-    let can = set_of(app).is_some();
+    let can = set_of(app).is_some() && can_comment(app);
     let resp = ui.interact(button, Id::unique("sc_review_mark"), if can { Sense::click() } else { Sense::hover() });
     solidcraft_ui_registry::publish_handle("review:mark", button.center());
     let painter = ui.painter_at(rect);
@@ -833,7 +864,13 @@ fn mark_button(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) -> Option<Rect
     let chip = Rect::from_center_size(button.right_center() - vec2(20.0, 0.0), vec2(22.0, 20.0));
     painter.rect_stroke(chip, 4.0, Stroke::new(1.0, t.on_accent.gamma_multiply(0.8)), egui::StrokeKind::Inside);
     painter.text(chip.center(), egui::Align2::CENTER_CENTER, "M", crate::ui_kit::type_face::medium(t.font_small), t.on_accent);
-    let tip = if can { app.tr("review.mark_tip") } else { app.tr("review.unsaved") };
+    let tip = if can {
+        app.tr("review.mark_tip")
+    } else if !can_comment(app) {
+        tr!("library.comments_read_only")
+    } else {
+        app.tr("review.unsaved")
+    };
     let resp = resp.backing_on_hover_text(tip);
     if resp.clicked() {
         if app.review.placing {
@@ -847,6 +884,9 @@ fn mark_button(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) -> Option<Rect
 
 /// Mark this: the next click on the model places the new markup's pin.
 fn start_placing(app: &mut SolveApp) {
+    if !can_comment(app) {
+        return;
+    }
     app.review.placing = true;
     app.review.draft = None;
     app.review.chosen = None;
@@ -946,6 +986,9 @@ fn list_filters(app: &mut SolveApp, ui: &mut egui::Ui) {
             (Filter::Done, "review.filter_done", done, "done"),
             (Filter::Rejected, "review.filter_rejected", rejected, "rejected"),
         ] {
+            if app.review.server.is_some() && f == Filter::Rejected {
+                continue;
+            }
             let on = app.review.filter == f;
             let label = fmt(key, &[("count", &n.to_string())]);
             let b = ui_kit::button(ui, label, if on { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small });
@@ -1035,7 +1078,9 @@ fn card(app: &mut SolveApp, ctx: &egui::Context, view: Rect, list: Option<Rect>,
         Some(Do::Run(id, params)) => {
             write(app, &id, params);
             app.review.ask = None;
-            app.review.reply.clear();
+            if app.review.server.is_none() {
+                app.review.reply.clear();
+            }
         }
         Some(Do::Delete(id)) => {
             if write(app, "markup.delete", json!({"markup": id})).is_some() {
@@ -1175,6 +1220,9 @@ fn add(app: &mut SolveApp) {
         if d.body.is_some() { write(app, "markup.add", p) } else { None }
     });
     if let Some(v) = made {
+        if v["pending"] == true {
+            return;
+        }
         app.review.draft = None;
         app.review.chosen = v.get("markup").and_then(Value::as_u64);
         app.review.filter = if app.review.filter == Filter::All { Filter::All } else { Filter::Open };
@@ -1230,31 +1278,36 @@ fn read_card(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) -> Option<Do> {
     ui.add_space(t.space_4);
     pictures(app, ui, row, &mut out);
     ui.add_space(t.space_4);
-    let id = Id::unique(("sc_review_reply", row.id));
-    let mut reply = std::mem::take(&mut app.review.reply);
-    let field = note_box(ui, id, &mut reply, app.tr("review.reply_hint"));
-    solidcraft_ui_registry::publish_handle("review:reply", field.rect.center());
-    let send_key = field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-    if send_key {
-        // The Enter that sends is not part of the reply.
-        while reply.ends_with('\n') {
-            reply.pop();
+    ui.add_enabled_ui(can_comment(app), |ui| {
+        let id = Id::unique(("sc_review_reply", row.id));
+        let mut reply = std::mem::take(&mut app.review.reply);
+        let field = note_box(ui, id, &mut reply, app.tr("review.reply_hint"));
+        solidcraft_ui_registry::publish_handle("review:reply", field.rect.center());
+        let send_key = field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+        if send_key {
+            // The Enter that sends is not part of the reply.
+            while reply.ends_with('\n') {
+                reply.pop();
+            }
         }
-    }
-    let send = ui.horizontal(|ui| {
-        let can = !reply.trim().is_empty();
-        let b = ui.add_enabled_ui(can, |ui| ui_kit::button(ui, app.tr("review.send"), ui_kit::Button::Small)).inner;
-        solidcraft_ui_registry::publish_handle("review:send", b.rect.center());
-        can && (b.clicked() || send_key)
+        let send = ui.horizontal(|ui| {
+            let can = !reply.trim().is_empty();
+            let b = ui.add_enabled_ui(can, |ui| ui_kit::button(ui, app.tr("review.send"), ui_kit::Button::Small)).inner;
+            solidcraft_ui_registry::publish_handle("review:send", b.rect.center());
+            can && (b.clicked() || send_key)
+        });
+        if send.inner {
+            out = Some(Do::Run("markup.reply".into(), json!({"markup": row.id, "text": reply.trim()})));
+        }
+        app.review.reply = reply;
     });
-    if send.inner {
-        out = Some(Do::Run("markup.reply".into(), json!({"markup": row.id, "text": reply.trim()})));
-    }
-    app.review.reply = reply;
     ui.add_space(t.space_4);
     tools(app, ui, row, &mut out);
     ui.add_space(t.space_4);
-    closing(app, ui, row, &mut out);
+    ui.add_enabled_ui(can_comment(app), |ui| closing(app, ui, row, &mut out));
+    if !can_comment(app) {
+        ui.label(tr!("library.comments_read_only"));
+    }
     out
 }
 
@@ -1281,7 +1334,7 @@ fn tools(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do>)
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let d = ui_kit::button(ui, app.tr("review.delete"), ui_kit::Button::Ghost);
+            let d = ui.add_enabled_ui(can_comment(app), |ui| ui_kit::button(ui, app.tr("review.delete"), ui_kit::Button::Ghost)).inner;
             solidcraft_ui_registry::publish_handle("review:delete", d.rect.center());
             if d.clicked() {
                 app.review.ask = Some(Ask::Delete);
@@ -1334,7 +1387,14 @@ fn closing(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do
                 let r = ui_kit::button(&mut cols[0], app.tr("review.resolve"), ui_kit::Button::Primary);
                 solidcraft_ui_registry::publish_handle("review:resolve", r.rect.center());
                 if r.clicked() {
-                    app.review.ask = Some(Ask::Resolve(String::new()));
+                    if app.review.server.is_some() {
+                        *out = Some(Do::Run("markup.resolve".into(), json!({"markup":row.id})));
+                    } else {
+                        app.review.ask = Some(Ask::Resolve(String::new()));
+                    }
+                }
+                if app.review.server.is_some() {
+                    return;
                 }
                 let j = ui_kit::button(&mut cols[1], app.tr("review.reject"), ui_kit::Button::Normal);
                 solidcraft_ui_registry::publish_handle("review:reject", j.rect.center());
@@ -1355,6 +1415,9 @@ fn closing(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do
 
 /// The pictures' small copies, with Screenshot and Attach image beside them.
 fn pictures(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<Do>) {
+    if app.review.server.is_some() {
+        return;
+    }
     let t = Tokens::get();
     ui.horizontal_wrapped(|ui| {
         for (n, p) in row.images.iter().enumerate() {
