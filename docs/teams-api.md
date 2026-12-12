@@ -39,7 +39,7 @@ Fusion's roles is in [teams-permissions.md](teams-permissions.md).
 
 | Role | Default abilities in a new team |
 |---|---|
-| `manager` | `files.read`, `trash.purge`, `members.manage`, `projects.manage`, `settings.manage`, `owner.transfer`, `share.view`, `share.read`, `share.write`, `shares.approve`. Sees the team without being a working member. |
+| `manager` | `files.read`, `trash.purge`, `members.manage`, `projects.manage`, `settings.manage`, `owner.transfer`, `share.view`, `share.read`, `share.write`, `shares.approve`, `reservations.break`. Sees the team without being a working member. |
 | `creator` | `files.write`, `trash.purge`, `projects.manage`, `share.view` |
 | `worker` | `files.write`, `share.view` |
 | `viewer` | `files.view`: the team's listings, `thumbnail/` and `preview/`, never `files/`. Can't share. |
@@ -58,6 +58,7 @@ The abilities, all of them (an unknown one is 400):
 | `owner.transfer` | give an item to another owner |
 | `share.view`, `share.read`, `share.write` | share an item with people outside the team at most at that level |
 | `shares.approve` | see every share of the team, and approve, deny or revoke them |
+| `reservations.break` | break someone else's reservation of an item (reservations come with version history) |
 
 Each team keeps its own defaults (`GET/PATCH /teams/{team}`):
 - `default_role`: the role a new member gets when none is named (`worker`);
@@ -167,7 +168,7 @@ JSON in and out. The same auth as the rest of serve. `{path}` is a path inside `
 | `GET /thumbnail/{path}` | the PNG picture stored in the design (`image/png`), for view, read or write reach; 404 the same way. Read from the file each time (it's a small entry in the container), so there's no cache to go stale. |
 | `GET /item/{path}` | `{path, kind, team, owner, can: {view, download, edit, move, delete, share_view, share_read, share_write, share_needs_approval, transfer_owner}}`: what the caller may do with this file or folder, from the same checks that enforce it. 404 for anything hidden. |
 | `GET /owners/{folder}` | `{path: owner}` for the items under a folder that the caller can see |
-| `PUT /owners/{path}` `{"user": "<id>"}` | transfer an item in a team to another active user. Answers `{path, owner}`. Who: `owner.transfer` in the item's team, or an admin. Errors: 400 for a path outside `teams/`, 403 without the ability (or a token without admin tools), 404 for a hidden team or an unknown or inactive user. Audited as `owner.transfer`. |
+| `PUT /owners/{path}` `{"user": "<id>"}` | transfer an item in a team to another active user. Answers `{path, owner}`. Who: `owner.transfer` effective at the item (the team's role, or a project role on its project; not inside a private project they aren't on), or an admin. Errors: 400 for a path outside `teams/`, 403 without the ability (or a token without admin tools), 404 for a hidden team or an unknown or inactive user. Audited as `owner.transfer`. |
 
 ### Trash
 
@@ -568,6 +569,18 @@ A **guest** of a team is someone with a role on one of its projects (`PATCH
 - Sharing (shares and links) always takes the role in the team itself. A project role, even
   `creator`, gives files and comments on that project but never `share.*` or `links.create`, so a
   guest or someone who is only a team Viewer never shares, whatever their project role.
+
+## Effective access at a path
+
+| Call | Does | Who |
+|---|---|---|
+| `GET /access?path=&user=` | `{path, user, admin, level, abilities: {ability: [origin index, ...]}, origins: [{kind, path, principal, role?, files, abilities?, deny?, explicit, blocked_by?}], barrier}` | anyone, about themselves; about someone else: an admin, an auditor, or `members.manage` or `projects.manage` effective at the path |
+
+The server's own answer, from the same resolver every permission check uses
+(docs/design/permissions.md). `origins` lists everything that covers the path: server roles,
+the person's home, admin grants, team roles (their own, through the linked group, or `others`),
+project roles, shares and deny entries. `explicit` is true when it's set on the path itself;
+`blocked_by` names the private project or deny entry that stops it counting here. MCP: `access`.
 
 ## Where a member's role comes from
 

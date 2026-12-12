@@ -109,6 +109,8 @@ pub enum Ability {
     CommentsManage,
     #[serde(rename = "links.create")]
     LinksCreate,
+    #[serde(rename = "reservations.break")]
+    ReservationsBreak,
 }
 
 pub const ALL_ABILITIES: &[Ability] = &[
@@ -127,6 +129,7 @@ pub const ALL_ABILITIES: &[Ability] = &[
     Ability::CommentsWrite,
     Ability::CommentsManage,
     Ability::LinksCreate,
+    Ability::ReservationsBreak,
 ];
 
 /// What an ability lets a role do, in one line (for the team settings page).
@@ -147,6 +150,7 @@ pub fn meaning(a: Ability) -> &'static str {
         Ability::CommentsWrite => "Comment, reply, and resolve threads; edit and delete their own comments",
         Ability::CommentsManage => "Also edit and delete anyone's comments",
         Ability::LinksCreate => "Make share links, at most at the role's share level",
+        Ability::ReservationsBreak => "Break someone else's reservation of an item",
     }
 }
 
@@ -169,6 +173,7 @@ pub fn default_abilities(role: TeamRole) -> Vec<Ability> {
                 CommentsWrite,
                 CommentsManage,
                 LinksCreate,
+                ReservationsBreak,
             ]
         }
         TeamRole::Creator => vec![FilesWrite, TrashPurge, ProjectsManage, ShareView, CommentsWrite, CommentsManage, LinksCreate],
@@ -337,6 +342,40 @@ pub struct Grant {
     pub can: access::Can,
 }
 
+/// What a deny entry takes away (docs/design/permissions.md, "Deny"): a files level and every
+/// level above it, or everything the person's roles give.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Deny {
+    View,
+    Read,
+    Write,
+    Role,
+}
+
+impl Deny {
+    /// The most a denied person keeps from what's set above it.
+    pub fn cap(self) -> Level {
+        match self {
+            Deny::Write => Level::Read,
+            Deny::Read => Level::View,
+            Deny::View | Deny::Role => Level::None,
+        }
+    }
+}
+
+/// An explicit entry below the server: for now only a deny, on a folder or file in a team. Folder
+/// and file role entries come later in the same list.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    /// A folder or file inside `teams/<team>/`, relative to `--dir`.
+    pub path: String,
+    /// `user:<id>` or `group:<name>`.
+    pub who: String,
+    pub deny: Deny,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Directory {
@@ -352,6 +391,8 @@ pub struct Directory {
     pub grants: Vec<Grant>,
     #[serde(default)]
     pub teams: BTreeMap<String, Team>,
+    #[serde(default, rename = "entry", skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<Entry>,
 }
 
 /// A team or project id: lower case, one folder name, no `@`, at most [`MAX_ID`] bytes.
@@ -421,6 +462,23 @@ impl Directory {
         for g in &self.grants {
             super::super::files::check_folder(&g.path).map_err(|e| format!("grant `{}`: {}", g.path, e.message))?;
         }
+        if self.entries.len() > MAX_ENTRIES {
+            return Err(format!("at most {MAX_ENTRIES} entries"));
+        }
+        for e in &self.entries {
+            super::super::files::check_folder(&e.path).map_err(|err| format!("entry `{}`: {}", e.path, err.message))?;
+            if Directory::team_of(&e.path).is_none() {
+                return Err(format!("entry `{}`: entries are set inside {TEAMS}/<team>/", e.path));
+            }
+            let who_ok = match e.who.split_once(':') {
+                Some(("user", u)) => access::user_id(u).as_deref() == Some(u),
+                Some(("group", g)) => access::group_name(g).as_deref() == Some(g),
+                _ => false,
+            };
+            if !who_ok {
+                return Err(format!("entry `{}`: `{}` is not user:<id> or group:<name>", e.path, e.who));
+            }
+        }
         Ok(())
     }
 
@@ -470,13 +528,12 @@ impl Directory {
         roles
     }
 
-    /// What `id` may do in team `tid` (admins: everything).
+    /// What `id` may do in team `tid` (admins: everything): their abilities at the team's folder.
     pub fn abilities(&self, tid: &str, id: &str, groups: &[String]) -> BTreeSet<Ability> {
-        if self.roles(id, groups).contains(&GlobalRole::Admin) {
-            return ALL_ABILITIES.iter().copied().collect();
+        if !self.teams.contains_key(tid) {
+            return if self.roles(id, groups).contains(&GlobalRole::Admin) { ALL_ABILITIES.iter().copied().collect() } else { BTreeSet::new() };
         }
-        let Some(t) = self.teams.get(tid) else { return BTreeSet::new() };
-        self.team_roles(tid, id, groups).into_iter().flat_map(|r| t.abilities_of(r)).collect()
+        self.abilities_at(&format!("{TEAMS}/{tid}"), id, groups)
     }
 
     /// Whether `id` sees team `tid` at all: admins and auditors see every team, others the teams
@@ -504,74 +561,7 @@ impl Directory {
     /// [`Directory::reach`], with or without what's shared with them (a share's maker is judged
     /// on their own reach, without shares, so two shares can't hold each other up).
     fn reach_with(&self, id: &str, groups: &[String], now: u64, shares: bool) -> Reach {
-        let Some(user) = self.users.get(id).filter(|u| u.state == UserState::Active) else {
-            return Reach::default();
-        };
-        let home = user.home.clone();
-        let roles = self.roles(id, groups);
-        if roles.contains(&GlobalRole::Admin) {
-            return Reach { write: vec![String::new()], read: Vec::new(), view: Vec::new(), deny: Vec::new(), admin: true, home };
-        }
-        let mut levels: BTreeMap<String, Level> = BTreeMap::new();
-        let mut give = |path: String, level: Level| {
-            let l = levels.entry(path).or_default();
-            *l = (*l).max(level);
-        };
-        give(home.clone(), Level::Write);
-        let named = |w: &String| w == "*" || w == id || w.strip_prefix("group:").is_some_and(|g| self.in_group(id, g, groups));
-        for g in self.grants.iter().filter(|g| g.who.iter().any(named)) {
-            give(g.path.clone(), if g.can == access::Can::Write { Level::Write } else { Level::Read });
-        }
-        let mut deny = Vec::new();
-        let files_level = |abilities: &[Ability]| {
-            if abilities.contains(&Ability::FilesWrite) {
-                Level::Write
-            } else if abilities.contains(&Ability::FilesRead) {
-                Level::Read
-            } else if abilities.contains(&Ability::FilesView) {
-                Level::View
-            } else {
-                Level::None
-            }
-        };
-        for (tid, t) in &self.teams {
-            let root = format!("{TEAMS}/{tid}");
-            let team_level = self.team_roles(tid, id, groups).into_iter().map(|r| files_level(&t.abilities_of(r))).max().unwrap_or(Level::None);
-            let level = if team_level == Level::None { t.others } else { team_level };
-            if level != Level::None {
-                give(root.clone(), level);
-            }
-            for (pid, p) in &t.projects {
-                let path = format!("{root}/{pid}");
-                let own = p.members.get(id).map(|r| files_level(&t.abilities_of(*r))).unwrap_or(Level::None);
-                if own != Level::None {
-                    give(path.clone(), own.max(if p.private { Level::None } else { team_level }));
-                } else if p.private && level != Level::None {
-                    deny.push(path);
-                }
-            }
-            for s in t.shares.iter().filter(|s| shares && s.live(now) && self.may_share(tid, &s.by, &s.path, s.can, false, now)) {
-                let to_me =
-                    s.to.strip_prefix("user:") == Some(id) || s.to.strip_prefix("team:").is_some_and(|other| self.member_of(other, id, groups));
-                if to_me {
-                    give(s.path.clone(), s.can);
-                }
-            }
-        }
-        if roles.contains(&GlobalRole::Auditor) {
-            give(String::new(), Level::Read);
-            deny.clear();
-        }
-        let mut reach = Reach { home, deny, ..Reach::default() };
-        for (path, level) in levels {
-            match level {
-                Level::Write => reach.write.push(path),
-                Level::Read => reach.read.push(path),
-                Level::View => reach.view.push(path),
-                Level::None => {}
-            }
-        }
-        reach
+        self.reach_of(&self.origins_of(id, groups, shares.then_some(now)))
     }
 
     /// The sign-in groups of `id` that a request without a browser sign-in may use: those of their
@@ -614,22 +604,10 @@ impl Directory {
     }
 
     /// What `id` may do at `path` in a team: the team's abilities, plus a project role's on that
-    /// project; in a private project, only a project role counts. Admins: everything.
+    /// project; in a private project, only a project role counts. Admins: everything. Deny entries
+    /// take theirs away (docs/design/permissions.md).
     pub fn abilities_at(&self, path: &str, id: &str, groups: &[String]) -> BTreeSet<Ability> {
-        let Some(tid) = Directory::team_of(path) else { return BTreeSet::new() };
-        if self.roles(id, groups).contains(&GlobalRole::Admin) {
-            return ALL_ABILITIES.iter().copied().collect();
-        }
-        let Some(t) = self.teams.get(tid) else { return BTreeSet::new() };
-        let mut out = BTreeSet::new();
-        let project = self.project_of(path).and_then(|(_, pid)| t.projects.get(pid));
-        if !project.is_some_and(|p| p.private) {
-            out = self.abilities(tid, id, groups);
-        }
-        if let Some(r) = project.and_then(|p| p.members.get(id)) {
-            out.extend(t.abilities_of(*r));
-        }
-        out
+        super::resolve::ability_set(&self.resolve(path, id, &self.origins_of(id, groups, None)))
     }
 
     /// Where each person's role in team `tid` comes from (docs/teams-api.md, "Where a member's
@@ -668,21 +646,21 @@ impl Directory {
     }
 }
 
-/// The most `r` reaches at `rel`: write, read, view or none (a denied folder is none).
+/// The most `r` reaches at `rel`: write, read, view or none. A denied folder cuts off everything
+/// above it; a folder listed at it or inside it still counts, as in `PathScope`.
 pub fn level_at(r: &Reach, rel: &str) -> Level {
     if r.admin {
         return Level::Write;
     }
     let under = |p: &String| p.is_empty() || rel == p || rel.starts_with(&format!("{p}/"));
-    if r.deny.iter().any(under) {
-        return Level::None;
-    }
+    let floor = r.deny.iter().filter(|d| under(d)).map(String::len).max();
     // `home` is in `write` already; an empty reach (Reach::default) reaches nothing.
-    if r.write.iter().any(under) {
+    let counts = |p: &String| under(p) && floor.is_none_or(|f| p.len() >= f);
+    if r.write.iter().any(counts) {
         Level::Write
-    } else if r.read.iter().any(under) {
+    } else if r.read.iter().any(counts) {
         Level::Read
-    } else if r.view.iter().any(under) {
+    } else if r.view.iter().any(counts) {
         Level::View
     } else {
         Level::None

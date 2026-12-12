@@ -881,6 +881,7 @@ const DEFAULT_ABILITIES: &[(&str, &[&str])] = &[
             "comments.write",
             "comments.manage",
             "links.create",
+            "reservations.break",
         ],
     ),
     ("creator", &["files.write", "trash.purge", "projects.manage", "share.view", "comments.write", "comments.manage", "links.create"]),
@@ -926,7 +927,8 @@ fn every_role_can_do_exactly_its_abilities() {
     let listed = call("boss", "GET", "/api/v1/abilities", Value::Null);
     ok(&listed, "abilities");
     let names: Vec<String> = listed.json().as_array().unwrap().iter().filter_map(|a| a["name"].as_str().map(str::to_string)).collect();
-    assert_eq!(names.len(), ACTIONS.len(), "{names:?}");
+    // `reservations.break` has no operation until server reservations land, so the matrix can't try it.
+    assert_eq!(names.len(), ACTIONS.len() + 1, "{names:?}");
     for a in listed.json().as_array().unwrap() {
         for (role, want) in DEFAULT_ABILITIES {
             assert_eq!(a["defaults"][role].as_bool(), Some(want.contains(&a["name"].as_str().unwrap())), "{} for {role}: {a}", a["name"]);
