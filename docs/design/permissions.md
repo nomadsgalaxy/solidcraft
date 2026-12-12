@@ -26,7 +26,7 @@ The short version:
   directly or through which group, explicit or inherited. The web portal and the Hub panel show
   that; they never compute it themselves.
 - Explicit deny entries are supported by the server but hidden in the UI until someone needs one.
-  "Stop inheriting here" works on any folder or file, not just a private project. The owner's answers
+  "Stop inheriting here" works on any folder or file, not just a private project. The project owner's answers
   are under [Decisions](#decisions).
 - Migration keeps who can reach what exactly the same, and we prove it with reach probes before and
   after.
@@ -197,7 +197,7 @@ in it), plus any shares and grants that cover the item. Then, for each ability:
 That is the order Active Directory uses (explicit deny, explicit allow, inherited deny nearest first,
 inherited allow). The one place we differ: in AD, two allows for the same principal at different
 levels add up. Here, an explicit role entry for a principal **replaces** what that principal
-inherits, which is what the owner asked for ("inherited unless set explicitly at a lower level"). It
+inherits, which is what the project owner asked for ("inherited unless set explicitly at a lower level"). It
 lets a manager lower one person on one folder without a deny, as long as that person doesn't also
 get more through a group.
 
@@ -477,7 +477,7 @@ order in [hub-sources.md](hub-sources.md#phasing-and-upstream) (0 interface, 1 s
 
 ## Decisions
 
-The owner's answers, 2026-12-12:
+The project owner's answers, decided 2026-12-12:
 
 1. **Explicit deny:** yes. The server supports it (storage, resolver, API). The UI doesn't offer it
    until someone needs it.
