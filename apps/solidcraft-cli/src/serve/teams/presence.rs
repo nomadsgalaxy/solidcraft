@@ -226,7 +226,9 @@ mod tests {
         p.mark("teams/a/x.solidcraft", "ann", true, 1060).unwrap();
         // Ann keeps her first time; Bob hasn't been heard from in more than STALE_S.
         assert_eq!(p.on("teams/a/x.solidcraft", 1060 + STALE_S), vec![("ann".to_string(), 1000)]);
+        // Ann closes it; Bob is still in it until he goes quiet for longer than STALE_S.
         p.mark("teams/a/x.solidcraft", "ann", false, 1070).unwrap();
-        assert!(p.on("teams/a/x.solidcraft", 1070).is_empty());
+        assert_eq!(p.on("teams/a/x.solidcraft", 1070), vec![("bob".to_string(), 1010)]);
+        assert!(p.on("teams/a/x.solidcraft", 1010 + STALE_S + 1).is_empty());
     }
 }
