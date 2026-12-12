@@ -17,13 +17,14 @@ The short version:
 - An **entry** says "this person (or group) has this role here". An explicit entry at a level
   replaces what that same person or group would inherit there. Anything not set inherits.
 - A person's access is the **union** of what they get directly and through each of their groups.
-  Allows add up; only a deny (if we adopt it) takes something away.
+  Allows add up; only a deny takes something away.
 - **Shares and admin grants only ever add.** They're explicit entries, but they never lower anyone.
 - The server works out the effective access and says **where each part comes from**: which level,
   directly or through which group, explicit or inherited. The web portal and the Hub panel show
   that; they never compute it themselves.
-- Two things are **proposals for Anthony**, not decided: explicit deny entries, and a "stop
-  inheriting here" switch below the project level (a private project already is one).
+- Explicit deny entries are supported by the server but hidden in the UI until someone needs one.
+  "Stop inheriting here" works on any folder or file, not just a private project. Anthony's answers
+  are under [Decisions](#decisions).
 - Migration keeps who can reach what exactly the same, and we prove it with reach probes before and
   after.
 
@@ -36,7 +37,7 @@ The short version:
 5. [Versions and reservations](#versions-and-reservations)
 6. [Migration](#migration)
 7. [Gap list](#gap-list)
-8. [Open questions for Anthony](#open-questions-for-anthony)
+8. [Decisions](#decisions)
 
 ## How it works today
 
@@ -145,8 +146,9 @@ An entry is set at one level and names one **principal** and what it gets there:
   roles, not a loose list of abilities; that keeps the settings page as the one place a role is
   defined. More than one role is allowed because roles aren't nested: by default a manager has
   `files.read` and a creator has `files.write`, and today a person who is both gets both.
-- **Deny (proposal):** an entry can instead deny a level (`view`, `read` or `write`, each including
-  the ones above it) or the whole role. See [Deny](#deny-proposal).
+- **Deny:** an entry can instead deny a level (`view`, `read` or `write`, each including the ones
+  above it) or the whole role. The server stores and enforces it; the UI doesn't offer it yet. See
+  [Deny](#deny).
 
 Kinds of entry, and who sets them:
 
@@ -155,13 +157,17 @@ Kinds of entry, and who sets them:
 | Role entry | someone who manages access at that level (below) | An explicit role entry for a principal replaces what that principal inherits at this level and below. |
 | Share | an item's owner or editor, within their `share.*` level, with approval when the team needs it | **Only adds.** A share never lowers anyone's access, because the person sharing usually doesn't manage access. It still works only while its maker could still make it. |
 | Admin grant | an admin | **Only adds**, as today. It's a server-level tool for odd cases (a shared reference folder outside any team). |
-| Barrier (proposal below the project level) | someone who manages access at that level | Stops role entries from above being inherited here. Today's private project is this switch at the project level. |
+| Barrier ("stop inheriting here") | someone who manages access at that level | Stops role entries from above being inherited here. Today's private project is this switch at the project level. |
 
 Who manages access at a level: today `members.manage` changes team members and `projects.manage`
 changes project members and privacy. In the new model, setting entries at a level needs
 `members.manage` or `projects.manage` effective **at that level**, so a project manager can manage
 their own project without being a manager of the whole team. The existing limits stay: nobody
 changes their own entry (`may_assign`), and a user-manager needs `members.manage` in the team.
+
+Sharing stays a team-level thing. `share.*` and `links.create` come only from entries at the team
+level (or a server role), never from a project, folder or file entry, so guests can't share, as
+today. A guest is still limited to one project per team, whatever folder entries they also have.
 
 ### Inheritance and precedence
 
@@ -176,7 +182,7 @@ in it), plus any shares and grants that cover the item. Then, for each ability:
 1. **Explicit beats inherited.** Entries on the item itself are considered first.
 2. **Nearer inherited beats farther.** If nothing on the item decides it, the nearest level that
    mentions the ability decides.
-3. **At the same distance, deny beats allow** (only if we adopt deny).
+3. **At the same distance, deny beats allow.**
 4. **Allows add up.** A role entry only "mentions" the abilities it gives. A viewer entry doesn't
    block writing that a group's worker entry gives; only a deny blocks. So a person always gets the
    union of what they get directly and through their groups at the deciding level.
@@ -208,22 +214,24 @@ level. `link_group` and `link_role` become the team's first group entry. Group m
 it is: static groups in the directory, sign-in groups live from the provider, and the 7-day rule for
 tokens.
 
-### Deny (proposal)
+### Deny
 
 Today the only deny is structural: a private project denies the team's members who aren't on it.
-An explicit deny entry would let a manager say "not this person (or group) here" without a barrier.
+An explicit deny entry lets a manager say "not this person (or group) here" without a barrier.
 Precedence follows rule 3: an explicit deny on the item beats an explicit allow on the item, and an
 explicit allow beats an inherited deny.
 
-Reasons to adopt it: it's the only way to lower someone who gets more through a group, and the AD
-model people know includes it. Reasons to wait: it's the most confusing part of AD, and the barrier
-plus role entries cover most real cases. **Recommendation:** build the resolver so it can hold deny
-entries, but don't offer them in the UI until someone needs one.
+It's the only way to lower someone who gets more through a group, so the server supports it: deny
+entries are stored, enforced by the resolver, settable through the API and MCP, and shown with
+their origin by `GET /access`. It's also the most confusing part of AD, and barriers plus role
+entries cover most real cases, so the web portal and the Hub panel don't offer a way to add one
+until someone needs it. An existing deny entry is still always shown (see below), so nobody is
+puzzled by access they can't explain.
 
-### Stop inheriting here (proposal below the project level)
+### Stop inheriting here
 
-Today's `Project.private` is exactly this switch at the project level, and it stays. The proposal is
-to allow it on any folder or file. When someone turns it on, they choose what happens to the
+Today's `Project.private` is exactly this switch at the project level, and it stays. It also works
+on any folder or file. When someone turns it on, they choose what happens to the
 inherited entries, as AD does: **copy them** as explicit entries (so nothing changes until they edit
 the list) or **start empty** (only server roles, explicit entries and shares get in). Today's
 private project is "start empty". Turning it off removes the barrier; explicit entries stay.
@@ -281,9 +289,10 @@ A Permissions tab on teams, projects and (new) folders and files:
   principal, it says so: "overrides worker from Team example".
 - Shares and grants show in their own section, marked as only adding, with their state (pending,
   expiring).
-- A deny row, if we adopt deny, is marked as a deny and sorted first.
+- A deny row (set through the API; the editor doesn't add them yet) is marked as a deny and sorted
+  first.
 - A barrier shows as a line at the top: "Not inheriting from Team example", with the button to turn
-  it off.
+  it off. Turning it on asks whether to copy the inherited entries or start empty.
 - A "Check someone's access" box calls `GET /access` for a chosen person and shows the origins list
   in plain words.
 
@@ -409,8 +418,8 @@ order in [hub-sources.md](hub-sources.md#phasing-and-upstream) (0 interface, 1 s
 | 10 | **Web portal access editor**: greyed inherited rows, override marks, shares section, "check someone's access". | M | after 4 |
 | 11 | **Hub panel Access row** in the details card, read-only, from `GET /access`. | S | after 7 |
 | 12 | **Migration and reach probes** (the check plan). | M | with 4 and 6 (the first time meaning can change) |
-| 13 | **Barrier below the project level**, with "copy" or "start empty". | S–M | after 4, if Anthony says yes |
-| 14 | **Deny entries** in the resolver, then the UI. | S resolver, S UI | resolver with 4, UI only when needed, if Anthony says yes |
+| 13 | **Barrier on folders and files**, with "copy inherited entries" or "start empty", in storage, the resolver, the API and the editor. | S–M | after 4 |
+| 14 | **Deny entries** in storage, the resolver and the API (`GET /access` shows them). The editor only displays them; adding one in the UI waits until someone needs it. | S | with 4 (UI later, S) |
 | 15 | **Visibility from entries**: `sees_team` and `is_guest` worked out from any entry in a team (not just team and project members), so someone with only a folder entry sees that branch and nothing else. | S | with 4 |
 
 ### Order, in short
@@ -419,26 +428,28 @@ order in [hub-sources.md](hub-sources.md#phasing-and-upstream) (0 interface, 1 s
   the resolver). This is the part worth doing first: versions and reservations then ask "may this
   person do this to this item" from day one, and don't need rework when folder entries land.
 - **With reservations:** 8.
-- **After versions and reservations:** 2, 4, 5, 6, 12 together (the point where meaning can change,
-  so migration and probes go with it), then 7's folder origins, 15, 10, 11, and 13 and 14 if
-  decided.
+- **After versions and reservations:** 2, 4, 5, 6, 12 and 14 together (the point where meaning can
+  change, so migration and probes go with it, and deny entries share the same storage and
+  resolver), then 7's folder origins, 13, 15, 10 and 11.
 
-## Open questions for Anthony
+## Decisions
 
-1. **Explicit deny: yes or no?** Recommendation: the resolver supports it, the UI waits until
-   someone needs it.
-2. **"Stop inheriting here" below the project level: yes or no?** And when it's turned on, offer
-   both "copy inherited entries" and "start empty", or only one?
-3. **A lower explicit entry for a person doesn't remove what their groups give.** That's the AD
-   rule (allows add up). Is that what you expect, or should a person's own entry override their
-   groups' too?
-4. **Shares and grants only add, even though they're explicit.** Agreed? The alternative (a share
-   can lower someone) would let any editor reduce a manager's access by sharing.
-5. **Who manages access below the team?** Proposal: `members.manage` or `projects.manage`
-   effective at that level, so a project's manager runs their project. Today it's the team-level
-   ability only.
-6. **Project roles and sharing.** Today a project role never gives `share.*` or `links.create`, so
-   guests can't share. Keep that rule (sharing comes only from team-level entries), or let a project
-   entry give sharing like any other ability?
-7. **Guests: one project per team.** Keep the limit when guests can also have folder entries?
-8. **Breaking reservations:** manager only by default, or creator too?
+Anthony's answers, 2026-12-12:
+
+1. **Explicit deny:** yes. The server supports it (storage, resolver, API). The UI doesn't offer it
+   until someone needs it.
+2. **Stop inheriting here:** yes, on folders and files as well as projects. Turning it on offers both
+   "copy inherited entries" and "start empty".
+3. **Groups still add.** A person's lower entry on a folder doesn't remove what their groups give
+   them there (the AD rule). Lowering someone who gets more through a group takes a deny or taking
+   them out of the group.
+4. **Managing access inside a project or folder** takes `members.manage` or `projects.manage`
+   effective at that level.
+5. **Breaking someone else's reservation** takes the new `reservations.break` ability, given to
+   managers by default (admins can always).
+
+Kept as today:
+
+- Shares and admin grants only add; they never lower anyone.
+- Only team-level entries give `share.*` and `links.create`, so guests can't share.
+- A guest is limited to one project per team.
