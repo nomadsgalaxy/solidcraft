@@ -188,12 +188,16 @@ impl Teams {
         let index = self.presence.index(env.root)?;
         let shown = |paths: Vec<&String>| {
             let (seen, hidden): (Vec<&String>, Vec<&String>) = paths.into_iter().partition(|p| sees(&c.reach, p) && env.root.join(p).is_file());
-            let rows: Vec<Value> = seen.into_iter().filter_map(|p| self.item(env, c, p).ok().map(|item| (p, item))).map(|(p, item)| {
-                let mut r = super::library::row(env, p).unwrap_or_else(|| json!({"id": p, "path": p, "kind": "file"}));
-                r["owner"] = item["owner"].clone();
-                r["can"] = item["can"].clone();
-                r
-            }).collect();
+            let rows: Vec<Value> = seen
+                .into_iter()
+                .filter_map(|p| self.item(env, c, p).ok().map(|item| (p, item)))
+                .map(|(p, item)| {
+                    let mut r = super::library::row(env, p).unwrap_or_else(|| json!({"id": p, "path": p, "kind": "file"}));
+                    r["owner"] = item["owner"].clone();
+                    r["can"] = item["can"].clone();
+                    r
+                })
+                .collect();
             (rows, hidden.len())
         };
         let (used_in, used_in_hidden) = shown(index.iter().filter(|(_, items)| items.contains(rel)).map(|(design, _)| design).collect());

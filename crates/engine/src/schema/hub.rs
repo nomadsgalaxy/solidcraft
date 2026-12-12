@@ -1,4 +1,5 @@
-//! Backend-neutral Hub actions; hosts perform work after validation.
+//! Backend-neutral Hub actions; hosts perform work after validation. An insert's `at` is where the
+//! design goes (mm) when it was dropped on the view, else the origin.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -13,14 +14,7 @@ pub enum Request {
     Refresh { hub: String },
     More { hub: String },
     Open { hub: String, node: String, document: Option<u64> },
-    Insert {
-        hub: String,
-        node: String,
-        document: Option<u64>,
-        /// Where the design goes (mm), when it was dropped on the view; the origin when not given.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at: Option<[f64; 3]>,
-    },
+    Insert { hub: String, node: String, document: Option<u64>, at: Option<[f64; 3]> },
     Details { hub: String, node: String },
     CreateFolder { hub: String, parent: Option<String>, name: String },
     Rename { hub: String, node: String, name: String },
