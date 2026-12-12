@@ -621,23 +621,23 @@ fn the_hub_sees_who_has_a_file_open_and_which_designs_use_it() {
     people(a);
     ok(&call(a, "boss", "POST", "/api/v1/teams/alpha/projects", json!({"id": "priv", "name": "Private", "private": true})), "priv");
     ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {"ann": "worker"}})), "priv members");
-    let bracket = "teams/alpha/bracket.json";
+    let bracket = "teams/alpha/bracket.solidcraft";
     let mut part = solidcraft_engine::Session::default();
     part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5})).unwrap();
     let put = |path: &str, text: &str| ok(&as_person(a, "boss", "PUT", &format!("/api/v1/files/{path}"), text.as_bytes(), "application/json"), path);
     put(bracket, &part.doc.to_json_checked().unwrap());
-    put("teams/alpha/frame.json", &design_inserting(bracket));
-    put("teams/alpha/priv/secret.json", &design_inserting(bracket));
+    put("teams/alpha/frame.solidcraft", &design_inserting(bracket));
+    put("teams/alpha/priv/secret.solidcraft", &design_inserting(bracket));
 
     // Used in: cat sees the frame and only counts the private design; ann sees both.
     let cat = call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     let used: Vec<&str> = cat["used_in"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
-    assert_eq!((used, cat["used_in_hidden"].clone()), (vec!["teams/alpha/frame.json"], json!(1)), "{cat}");
+    assert_eq!((used, cat["used_in_hidden"].clone()), (vec!["teams/alpha/frame.solidcraft"], json!(1)), "{cat}");
     assert!(!cat.to_string().contains("secret"), "{cat}");
     assert_eq!(cat["used_in"][0]["can"]["view"], json!(true), "a linked design comes with what may be done with it");
     let ann = call(a, "ann", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     assert_eq!((ann["used_in"].as_array().unwrap().len(), ann["used_in_hidden"].clone()), (2, json!(0)), "{ann}");
-    let frame = call(a, "cat", "GET", "/api/v1/item/teams/alpha/frame.json", Value::Null).json();
+    let frame = call(a, "cat", "GET", "/api/v1/item/teams/alpha/frame.solidcraft", Value::Null).json();
     assert_eq!(frame["uses"][0]["path"], json!(bracket), "{frame}");
 
     // Opened by: ann opens it; cat sees her in the details and the listing, ann doesn't see herself.
@@ -652,16 +652,16 @@ fn the_hub_sees_who_has_a_file_open_and_which_designs_use_it() {
     let mine = call(a, "ann", "POST", "/api/v1/presence", json!({"path": bracket, "open": true})).json();
     assert_eq!(mine["opened_by"], json!([]), "a heartbeat keeps ann's own entry out of her answer");
     // Someone who can't see the file can't say they have it open, or learn it's there.
-    let zed = call(a, "zed", "POST", "/api/v1/presence", json!({"path": "teams/alpha/priv/secret.json", "open": true}));
+    let zed = call(a, "zed", "POST", "/api/v1/presence", json!({"path": "teams/alpha/priv/secret.solidcraft", "open": true}));
     assert_eq!(zed.status, 404);
-    let cat_secret = call(a, "cat", "POST", "/api/v1/presence", json!({"path": "teams/alpha/priv/secret.json", "open": true}));
+    let cat_secret = call(a, "cat", "POST", "/api/v1/presence", json!({"path": "teams/alpha/priv/secret.solidcraft", "open": true}));
     assert_eq!(cat_secret.status, 404);
     ok(&call(a, "ann", "POST", "/api/v1/presence", json!({"path": bracket, "open": false})), "ann closes");
     let cat = call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     assert_eq!(cat["opened_by"], json!([]), "{cat}");
 
     // A save that drops the insert takes the frame out of Used in.
-    put("teams/alpha/frame.json", &part.doc.to_json_checked().unwrap());
+    put("teams/alpha/frame.solidcraft", &part.doc.to_json_checked().unwrap());
     let cat = call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     assert_eq!((cat["used_in"].clone(), cat["used_in_hidden"].clone()), (json!([]), json!(1)), "{cat}");
 }
