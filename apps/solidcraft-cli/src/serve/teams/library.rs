@@ -109,7 +109,20 @@ impl Teams {
                 sources.push(json!({"location": format!("path:{path}"), "kind": "team", "name": t.name, "team": tid, "guest": true, "role": null, "projects": []}));
             }
         }
+        // Folders an admin granted outside any team: each its own source, with the access it gives.
+        let mut grants: BTreeMap<String, bool> = BTreeMap::new();
+        let named = |w: &String| w == "*" || *w == c.id || w.strip_prefix("group:").is_some_and(|g| d.in_group(&c.id, g, &c.groups));
+        for g in d.grants.iter().filter(|g| g.who.iter().any(named)) {
+            let path = g.path.trim_matches('/');
+            if !path.is_empty() && path != c.reach.home && super::directory::Directory::team_of(path).is_none() && sees(&c.reach, path) {
+                *grants.entry(path.to_string()).or_default() |= g.can == super::super::access::Can::Write;
+            }
+        }
         drop(d);
+        for (path, write) in grants {
+            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            sources.push(json!({"location": format!("path:{path}"), "kind": "grant", "name": name, "can": if write { "write" } else { "read" }}));
+        }
         if !c.reach.home.is_empty() {
             sources.push(json!({"location": format!("path:{}", c.reach.home), "kind": "home", "name": null}));
         }

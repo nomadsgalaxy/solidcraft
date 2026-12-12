@@ -835,6 +835,7 @@ are.
    {"location": "path:teams/fixtures", "kind": "team", "name": "Fixtures", "team": "fixtures",
     "guest": false, "role": "worker",
     "projects": [{"location": "path:teams/fixtures/jig-2027", "name": "Jig 2027", "private": false}]},
+   {"location": "path:library/standard", "kind": "grant", "name": "standard", "can": "read"},
    {"location": "path:users/alice", "kind": "home", "name": null},
    {"location": "recent", "kind": "recent", "name": null},
    {"location": "shared", "kind": "shared", "name": null}],
@@ -844,6 +845,10 @@ are.
 - Teams are the ones `GET /teams` lists, in name order. `projects` lists only those the caller can
   open (a private project they're not on is left out). A guest's team has `guest: true` and its
   `location` is their project's, with `projects` empty.
+- Grants are the folders `access.toml` or `PUT /admin/grants` give the caller outside any team,
+  one source each, in path order. `name` is the folder's name and `can` is `read` or `write` (the
+  most any of the caller's grants gives that folder). A page of a read grant has `save: false`.
+  A revoked grant drops off the next call.
 - `name: null` means "the client names it" (Home, Recent, Shared with me), in its own language.
 - `unread` is the same count as `GET /attention`.
 

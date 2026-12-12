@@ -226,7 +226,7 @@ fn form(endpoint: &str, fields: &[(&str, &str)]) -> Result<serde_json::Value, St
         .post(endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .send(body.as_bytes())
-        .map_err(|_| solidcraft_ui_egui::tr!("library.signin_unreachable"))?;
+        .map_err(|e| request_failed(endpoint, &e, solidcraft_ui_egui::tr!("library.signin_unreachable")))?;
     read_json(response)
 }
 fn revoke(origin: &str, token: &str) -> bool {
@@ -272,12 +272,26 @@ fn credential(origin: String, value: serde_json::Value) -> Result<Credential, St
         expires: Instant::now() + Duration::from_secs(token.expires_in.saturating_sub(30)),
     })
 }
+/// The message for a request that never got an answer: a certificate this computer doesn't trust
+/// says so and names the server, since "unreachable" or "unsupported" would hide what to fix.
+fn request_failed(origin: &str, error: &ureq::Error, otherwise: &str) -> String {
+    let tls = match error {
+        ureq::Error::Rustls(e) => Some(e),
+        ureq::Error::Io(e) => e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        _ => None,
+    };
+    if !matches!(tls, Some(rustls::Error::InvalidCertificate(_))) {
+        return otherwise.to_owned();
+    }
+    let host = Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| origin.to_owned());
+    solidcraft_ui_egui::tr!("library.certificate_untrusted", host = &host)
+}
 fn discover(origin: &str) -> Result<(), String> {
     let value = read_json(
         agent()
             .get(format!("{origin}/.well-known/oauth-authorization-server"))
             .call()
-            .map_err(|_| solidcraft_ui_egui::tr!("library.native_signin_unsupported"))?,
+            .map_err(|e| request_failed(origin, &e, solidcraft_ui_egui::tr!("library.native_signin_unsupported")))?,
     )?;
     if value["issuer"].as_str() != Some(origin) || value["client_id"] != "solidcraft-native" {
         return Err(solidcraft_ui_egui::tr!("library.native_signin_unsupported").into());
@@ -1518,6 +1532,40 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].device, "new-device");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn an_untrusted_certificate_is_named_instead_of_unsupported_sign_in() {
+        // A self-signed certificate for 127.0.0.1 made for this test only (no PEM armour, so it
+        // isn't mistaken for a leaked key). Nothing trusts it, as with a company's own root.
+        const CERT: &str = "MIIBeTCCASCgAwIBAgIURzBIiaRl6iE8VBBVk/ONxe9uFNQwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxMjA1MzcxNFoYDzIxMjYxMTE4MDUzNzE0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASCADYbz83vltsFf4v46WfYJ6KBo+IiI9eT8x56okX/zN/u3ruTULvh7NZLNI2wjeO+IiXk8vQ027UnS8Kc2vj6o04wTDAdBgNVHQ4EFgQUyJLgRS9anuwpvDcqPQaDr1mfSKAwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARhwR/AAABgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDRwAwRAIgXPH14lBqwpT3Zy2SEJGtiBsQ+PxvK9+N0rFzQnv1kcACIAuY8180kpsge6C2X0IbPfTUPMtPteqN74yFuONeA6u3";
+        const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgh5Izg5Nsc9nG0oRh95T0dadv1eoZsUa/qTBL110OK96hRANCAASCADYbz83vltsFf4v46WfYJ6KBo+IiI9eT8x56okX/zN/u3ruTULvh7NZLNI2wjeO+IiXk8vQ027UnS8Kc2vj6";
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(b64(CERT))],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(b64(KEY))),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            // The handshake ends when the app refuses the certificate.
+            let _ = tls.complete_io(&mut tcp);
+        });
+        let message = discover(&origin).unwrap_err();
+        server.join().unwrap();
+        assert!(message.contains("127.0.0.1") && message.contains("certificate"), "{message}");
+        assert!(!message.contains("does not support"), "{message}");
+        // Any other failure keeps its own message.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("https://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(discover(&origin).unwrap_err(), solidcraft_ui_egui::tr!("library.native_signin_unsupported"));
     }
     #[test]
     fn a_read_retries_a_token_rotated_while_the_request_was_in_flight() {

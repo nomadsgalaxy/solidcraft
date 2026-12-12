@@ -522,6 +522,51 @@ fn the_library_lists_only_what_the_caller_reaches() {
 }
 
 #[test]
+fn granted_folders_are_sources_with_the_access_they_give() {
+    let dir = TempDir::new("grants");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+    for file in ["standard/bolt.sc", "rnd/rig.sc"] {
+        ok(&call(a, "boss", "PUT", &format!("/api/v1/files/{file}"), json!(file)), file);
+    }
+    let grants = json!({"grants": [
+        {"path": "standard", "who": ["ann"], "can": "read"},
+        {"path": "rnd", "who": ["gus"], "can": "write"},
+        {"path": "teams/alpha", "who": ["gus"], "can": "read"},
+    ]});
+    ok(&call(a, "boss", "PUT", "/api/v1/admin/grants", grants), "grants");
+    let grant_sources = |user: &str| -> Vec<Value> {
+        let v = call(a, user, "GET", "/api/v1/library", Value::Null).json();
+        v["sources"].as_array().unwrap().iter().filter(|s| s["kind"] == "grant").cloned().collect()
+    };
+
+    // A read grant: listed with its access, opens, never saves.
+    assert_eq!(grant_sources("ann"), [json!({"location": "path:standard", "kind": "grant", "name": "standard", "can": "read"})]);
+    let page = call(a, "ann", "GET", "/api/v1/library?location=path:standard", Value::Null).json();
+    assert_eq!((page["can"]["save"].clone(), page["entries"][0]["name"].clone()), (json!(false), json!("bolt.sc")), "{page}");
+    assert_eq!(call(a, "ann", "GET", "/api/v1/files/standard/bolt.sc", Value::Null).status, 200);
+    assert_eq!(call(a, "ann", "PUT", "/api/v1/files/standard/bolt.sc", json!("changed")).status, 403);
+    assert_eq!(call(a, "ann", "PUT", "/api/v1/files/standard/new.sc", json!("new")).status, 403);
+
+    // A write grant saves; a grant inside a team stays the team's, not a source of its own.
+    assert_eq!(grant_sources("gus"), [json!({"location": "path:rnd", "kind": "grant", "name": "rnd", "can": "write"})]);
+    let page = call(a, "gus", "GET", "/api/v1/library?location=path:rnd", Value::Null).json();
+    assert_eq!(page["can"]["save"], json!(true), "{page}");
+    ok(&call(a, "gus", "PUT", "/api/v1/files/rnd/rig.sc", json!("saved")), "gus saves");
+    ok(&call(a, "gus", "PUT", "/api/v1/files/rnd/new.sc", json!("new")), "gus saves a new file");
+
+    // No grants: no grant sources.
+    assert!(grant_sources("zed").is_empty());
+
+    // A revoked grant disappears, and its folder with it.
+    ok(&call(a, "boss", "PUT", "/api/v1/admin/grants", json!({"grants": [{"path": "rnd", "who": ["gus"], "can": "write"}]})), "revoke");
+    assert!(grant_sources("ann").is_empty());
+    assert_eq!(call(a, "ann", "GET", "/api/v1/library?location=path:standard", Value::Null).status, 404);
+    assert_eq!(grant_sources("gus").len(), 1);
+}
+
+#[test]
 fn a_call_for_another_account_changes_nothing() {
     let dir = TempDir::new("subject");
     let s = start(&dir.0);

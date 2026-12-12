@@ -124,14 +124,18 @@ pub fn install_sources(app: &mut SolveApp, origin: &str, sources: provider::Sour
                 app.teams.project_names.insert((origin.to_owned(), account.clone(), project.location), name);
             }
         }
-        let label = source.name.unwrap_or_else(|| {
-            match source.kind.as_str() {
-                "recent" => tr!("teams.recent"),
-                "shared" => tr!("library.shared_with_me"),
-                _ => tr!("ui.home"),
-            }
-            .to_owned()
-        });
+        let label = match (source.kind.as_str(), &source.name) {
+            ("grant", Some(name)) if source.can.as_deref() == Some("write") => tr!("library.grant_write", name = name),
+            ("grant", Some(name)) => tr!("library.grant_read", name = name),
+            _ => source.name.unwrap_or_else(|| {
+                match source.kind.as_str() {
+                    "recent" => tr!("teams.recent"),
+                    "shared" => tr!("library.shared_with_me"),
+                    _ => tr!("ui.home"),
+                }
+                .to_owned()
+            }),
+        };
         let id = provider::SourceId(format!("{origin}|{}|{}", account.0, source.location.0));
         if source.kind == "team" {
             app.teams.team_sources.insert(id.clone());
@@ -370,7 +374,8 @@ pub fn accounts_window(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         if let Some(status) = &app.teams.account_status {
-            ui.label(status);
+            // Wrapped: a sign-in error ends with what to do, which a cut-off line would hide.
+            ui.add(egui::Label::new(status).wrap());
         }
         ui.horizontal_wrapped(|ui| {
             if ui_kit::button(ui, tr!("library.open_browser"), ui_kit::Button::Enabled(app.teams.authorization_url.is_some())).clicked() {

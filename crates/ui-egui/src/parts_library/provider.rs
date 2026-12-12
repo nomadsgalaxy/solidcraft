@@ -458,6 +458,9 @@ pub struct SourceLocation {
     pub location: LocationId,
     pub kind: String,
     pub name: Option<String>,
+    /// A grant's access: `read` or `write`.
+    #[serde(default)]
+    pub can: Option<String>,
     #[serde(default)]
     pub projects: Vec<ProjectLocation>,
 }

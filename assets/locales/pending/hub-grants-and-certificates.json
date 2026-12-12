@@ -1,0 +1,45 @@
+{
+  "en": {
+    "library.certificate_untrusted": "This computer doesn't trust the certificate of {host}. Install your organization's root certificate on this computer, then sign in again.",
+    "library.grant_read": "{name} · Read only",
+    "library.grant_write": "{name} · Can edit"
+  },
+  "en-GB": {
+    "library.certificate_untrusted": "This computer doesn't trust the certificate of {host}. Install your organisation's root certificate on this computer, then sign in again."
+  },
+  "ar": {
+    "library.certificate_untrusted": "هذا الحاسوب لا يثق بشهادة {host}. ثبّت شهادة الجذر الخاصة بمؤسستك على هذا الحاسوب، ثم سجّل الدخول مرة أخرى.",
+    "library.grant_read": "{name} · للقراءة فقط",
+    "library.grant_write": "{name} · يمكن التعديل"
+  },
+  "de": {
+    "library.certificate_untrusted": "Dieser Computer vertraut dem Zertifikat von {host} nicht. Installieren Sie das Stammzertifikat Ihrer Organisation auf diesem Computer und melden Sie sich dann erneut an.",
+    "library.grant_read": "{name} · Nur lesen",
+    "library.grant_write": "{name} · Bearbeiten"
+  },
+  "he": {
+    "library.certificate_untrusted": "מחשב זה אינו סומך על האישור של {host}. התקינו במחשב זה את אישור הבסיס של הארגון שלכם, ואז היכנסו שוב.",
+    "library.grant_read": "{name} · קריאה בלבד",
+    "library.grant_write": "{name} · עריכה"
+  },
+  "ja": {
+    "library.certificate_untrusted": "このコンピューターは {host} の証明書を信頼していません。組織のルート証明書をこのコンピューターにインストールしてから、もう一度サインインしてください。",
+    "library.grant_read": "{name} · 読み取り専用",
+    "library.grant_write": "{name} · 編集可能"
+  },
+  "ko": {
+    "library.certificate_untrusted": "이 컴퓨터는 {host}의 인증서를 신뢰하지 않습니다. 이 컴퓨터에 조직의 루트 인증서를 설치한 다음 다시 로그인하세요.",
+    "library.grant_read": "{name} · 읽기 전용",
+    "library.grant_write": "{name} · 편집 가능"
+  },
+  "vi": {
+    "library.certificate_untrusted": "Máy tính này không tin cậy chứng chỉ của {host}. Hãy cài đặt chứng chỉ gốc của tổ chức bạn trên máy tính này, rồi đăng nhập lại.",
+    "library.grant_read": "{name} · Chỉ đọc",
+    "library.grant_write": "{name} · Có thể chỉnh sửa"
+  },
+  "zh": {
+    "library.certificate_untrusted": "此计算机不信任 {host} 的证书。请在此计算机上安装贵组织的根证书，然后重新登录。",
+    "library.grant_read": "{name} · 只读",
+    "library.grant_write": "{name} · 可编辑"
+  }
+}

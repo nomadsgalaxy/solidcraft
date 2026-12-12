@@ -816,6 +816,91 @@ mod tests {
         assert_eq!(app.teams.provider.location.as_ref().unwrap().0, "path:teams/example/fixture");
     }
     #[test]
+    fn granted_folders_are_roots_that_say_their_access_and_keep_read_only() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        let sources = json!({"account":{"id":"member","name":null},"unread":0,"sources":[
+            {"kind":"team","name":"Example team","location":"path:teams/example","projects":[]},
+            {"kind":"grant","name":"standard","can":"read","location":"path:standard"},
+            {"kind":"grant","name":"rnd","can":"write","location":"path:rnd"},
+            {"kind":"home","name":null,"location":"path:users/member"},
+            {"kind":"recent","name":null,"location":"recent"},
+            {"kind":"shared","name":null,"location":"shared"}]});
+        super::super::install_sources(&mut app, "https://cad.example.org", serde_json::from_value(sources).unwrap());
+        let mut adapter = Adapter::default();
+        adapter.tick(&mut app, &ctx);
+        let roots: Vec<String> = app.hub.hubs[0].nodes.iter().filter(|node| node.parent.is_none()).map(|node| node.name.clone()).collect();
+        for name in ["Example team", "standard · Read only", "rnd · Can edit"] {
+            assert!(roots.iter().any(|root| root == name), "{name} in {roots:?}");
+        }
+        // A read grant browses like a team folder; its page says no saving, so nothing offers it.
+        let hub = app.hub.hubs[0].id.clone();
+        let standard = app.hub.hubs[0].nodes.iter().find(|node| node.name.starts_with("standard")).unwrap().id;
+        app.hub.folder = Some(standard);
+        adapter.browse(&mut app, &hub, Some(standard));
+        let request = app.teams.provider.drain().into_iter().find(|request| matches!(request.intent, Intent::List { .. })).unwrap();
+        let listing = serde_json::from_value(json!({"location":{"location":"path:standard","name":"standard"},"ancestors":[],
+            "can":{"list":true,"save":false,"create_folder":false},"next_cursor":null,"revision":"one",
+            "entries":[{"id":"standard/Bolt.sc","path":"standard/Bolt.sc","name":"Bolt.sc","kind":"file","can":{"view":true,"download":true,"edit":false,"move":false,"delete":false}}]}))
+        .unwrap();
+        super::super::accept_response(&mut app, &ctx, provider::Response { ticket: request.ticket, result: Ok(provider::Payload::Listing(listing)) });
+        adapter.tick(&mut app, &ctx);
+        let bolt = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Bolt.sc").unwrap();
+        assert!(bolt.abilities.open && bolt.abilities.insert);
+        assert!(!bolt.abilities.edit && !bolt.abilities.rename && !bolt.abilities.delete);
+        assert!(!app.hub.can_create_folder);
+        app.home.open = false;
+        app.preferences.library_open = false;
+        app.hub.open = true;
+        app.hub.folder = None;
+        capture(&mut app, "hub-grants");
+    }
+    #[test]
+    fn an_untrusted_certificate_reads_as_one_in_account_settings() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let message = tr!("library.certificate_untrusted", host = "cad.example.org");
+        assert!(message.contains("cad.example.org") && message.contains("root certificate"), "{message}");
+        app.home.open = false;
+        app.teams.accounts_open = true;
+        app.teams.server_url = "https://cad.example.org".into();
+        app.teams.account_status = Some(message);
+        capture(&mut app, "hub-certificate-error");
+    }
+    /// With `SOLIDCRAFT_HUB_CAPTURE_DIR` set, the window in light and dark as `<name>-<theme>.png`.
+    fn capture(app: &mut SolveApp, name: &str) {
+        use crate::ui_kit::{test_raster, test_textures_update};
+        let Ok(directory) = std::env::var("SOLIDCRAFT_HUB_CAPTURE_DIR") else { return };
+        let previous = solidcraft_theme::is_dark();
+        for dark in [false, true] {
+            solidcraft_theme::set_dark(dark);
+            app.preferences.theme = if dark { "dark" } else { "light" }.into();
+            app.ui.dark = dark;
+            let ctx = crate::fonts::test_context();
+            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            let (mut textures, mut image) = (HashMap::new(), None);
+            for frame in 0..20 {
+                let mut output =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    });
+                test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 19 {
+                    image = Some(test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                }
+            }
+            std::fs::create_dir_all(&directory).unwrap();
+            image.unwrap().save(std::path::Path::new(&directory).join(format!("{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+        solidcraft_theme::set_dark(previous);
+    }
+    #[test]
     fn insertion_intents_never_follow_a_later_tab_switch() {
         let (mut app, mut adapter, ctx) = fixture();
         let hub = app.hub.hubs[0].id.clone();
