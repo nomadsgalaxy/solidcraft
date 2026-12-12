@@ -475,6 +475,34 @@ impl Teams {
 
     // ---------------------------------------------------------------- members
 
+    /// `GET /access?path=&user=`: someone's effective access at a path, with where each part comes
+    /// from (docs/design/permissions.md). Anyone may ask about themselves; asking about someone else
+    /// takes admin, auditor, or `members.manage` or `projects.manage` effective at the path.
+    pub(super) fn access_get(&self, c: &Caller, args: &Value) -> Result<Value, HttpError> {
+        let path = need(args, "path")?.trim_matches('/');
+        super::super::files::check_folder(path).map_err(|e| bad(e.message))?;
+        let d = self.dir.lock().map_err(|_| broken())?;
+        let user = arg(args, "user").unwrap_or(c.id.as_str());
+        let groups = if user == c.id {
+            c.groups.clone()
+        } else {
+            let r = self.roles(&d, c);
+            let here = d.abilities_at(path, &c.id, &c.groups);
+            let manages = r.contains(&GlobalRole::Admin)
+                || r.contains(&GlobalRole::Auditor)
+                || here.contains(&Ability::MembersManage)
+                || here.contains(&Ability::ProjectsManage);
+            if !manages {
+                return Err(forbidden("seeing someone else's access here takes members.manage or projects.manage"));
+            }
+            if !d.users.contains_key(user) {
+                return Err(missing("user", user));
+            }
+            d.groups_of(user, now())
+        };
+        serde_json::to_value(d.access(path, user, &groups, now())).map_err(|_| broken())
+    }
+
     pub(super) fn members_effective(&self, c: &Caller, args: &Value) -> Result<Value, HttpError> {
         let tid = need(args, "team")?;
         let project = arg(args, "project");

@@ -31,6 +31,7 @@ const ABILITIES: &[&str] = &[
     "comments.write",
     "comments.manage",
     "links.create",
+    "reservations.break",
 ];
 
 #[derive(Clone, Debug, PartialEq)]

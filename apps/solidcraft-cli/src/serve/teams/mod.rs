@@ -13,6 +13,7 @@ pub mod directory;
 mod library;
 pub mod links;
 mod public;
+pub mod resolve;
 pub mod trash;
 
 use std::collections::BTreeMap;
@@ -118,8 +119,10 @@ fn line(action: &str, target: &str) -> Map<String, Value> {
 enum Gate {
     /// Anyone signed in; what they get is narrowed by their reach inside.
     Any,
-    /// An ability in the team (or project) the call names.
+    /// An ability in the team the call names (sharing and team settings stay team-level).
     Team(Ability),
+    /// An ability effective at the item the call names (docs/design/permissions.md, gap 3).
+    Path(Ability),
     /// A global role (admin, user-manager or auditor), checked inside.
     Global,
 }
@@ -137,6 +140,7 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("members.set", Gate::Team(Ability::MembersManage), true),
     ("members.remove", Gate::Team(Ability::MembersManage), true),
     ("members.effective", Gate::Any, false),
+    ("access", Gate::Any, false),
     ("projects.create", Gate::Team(Ability::ProjectsManage), false),
     ("projects.update", Gate::Team(Ability::ProjectsManage), true),
     ("shares.list", Gate::Any, false),
@@ -155,19 +159,19 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("notifications", Gate::Any, false),
     ("notifications.read", Gate::Any, false),
     ("comments.list", Gate::Any, false),
-    ("comments.add", Gate::Team(Ability::CommentsWrite), false),
-    ("comments.update", Gate::Team(Ability::CommentsWrite), false),
-    ("comments.resolve", Gate::Team(Ability::CommentsWrite), false),
-    ("comments.delete", Gate::Team(Ability::CommentsWrite), false),
+    ("comments.add", Gate::Path(Ability::CommentsWrite), false),
+    ("comments.update", Gate::Path(Ability::CommentsWrite), false),
+    ("comments.resolve", Gate::Path(Ability::CommentsWrite), false),
+    ("comments.delete", Gate::Path(Ability::CommentsWrite), false),
     ("files.move", Gate::Team(Ability::FilesWrite), false),
     ("folder.delete", Gate::Team(Ability::FilesWrite), false),
     ("trash.list", Gate::Any, false),
     ("trash.restore", Gate::Team(Ability::FilesWrite), false),
-    ("trash.purge", Gate::Team(Ability::TrashPurge), false),
+    ("trash.purge", Gate::Path(Ability::TrashPurge), false),
     ("preview", Gate::Any, false),
     ("item", Gate::Any, false),
     ("owners.get", Gate::Any, false),
-    ("owners.set", Gate::Team(Ability::OwnerTransfer), true),
+    ("owners.set", Gate::Path(Ability::OwnerTransfer), true),
     ("users.list", Gate::Global, true),
     ("users.get", Gate::Global, true),
     ("users.create", Gate::Global, true),
@@ -389,6 +393,11 @@ impl Teams {
         self.is_admin(d, c) || d.abilities(tid, &c.id, &c.groups).contains(&a)
     }
 
+    /// [`Teams::can`] at one item: what counts is the ability effective at `path`.
+    fn can_at(&self, d: &Directory, c: &Caller, path: &str, a: Ability) -> bool {
+        self.is_admin(d, c) || d.abilities_at(path, &c.id, &c.groups).contains(&a)
+    }
+
     /// Team `tid` when `c` may see it; a hidden team is as missing as one that doesn't exist.
     fn visible<'d>(&self, d: &'d Directory, c: &Caller, tid: &str) -> Result<&'d directory::Team, HttpError> {
         let r = self.roles(d, c);
@@ -449,6 +458,7 @@ impl Teams {
             "members.set" => ok(self.member_set(c, args, if_match)?),
             "members.remove" => ok(self.member_remove(c, args, if_match)?),
             "members.effective" => ok(self.members_effective(c, args)?),
+            "access" => ok(self.access_get(c, args)?),
             "links.list" => ok(self.links_list(c, args)?),
             "links.create" => Ok((201, self.links_create(env, c, args)?)),
             "links.approve" | "links.deny" => ok(self.links_decide(c, op, args)?),
@@ -1141,7 +1151,7 @@ impl Teams {
     /// Whether `c` may act on trash item `m`: restore (its deleter, or a purger in its team) or purge.
     fn trash_allowed(&self, d: &Directory, c: &Caller, m: &trash::Meta, purge: bool) -> bool {
         self.is_admin(d, c)
-            || m.team.as_deref().is_some_and(|t| d.abilities(t, &c.id, &c.groups).contains(&Ability::TrashPurge))
+            || (m.team.is_some() && d.abilities_at(&m.path, &c.id, &c.groups).contains(&Ability::TrashPurge))
             || (!purge && m.by == c.id)
     }
 
@@ -1236,7 +1246,7 @@ impl Teams {
                 "share_read": may_share(Ability::ShareRead),
                 "share_write": may_share(Ability::ShareWrite),
                 "share_needs_approval": needs_approval,
-                "transfer_owner": team.is_some() && (admin || abilities.contains(&Ability::OwnerTransfer)),
+                "transfer_owner": team.is_some() && (admin || here.contains(&Ability::OwnerTransfer)),
                 "link_view": linkable && may_share(Ability::ShareView),
                 "link_download": linkable && may_share(Ability::ShareRead),
                 "comment": comment,
@@ -1263,7 +1273,7 @@ impl Teams {
         {
             let d = self.dir.lock().map_err(|_| broken())?;
             self.visible(&d, c, &tid)?;
-            if !self.can(&d, c, &tid, Ability::OwnerTransfer) {
+            if !self.can_at(&d, c, &path, Ability::OwnerTransfer) {
                 return Err(forbidden("transferring ownership needs owner.transfer"));
             }
             if !d.users.get(user).is_some_and(|u| u.state == UserState::Active) {
@@ -1807,6 +1817,7 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
     let op = match (method, parts.as_slice()) {
         ("GET", ["me"]) => "me",
         ("GET", ["abilities"]) => "abilities",
+        ("GET", ["access"]) => "access",
         ("GET", ["teams"]) => "teams.list",
         ("POST", ["teams"]) => "teams.create",
         (m, ["teams", t]) => {
@@ -2047,6 +2058,7 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("users_delete", "users.delete", "Delete a disabled user {id, home: transfer:<id>|archive|trash}."),
     ("audit_query", "audit.query", "Read the audit log {actor?, target?, action?, team?, since?, limit?}."),
     ("teams_members_effective", "members.effective", "Each person's role in a team and where it comes from {team, project?}."),
+    ("access", "access", "Someone's effective access at a path and where each part comes from {path, user?}."),
     ("comments_list", "comments.list", "A file's comments {path}."),
     ("comments_add", "comments.add", "Comment on a file {path, text, pin?: {point, normal?, view?}, parent?}."),
     ("comments_update", "comments.update", "Edit a comment's text {path, id, text}."),
@@ -2141,7 +2153,7 @@ mod tests {
             .iter()
             .filter(|(_, g, _)| match g {
                 Gate::Any => true,
-                Gate::Team(a) => viewer.contains(a),
+                Gate::Team(a) | Gate::Path(a) => viewer.contains(a),
                 Gate::Global => false,
             })
             .map(|o| o.0)
@@ -2154,6 +2166,7 @@ mod tests {
                 "teams.list",
                 "teams.get",
                 "members.effective",
+                "access",
                 "shares.list",
                 "shares.pending",
                 "links.list",

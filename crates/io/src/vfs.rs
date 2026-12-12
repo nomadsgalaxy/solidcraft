@@ -745,14 +745,22 @@ impl PathScope {
 
     /// Whether the resolved path `p` lies inside a folder only read, hidden entries never.
     fn read_only_contains(&self, p: &std::path::Path) -> bool {
-        self.read_only.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !rel.components().any(|c| hidden(c.as_os_str()))))
+        self.read_only.iter().any(|r| !self.cut_off(r, p) && p.strip_prefix(r).is_ok_and(|rel| !rel.components().any(|c| hidden(c.as_os_str()))))
     }
 
     /// Whether the resolved path `p` lies inside one of the folders.
     fn contains(&self, p: &std::path::Path) -> bool {
         let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
-        let inside_design = || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(visible));
-        self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()
+        let inside_design = || self.design_roots.iter().any(|r| !self.cut_off(r, p) && p.strip_prefix(r).is_ok_and(visible));
+        self.roots.iter().any(|r| !self.cut_off(r, p) && p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel)))
+            || inside_design()
+    }
+
+    /// Whether a denied folder lies between folder `r` and the path `p` inside it: then `r` doesn't
+    /// count for `p`, and only folders at or inside the denied one do (a read share inside a
+    /// private project gives read there, never the team folder's write).
+    fn cut_off(&self, r: &std::path::Path, p: &std::path::Path) -> bool {
+        self.denied.iter().any(|d| d != r && d.starts_with(r) && p.starts_with(d))
     }
 
     /// The "folder does not exist" error for a path whose folder is missing, but only when the
@@ -1774,6 +1782,13 @@ mod tests {
         // A member of the private folder gets it back.
         let member = super::PathScope::new([team.clone(), secret.clone()]).with_denied([secret.clone()]);
         assert!(member.check_new(&s(secret.join("a.sc"))).is_ok());
+        // A folder only read inside it gives back read, never the outer folder's write.
+        std::fs::write(secret.join("inner/a.sc"), b"part").unwrap();
+        let shared = super::PathScope::new([team.clone()]).with_read_only([secret.join("inner")]).with_denied([secret.clone()]);
+        assert!(shared.check_read(&s(secret.join("inner/a.sc"))).is_ok());
+        assert!(shared.check_new(&s(secret.join("inner/a.sc"))).is_err(), "the team folder's write stops at the denied folder");
+        assert!(shared.check_new(&s(secret.join("b.sc"))).is_err());
+        assert!(shared.check_new(&s(team.join("b.sc"))).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 
