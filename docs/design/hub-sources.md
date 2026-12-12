@@ -600,7 +600,7 @@ What upstream would need to agree on before any of this goes there:
    following new versions (only as "latest", pinned versions need the link format to carry a
    version), merge (no, waits for #626), fork (a branch, later).
 
-None of this needs a comment on an upstream issue now. When Anthony wants to offer it, the natural
+None of this needs a comment on an upstream issue now. When the project owner wants to offer it, the natural
 places are #18151 (the Git hub idea) and #30104 (the panel).
 
 ## Open questions
