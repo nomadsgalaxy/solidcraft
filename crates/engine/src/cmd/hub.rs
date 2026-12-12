@@ -13,7 +13,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("hub.action", "Hub Action", crate::checked!("hub.action", run))
         .contract(&CONTRACT).output(output_schema_for::<Request>).icon("folder")
         .noundo().read_only().doc_only()
-        .params("action: toggle|view|choose|browse|search|refresh|more|open|insert|details|create_folder|rename|delete|notifications; hub?: opaque hub id; node?: item id; parent?: folder id; name?: new name; query?: text → validated Hub intent; no dialog"),
+        .params("action: toggle|view|choose|browse|search|refresh|more|open|insert|details|create_folder|rename|delete|notifications; hub?: opaque hub id; node?: item id; at?: [x,y,z] mm for insert; parent?: folder id; name?: new name; query?: text → validated Hub intent; no dialog"),
 ];
 fn run(_: &mut Session, value: &Value) -> Result<Value> {
     let request: Request = serde_json::from_value(value.clone()).map_err(|e| bad("hub.action", e.to_string()))?;
@@ -64,6 +64,11 @@ fn run(_: &mut Session, value: &Value) -> Result<Value> {
     if node.is_some_and(|id| !bounded(id, 4096)) {
         return Err(bad("hub.action", "invalid item identity"));
     }
+    if let Request::Insert { at: Some(at), .. } = &request
+        && !at.iter().all(|v| v.is_finite() && v.abs() <= 1.0e6)
+    {
+        return Err(bad("hub.action", "at must be three finite numbers within 1000 m of the origin"));
+    }
     serde_json::to_value(request).map_err(|e| bad("hub.action", e.to_string()))
 }
 fn connect(_: &mut Session, _: &Value) -> Result<Value> {
@@ -81,13 +86,19 @@ mod tests {
     #[test]
     fn headless_hub_actions_validate_without_changing_the_design() {
         let mut session = Session::default();
-        for value in [json!({"action":"open","hub":"example","node":"part"}), json!({"action":"toggle","visible":true})] {
+        for value in [
+            json!({"action":"open","hub":"example","node":"part"}),
+            json!({"action":"toggle","visible":true}),
+            json!({"action":"insert","hub":"example","node":"part","document":1,"at":[10,-5,0]}),
+        ] {
             assert!(run(&mut session, &value).is_ok());
         }
         for value in [
             json!({"action":"view","view":"unknown"}),
             json!({"action":"rename","hub":"example","node":"part","name":"../bad"}),
             json!({"action":"search","hub":"example","query":"x".repeat(257)}),
+            json!({"action":"insert","hub":"example","node":"part","at":[1.0e9,0,0]}),
+            json!({"action":"insert","hub":"example","node":"part","at":[0,0]}),
         ] {
             assert!(run(&mut session, &value).is_err());
         }

@@ -227,6 +227,31 @@ other backend will:
 
 Reviews (ask someone to accept a change) follow later on the same pattern.
 
+#### Presence and where used
+
+Two lighter pieces sit next to versions and reservations. Both are built on the `hub-insert` branch.
+
+- **Opened by.** The app tells the server which team files it has open (`POST /presence {path,
+  open}`) and says it again every 30 seconds while the file stays open. The server keeps this in
+  memory only and forgets anyone it hasn't heard from in 90 seconds, so a crashed app drops off on
+  its own. The listing row and `GET /item` carry `opened_by` (who, since when), and the open design's
+  window title says "Bracket (also open by Ann)". Nothing is locked: anyone can still open and save.
+  Reservations build on this later. A reservation is an "opened by" that also blocks someone else's
+  save, so Reserve can be offered from that same line.
+- **Used in and Uses.** Insert into assembly saves a reference with each linked component (backend,
+  server, team path, revision). The server reads those references from the designs it holds and
+  answers both directions in `GET /item`: `used_in` (designs that insert this file) and `uses`
+  (files this design inserts). The details card shows them in its Uses and Used in tabs, and opening
+  one opens that design. For now the server reads every design again after any file changes. That's
+  fine for a team's server, but once servers hold tens of thousands of designs it should keep the
+  index up to date one saved file at a time.
+- **Permissions.** Both go through the resolver (`resolve.rs`), never team membership alone. A
+  design is named when the viewer resolves to at least View at its path. A person is named when
+  both of them resolve to at least View at the folder of the team the file is in, so a guest on one
+  project, or someone with only a share, is counted rather than named (and sees others only as a
+  count too). Everything else is counted: "Used in 2 designs you can't see", "Open by someone you
+  can't see". Saying you have a file open needs View at the file, so a hidden file is still a 404.
+
 ### Git repository as a project
 
 #### What maps to what

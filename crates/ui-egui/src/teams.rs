@@ -39,7 +39,16 @@ pub struct TeamsState {
     pub error: Option<String>,
     thumbs: HashMap<String, Option<ui_kit::PreviewTextures>>,
     thumb_revisions: HashMap<String, Option<String>>,
+    /// Who else has each open team design open (by document), from the last heartbeat's answer.
+    pub presence: HashMap<u64, (Vec<provider::Opener>, usize)>,
+    /// The team designs this window said it has open, so it can say when they're closed.
+    presence_sent: HashMap<u64, provider::DocumentBinding>,
+    presence_pending: Vec<(u64, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
+    presence_at: f64,
 }
+
+/// Seconds between saying again that a team design is still open; the server forgets after 90.
+const PRESENCE_S: f64 = 30.0;
 #[derive(Clone, Debug)]
 pub enum AccountAction {
     Connect(String),
@@ -604,6 +613,7 @@ pub fn sign_out_origin(app: &mut SolveApp, origin: &str) {
 
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     attention(app, ctx);
+    presence(app, ctx);
     let mut hub = std::mem::take(&mut app.teams.hub);
     hub.tick(app, ctx);
     app.teams.hub = hub;
@@ -612,6 +622,85 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     {
         bind_document(app, source, item);
     }
+}
+
+/// Tell the server which team designs are open here (again every [`PRESENCE_S`]) and which were
+/// closed, and keep its answer: who else has each one open. No lock: anyone may still open and
+/// save it.
+fn presence(app: &mut SolveApp, ctx: &egui::Context) {
+    let mut pending = std::mem::take(&mut app.teams.presence_pending);
+    pending.retain_mut(|(uid, receiver)| match receiver.try_recv() {
+        Ok(Ok(value)) => {
+            if app.teams.presence_sent.contains_key(uid) {
+                let others = serde_json::from_value(value["opened_by"].clone()).unwrap_or_default();
+                let hidden = value["opened_by_hidden"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                app.teams.presence.insert(*uid, (others, hidden));
+            }
+            false
+        }
+        Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        Err(std::sync::mpsc::TryRecvError::Empty) => true,
+    });
+    app.teams.presence_pending = pending;
+    let Some(transport) = &app.services.team_http else { return };
+    let send = |binding: &provider::DocumentBinding, open: bool| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        transport(
+            crate::review_pins::server::Request {
+                origin: binding.origin.clone(),
+                account: binding.account.clone(),
+                method: "POST",
+                endpoint: "/presence".into(),
+                body: Some(json!({"path": binding.item.locator, "open": open})),
+            },
+            sender,
+        );
+        receiver
+    };
+    let open: HashMap<u64, provider::DocumentBinding> = app
+        .teams
+        .bindings
+        .iter()
+        .filter(|(uid, binding)| !binding.engine_path.is_empty() && crate::documents::tab_for_uid(app, **uid).is_some())
+        .map(|(uid, binding)| (*uid, binding.clone()))
+        .collect();
+    let closed: Vec<u64> = app.teams.presence_sent.keys().filter(|uid| !open.contains_key(uid)).copied().collect();
+    for uid in closed {
+        if let Some(binding) = app.teams.presence_sent.remove(&uid) {
+            drop(send(&binding, false));
+        }
+        app.teams.presence.remove(&uid);
+    }
+    let now = ctx.input(|i| i.time);
+    let due = now - app.teams.presence_at >= PRESENCE_S;
+    let mut asked = Vec::new();
+    for (uid, binding) in open {
+        if due || !app.teams.presence_sent.contains_key(&uid) {
+            asked.push((uid, send(&binding, true)));
+            app.teams.presence_sent.insert(uid, binding);
+        }
+    }
+    if due {
+        app.teams.presence_at = now;
+    }
+    app.teams.presence_pending.extend(asked);
+    if !app.teams.presence_sent.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(PRESENCE_S));
+    }
+}
+
+/// The window's title for the active design when others have it open too: "Bracket (also open by
+/// Ann)". `None` when nobody else does.
+pub(crate) fn title_with_presence(app: &SolveApp, design: &str) -> Option<String> {
+    let (others, hidden) = app.teams.presence.get(&app.session.uid)?;
+    let names: Vec<String> = others.iter().take(3).map(|o| o.name.clone().unwrap_or_else(|| o.id.clone())).collect();
+    let more = others.len().saturating_sub(names.len()) + hidden;
+    Some(match (names.is_empty(), more) {
+        (true, 0) => return None,
+        (true, n) => tr!("hub.title_opened_by_others", design = design, n = &n.to_string()),
+        (false, 0) => tr!("hub.title_opened_by", design = design, who = &names.join(", ")),
+        (false, n) => tr!("hub.title_opened_by", design = design, who = &format!("{} +{n}", names.join(", "))),
+    })
 }
 
 pub(crate) fn thumbnail(state: &mut TeamsState, item: &provider::Entry) -> Option<ui_kit::PreviewArt> {

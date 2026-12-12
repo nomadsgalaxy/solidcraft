@@ -122,14 +122,18 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
 }
 
 fn face(app: &mut SolveApp, hub: &HubState, _ctx: &egui::Context, node: &Node, _now: f64) -> Face {
-    let detail = if hub.query().is_some() {
+    let detail = if let Some(open) = opened_by(node) {
+        open
+    } else if hub.query().is_some() {
         node.location.clone()
     } else if node.is_folder() {
         node.count.map(|n| if n == 1 { tr!("hub.files_one").to_owned() } else { tr!("hub.files", n = &n.to_string()) }).unwrap_or_default()
     } else {
         [node.owner.clone(), node.modified.map(saved)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     };
-    let no_insert = if !node.abilities.insert {
+    let no_insert = if !matches!(node.kind, Kind::Design { .. }) {
+        Some(tr!("hub.insert_designs_only").to_owned())
+    } else if !node.abilities.insert {
         Some(tr!("hub.insert_unavailable").to_owned())
     } else if app.home.open || app.session.read_only {
         Some(tr!("hub.insert_needs_design").to_owned())
@@ -172,6 +176,25 @@ pub(super) fn kind_icon(node: &Node) -> &'static str {
     }
 }
 
+/// Who else has it open, in a line: the first by name and since when, how many more, and those
+/// this account may not see only counted. `None` when nobody else has it open.
+pub(super) fn opened_by(node: &Node) -> Option<String> {
+    let hidden = node.hidden.opened_by;
+    let Some(first) = node.opened_by.first() else {
+        return match hidden {
+            0 => None,
+            1 => Some(tr!("hub.opened_by_hidden_one").to_owned()),
+            n => Some(tr!("hub.opened_by_hidden", n = &n.to_string())),
+        };
+    };
+    let more = node.opened_by.len() - 1 + hidden;
+    Some(if more == 0 {
+        tr!("hub.opened_by", name = &first.name, when = &first.since.map(saved).unwrap_or_default())
+    } else {
+        tr!("hub.opened_by_more", name = &first.name, n = &more.to_string())
+    })
+}
+
 /// When a design was last saved; nothing for a folder.
 fn last_saved(node: &Node) -> String {
     node.modified.map(saved).unwrap_or_default()
@@ -194,10 +217,8 @@ fn menu_items(node: &Node, face: &Face) -> Vec<Item> {
     let rename = item("hub:menu_rename", tr!("hub.rename"), "rename").off_because((!node.abilities.rename).then(denied).flatten());
     let delete = item("hub:menu_delete", tr!("hub.delete"), "delete").off_because((!node.abilities.delete).then(denied).flatten());
     let mut items = vec![open];
-    if matches!(node.kind, Kind::Design { .. }) {
-        items.push(item("hub:menu_insert", tr!("hub.insert"), "import").off_because(face.no_insert.clone()));
-    }
     if !node.is_folder() {
+        items.push(item("hub:menu_insert", tr!("hub.insert_into_assembly"), "import").off_because(face.no_insert.clone()));
         items.push(item("hub:menu_details", tr!("hub.details"), "document_browser"));
     }
     items.extend([
@@ -214,7 +235,7 @@ fn picked(node: &Node, item: Option<Item>) -> Option<Act> {
     match item?.id.as_str() {
         "hub:menu_open" if node.is_folder() && node.abilities.open => Some(Act::Show(Some(node.id))),
         "hub:menu_open" if node.abilities.open => Some(Act::Open(node.id)),
-        "hub:menu_insert" if node.abilities.insert => Some(Act::Insert(node.id)),
+        "hub:menu_insert" if node.abilities.insert && matches!(node.kind, Kind::Design { .. }) => Some(Act::Insert(node.id)),
         "hub:menu_details" => Some(Act::Details(node.id)),
         "hub:menu_rename" if node.abilities.rename => Some(Act::Rename(node.id)),
         "hub:menu_delete" if node.abilities.delete => Some(Act::Delete(node.id)),
@@ -223,10 +244,14 @@ fn picked(node: &Node, item: Option<Item>) -> Option<Act> {
 }
 
 /// What a click on an item asks for: a folder shows what it holds, a design is selected and a
-/// double click opens it, as in the parts library. The right button has the item's menu.
+/// double click opens it, as in the parts library. The right button has the item's menu, and a
+/// design that can go into the open design can be dragged there.
 fn clicks(response: &Response, node: &Node, face: &Face) -> Option<Act> {
     if let Some(act) = picked(node, Menu::context_items(response, &menu_items(node, face))) {
         return Some(act);
+    }
+    if face.no_insert.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
+        return Some(Act::Drag(node.id));
     }
     if node.is_folder() {
         return (response.clicked() && node.abilities.open).then_some(Act::Show(Some(node.id)));
@@ -260,7 +285,7 @@ fn arrow(hub: &mut HubState, ui: &Ui, item: Rect, rect: Rect, node: &Node, now: 
 /// A row's response and its ground: lit under the pointer, in the accent when selected.
 fn ground(ui: &Ui, hub: &HubState, rect: Rect, node: &Node, selected: bool, rest: Color32) -> Response {
     let t = Tokens::get();
-    let response = ui.interact(rect, Id::unique(("sc_hub_row", hub.active, node.id)), Sense::click());
+    let response = ui.interact(rect, Id::unique(("sc_hub_row", hub.active, node.id)), Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, node.name.as_str()));
     if selected {
         ui.painter().rect(rect, t.radius_md, t.accent_soft, t.control_border_stroke(t.accent), StrokeKind::Inside);
@@ -377,7 +402,7 @@ fn compact_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &
     } else {
         crate::icons::paint_icon(ui.painter(), icon, kind_icon(node), 1.0);
     }
-    let detail = if node.is_folder() || hub.query().is_some() { face.detail.clone() } else { last_saved(node) };
+    let detail = if node.is_folder() || hub.query().is_some() { face.detail.clone() } else { opened_by(node).unwrap_or_else(|| last_saved(node)) };
     let font = FontId::proportional(t.font_small);
     let wide = ui.painter().layout_no_wrap(detail.clone(), font.clone(), t.text_dim).size().x.ceil() + 1.0;
     let mark = pos2(rect.right() - t.space_12, rect.center().y);
@@ -420,7 +445,7 @@ fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fac
     let mark = pos2(rect.right() - t.space_10, rect.center().y);
     let end = mark.x - t.space_10;
     let handle = format!("hub:{}", node.name);
-    let secondary = if folder { face.detail.clone() } else { last_saved(node) };
+    let secondary = if folder { face.detail.clone() } else { opened_by(node).unwrap_or_else(|| last_saved(node)) };
     let row = ui_kit::Row {
         depth,
         fold: folder.then(|| hub.unfolded.contains(&node.id)),
@@ -458,4 +483,82 @@ fn nothing_here(hub: &HubState, ui: &Ui) {
     let (icon, text) = if hub.query().is_some() { ("zoom", tr!("hub.no_match")) } else { ("folder", tr!("hub.empty")) };
     crate::icons::paint_ink(ui.painter(), Rect::from_center_size(at, Vec2::splat(40.0)), icon, t.text_dim.gamma_multiply(0.5));
     ui.painter().text(at + vec2(0.0, 34.0), Align2::CENTER_TOP, text, FontId::proportional(t.font_label), t.text_dim);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::provider::Abilities;
+    use super::*;
+
+    fn file(kind: Kind, insert: bool) -> Node {
+        let abilities = Abilities { open: true, insert, download: true, ..Default::default() };
+        Node {
+            key: "example-4".into(),
+            id: 4,
+            parent: None,
+            name: "Bracket.sc".into(),
+            kind,
+            abilities,
+            owner: None,
+            modified: None,
+            size: None,
+            location: String::new(),
+            count: None,
+            sync: None,
+            versions: vec![],
+            uses: vec![],
+            drawings: vec![],
+            used_in: vec![],
+            opened_by: vec![],
+            hidden: Default::default(),
+        }
+    }
+
+    /// The menu's Insert into assembly: enabled, or off with the reason it can't be used.
+    fn insert_item(app: &mut SolveApp, node: &Node) -> Item {
+        let face = face(app, &HubState::default(), &egui::Context::default(), node, 0.0);
+        menu_items(node, &face).into_iter().find(|item| item.id == "hub:menu_insert").unwrap()
+    }
+
+    #[test]
+    fn insert_into_assembly_says_why_it_is_off() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.home.open = false;
+        let design = file(Kind::Design { form: Form::Part }, true);
+        let item = insert_item(&mut app, &design);
+        assert!(item.enabled, "{:?}", item.tip);
+        assert_eq!(item.label, "Insert into assembly");
+        assert_eq!(picked(&design, Some(item)).map(|act| matches!(act, Act::Insert(4))), Some(true));
+        // Open still comes first, as the default.
+        assert_eq!(menu_items(&design, &face(&mut app, &HubState::default(), &egui::Context::default(), &design, 0.0))[0].id, "hub:menu_open");
+
+        let drawing = file(Kind::Drawing, false);
+        let item = insert_item(&mut app, &drawing);
+        assert!(!item.enabled && item.tip.as_deref() == Some(tr!("hub.insert_designs_only")));
+        assert!(picked(&drawing, Some(item)).is_none());
+
+        let not_allowed = file(Kind::Design { form: Form::Part }, false);
+        assert_eq!(insert_item(&mut app, &not_allowed).tip.as_deref(), Some(tr!("hub.insert_unavailable")));
+
+        app.home.open = true;
+        assert_eq!(insert_item(&mut app, &design).tip.as_deref(), Some(tr!("hub.insert_needs_design")));
+        app.home.open = false;
+        app.session.read_only = true;
+        assert_eq!(insert_item(&mut app, &design).tip.as_deref(), Some(tr!("hub.insert_needs_design")));
+
+        let mut open = file(Kind::Design { form: Form::Part }, true);
+        assert!(opened_by(&open).is_none());
+        open.hidden.opened_by = 1;
+        assert_eq!(opened_by(&open).as_deref(), Some(tr!("hub.opened_by_hidden_one")));
+        open.opened_by = vec![super::super::provider::Opener { name: "Ann".into(), since: Some(Saved::Timestamp(1_797_000_000_000)) }];
+        assert_eq!(opened_by(&open), Some(tr!("hub.opened_by_more", name = "Ann", n = "1")));
+        open.hidden.opened_by = 0;
+        assert_eq!(opened_by(&open), Some(tr!("hub.opened_by", name = "Ann", when = &saved(Saved::Timestamp(1_797_000_000_000)))));
+
+        let folder = file(Kind::Folder, false);
+        let face = face(&mut app, &HubState::default(), &egui::Context::default(), &folder, 0.0);
+        assert!(menu_items(&folder, &face).iter().all(|item| item.id != "hub:menu_insert"));
+    }
 }

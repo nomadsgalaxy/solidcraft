@@ -69,6 +69,34 @@ pub struct Entry {
     pub thumbnail: bool,
     #[serde(default)]
     pub can: Capabilities,
+    /// Who has it open and the designs it's linked with (empty where the server doesn't say).
+    #[serde(flatten, default)]
+    pub links: Links,
+}
+/// Who else has an item open, as far as the caller may see them, and how many more there are.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Links {
+    #[serde(default)]
+    pub opened_by: Vec<Opener>,
+    #[serde(default)]
+    pub opened_by_hidden: usize,
+    /// The designs that insert it, and the files it inserts (`GET /item` only), each with how many
+    /// more the caller can't see.
+    #[serde(default)]
+    pub used_in: Vec<Entry>,
+    #[serde(default)]
+    pub used_in_hidden: usize,
+    #[serde(default)]
+    pub uses: Vec<Entry>,
+    #[serde(default)]
+    pub uses_hidden: usize,
+}
+/// Someone who has a file open on the server, since when (seconds since 1970).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Opener {
+    pub id: String,
+    pub name: Option<String>,
+    pub since: u64,
 }
 fn thumbnail_possible() -> bool {
     true

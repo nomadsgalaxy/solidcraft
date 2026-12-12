@@ -5,6 +5,11 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 const MAX_NODES: usize = 2_000;
 const MAX_SEARCH_PAGES: usize = 128;
+/// The parent of the designs a details card links to (Uses, Used in): never a folder, so they
+/// show in no list, only on the card.
+const LINKED: view::NodeId = view::NodeId::MAX;
+/// Designs a card lists under Uses or Used in.
+const MAX_LINKS: usize = 100;
 #[derive(Clone)]
 struct Binding {
     source: Source,
@@ -95,6 +100,35 @@ impl Adapter {
         if parent == Some(id) || self.hubs.get(&key).is_some_and(|hub| hub.path(parent).contains(&id)) {
             return None;
         }
+        // The designs it inserts and those that insert it, each a node of its own the card opens.
+        let mut link = |list: &[Entry]| -> Vec<view::NodeId> {
+            list.iter()
+                .take(MAX_LINKS)
+                .filter_map(|e| self.add(source, LocationId(format!("link:{}", e.id.0)), Some(LINKED), e.name.clone(), Some(e.clone())))
+                .collect()
+        };
+        let empty = Vec::new();
+        let uses = link(entry.as_ref().map_or(&empty, |entry| &entry.links.uses));
+        let used_in = link(entry.as_ref().map_or(&empty, |entry| &entry.links.used_in));
+        let opened_by = entry
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .links
+                    .opened_by
+                    .iter()
+                    .map(|o| view::Opener {
+                        name: o.name.clone().unwrap_or_else(|| o.id.clone()),
+                        since: Some(view::Saved::Timestamp(o.since.saturating_mul(1000))),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hidden = entry.as_ref().map_or_else(Default::default, |entry| view::Hidden {
+            opened_by: entry.links.opened_by_hidden,
+            uses: entry.links.uses_hidden,
+            used_in: entry.links.used_in_hidden,
+        });
         let node = view::Node {
             key: entry.as_ref().map(|entry| entry.id.0.clone()).unwrap_or_else(|| name_of_location(&location)),
             id,
@@ -116,8 +150,11 @@ impl Adapter {
             count: entry.as_ref().and_then(|entry| entry.count),
             sync: None,
             versions: Vec::new(),
-            uses: Vec::new(),
+            uses,
             drawings: Vec::new(),
+            used_in,
+            opened_by,
+            hidden,
         };
         if let Some(hub) = self.hubs.get_mut(&key) {
             if let Some(old) = hub.nodes.iter_mut().find(|node| node.id == id) {
@@ -184,7 +221,7 @@ impl Adapter {
                 nodes: Vec::new(),
                 connection: connection(&source.connection),
                 attention: unread,
-                capabilities: Default::default(),
+                capabilities: view::Capabilities { uses: true, ..Default::default() },
             });
             let changed = hub.connection != connection(&source.connection);
             let attention_changed = hub.attention != unread;
@@ -299,6 +336,7 @@ impl Adapter {
         };
         let details = matches!(&request, Details { .. });
         let insert = matches!(&request, Insert { .. });
+        let at = if let Insert { at: Some(at), .. } = &request { *at } else { [0.0; 3] };
         match request {
             Choose { hub } => {
                 if self.hubs.contains_key(&hub) {
@@ -362,7 +400,7 @@ impl Adapter {
                 if details {
                     app.teams.provider.queue(Intent::Describe { item: entry.id, locator: entry.locator });
                 } else if insert && entry.can.download {
-                    app.teams.provider.queue(Intent::Insert { item: entry, target_document: target, at: [0.0; 3] });
+                    app.teams.provider.queue(Intent::Insert { item: entry, target_document: target, at });
                 } else if !insert {
                     app.teams.provider.queue(Intent::Open { item: entry, target_document: target });
                 }
@@ -914,7 +952,73 @@ mod tests {
         );
         adapter.tick(&mut app, &ctx);
         let wrong = app.session.uid.saturating_add(1);
-        adapter.action(&mut app, view::Request::Insert { hub, node: "teams/example/fixture/Bracket.sc".into(), document: Some(wrong) });
+        adapter.action(&mut app, view::Request::Insert { hub, node: "teams/example/fixture/Bracket.sc".into(), document: Some(wrong), at: None });
         assert!(app.teams.provider.drain().iter().all(|request| !matches!(request.intent, Intent::Insert { .. })));
+    }
+    #[test]
+    fn a_read_only_grant_can_still_be_inserted_where_it_was_dropped() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        // Read only: it can be seen and downloaded, not changed, moved or deleted.
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":"teams/example/fixture/Bracket.sc","path":"teams/example/fixture/Bracket.sc","name":"Bracket.sc","kind":"file","etag":"\"one\"","can":{"view":true,"download":true}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        let item = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Bracket.sc").unwrap();
+        assert!(item.abilities.insert && !item.abilities.edit && !item.abilities.rename && !item.abilities.delete);
+        let document = app.session.uid;
+        let node = "teams/example/fixture/Bracket.sc".to_string();
+        adapter.action(&mut app, view::Request::Insert { hub, node: node.clone(), document: Some(document), at: Some([12.0, -4.0, 0.0]) });
+        let queued = app.teams.provider.drain();
+        assert!(
+            queued.iter().any(|request| matches!(&request.intent,
+                Intent::Insert { item, target_document, at } if item.locator == node && *target_document == document && *at == [12.0, -4.0, 0.0])),
+            "{queued:?}"
+        );
+    }
+    #[test]
+    fn details_show_who_has_it_open_and_the_designs_that_use_it() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        let bracket = "teams/example/fixture/Bracket.sc";
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":bracket,"path":bracket,"name":"Bracket.sc","kind":"file","can":{"view":true,"download":true},
+                "opened_by":[{"id":"ann","name":"Ann","since":1797000000}],"opened_by_hidden":0}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        let row = app.hub.hubs[0].nodes.iter().find(|node| node.key == bracket).unwrap();
+        assert_eq!(row.opened_by.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Ann"]);
+        assert_eq!(row.opened_by[0].since, Some(view::Saved::Timestamp(1_797_000_000_000)));
+        adapter.action(&mut app, view::Request::Details { hub: hub.clone(), node: bracket.into() });
+        let request = app.teams.provider.drain().into_iter().find(|request| matches!(request.intent, Intent::Describe { .. })).unwrap();
+        let frame = "teams/example/fixture/Frame.sc";
+        let detail = provider::detail(json!({"path":bracket,"name":"Bracket.sc","kind":"file","can":{"view":true,"download":true},
+            "opened_by":[{"id":"ann","name":"Ann","since":1797000000}],"opened_by_hidden":2,
+            "used_in":[{"id":frame,"path":frame,"name":"Frame.sc","kind":"file","can":{"view":true,"download":true}}],"used_in_hidden":1,
+            "uses":[],"uses_hidden":0}))
+        .unwrap();
+        super::super::accept_response(&mut app, &ctx, provider::Response { ticket: request.ticket, result: Ok(provider::Payload::Detail(detail)) });
+        adapter.tick(&mut app, &ctx);
+        let catalog = &app.hub.hubs[0];
+        let node = catalog.nodes.iter().find(|node| node.key == bracket && node.parent != Some(LINKED)).unwrap();
+        assert_eq!((node.hidden.used_in, node.hidden.opened_by), (1, 2));
+        let linked = catalog.node(node.used_in[0]).unwrap();
+        assert_eq!(linked.name, "Frame.sc");
+        assert!(catalog.children(Some(project)).iter().all(|id| *id != linked.id), "a linked design shows on the card, not in the folder");
+        assert!(catalog.capabilities.uses);
+        // Opening it from the card opens that design.
+        let document = app.session.uid;
+        adapter.action(&mut app, view::Request::Open { hub, node: frame.into(), document: Some(document) });
+        assert!(app.teams.provider.drain().iter().any(|request| matches!(&request.intent, Intent::Open { item, .. } if item.locator == frame)));
     }
 }

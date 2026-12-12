@@ -39,6 +39,8 @@ impl Teams {
 
     /// One activity line: `kind` by `c` on `path` (`to`: a move's new path), for `notify`.
     pub(super) fn act(&self, actor: &str, kind: &str, path: &str, to: Option<&str>, detail: Value, notify: Vec<String>) {
+        // A move, a restore or a delete can change which designs insert which.
+        self.presence.files_changed();
         let mut l = super::activity::line(actor, kind, path);
         l.insert("to".into(), json!(to));
         l.insert("detail".into(), detail);
@@ -51,6 +53,7 @@ impl Teams {
 
     /// A file's save, upload or delete through the files API, for the feed.
     pub fn file_changed(&self, c: &Caller, kind: &str, rel: &str) {
+        self.presence.files_changed();
         self.act(&c.id, kind, rel.trim_matches('/'), None, Value::Null, Vec::new());
     }
 
