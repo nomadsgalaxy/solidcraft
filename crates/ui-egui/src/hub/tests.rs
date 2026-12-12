@@ -300,3 +300,134 @@ fn refreshing_one_provider_does_not_reassign_another_hubs_thumbnail() {
     assert!(!state.pictures.contains_key(&("example-hub".into(), "example-4".into())));
     assert!(state.pictures.contains_key(&("other-hub".into(), "example-4".into())));
 }
+
+fn inserted(h: &crate::scenario::Harness) -> Vec<(Option<u64>, Option<[f64; 3]>)> {
+    h.app
+        .hub
+        .requests
+        .iter()
+        .filter_map(|request| match request {
+            Request::Insert { node, document, at, .. } if node == "example-4" => Some((*document, *at)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn insert_into_assembly_from_the_menu_goes_into_the_open_design() {
+    let mut h = crate::scenario::Harness::new();
+    fixture(&mut h.app);
+    h.frames(20);
+    h.step(&json!({"click":{"handle":"hub:item:Bracket.sc"},"button":"right"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": tr!("hub.insert_into_assembly")})).unwrap();
+    h.frames(2);
+    assert_eq!(inserted(&h), vec![(Some(h.app.session.uid), None)]);
+    // A double click still opens it in a new tab, as before.
+    h.app.hub.requests.clear();
+    h.step(&json!({"click":{"handle":"hub:item:Bracket.sc"},"double":true})).unwrap();
+    assert!(h.app.hub.requests.iter().any(|request| matches!(request, Request::Open { node, .. } if node == "example-4")));
+    assert!(inserted(&h).is_empty());
+}
+
+#[test]
+fn a_design_dragged_from_the_hub_goes_in_where_it_is_dropped() {
+    let mut h = crate::scenario::Harness::new();
+    fixture(&mut h.app);
+    h.frames(20);
+    let item = crate::scenario::rect_of("hub:item:Bracket.sc").unwrap().center();
+    let view = h.app.viewport.rect.unwrap();
+    let panel = crate::scenario::rect_of("hub:panel").unwrap();
+    let to = egui::pos2((panel.right() + view.right()) / 2.0, view.center().y);
+    h.step(&json!({"drag":[[item.x, item.y], [to.x, to.y]], "steps": 12})).unwrap();
+    h.frames(2);
+    let dropped = inserted(&h);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].0, Some(h.app.session.uid));
+    assert!(dropped[0].1.is_some_and(|at| at.iter().all(|v| v.is_finite())), "{dropped:?}");
+    assert!(!egui::DragAndDrop::has_any_payload(&h.ctx));
+}
+
+#[test]
+fn a_design_dropped_on_the_browser_goes_in_at_the_origin() {
+    let mut h = crate::scenario::Harness::new();
+    fixture(&mut h.app);
+    h.app.ui.show_browser = true;
+    h.frames(20);
+    let item = crate::scenario::rect_of("hub:item:Bracket.sc").unwrap().center();
+    let browser = h.app.shell.browser.expect("the Browser is shown");
+    let to = browser.center();
+    h.step(&json!({"drag":[[item.x, item.y], [to.x, to.y]], "steps": 12})).unwrap();
+    h.frames(2);
+    assert_eq!(inserted(&h), vec![(Some(h.app.session.uid), None)]);
+}
+
+#[test]
+fn nothing_is_dragged_when_there_is_no_design_to_insert_into() {
+    let mut h = crate::scenario::Harness::new();
+    fixture(&mut h.app);
+    h.app.session.read_only = true;
+    h.frames(20);
+    let item = crate::scenario::rect_of("hub:item:Bracket.sc").unwrap().center();
+    let view = h.app.viewport.rect.unwrap();
+    h.step(&json!({"drag":[[item.x, item.y], [view.right() - 40.0, view.center().y]], "steps": 12})).unwrap();
+    h.frames(2);
+    assert!(inserted(&h).is_empty());
+}
+
+/// Pictures of the item's menu and of a design on its way to the view, light and dark, into
+/// `$SOLIDCRAFT_HUB_CAPTURE_DIR` when that is set.
+#[test]
+fn insert_menu_and_drag_pictures() {
+    use crate::ui_kit::{test_raster, test_textures_update};
+    let Ok(directory) = std::env::var("SOLIDCRAFT_HUB_CAPTURE_DIR") else { return };
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("en");
+    let previous = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        for scene in ["menu", "drag"] {
+            let mut app = crate::test_support::sample_app();
+            let ctx = crate::fonts::test_context();
+            fixture(&mut app);
+            app.preferences.theme = if dark { "dark" } else { "light" }.into();
+            app.ui.dark = dark;
+            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut textures = HashMap::new();
+            let mut image = None;
+            let mut item = None;
+            for frame in 0..60 {
+                let item_at = item.unwrap_or(egui::Pos2::ZERO);
+                let target = egui::pos2(820.0, 360.0);
+                let pointer = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+                let events = match (scene, frame, item) {
+                    ("menu", 20, Some(at)) => vec![egui::Event::PointerMoved(at), pointer(at, egui::PointerButton::Secondary, true)],
+                    ("menu", 21, Some(at)) => vec![pointer(at, egui::PointerButton::Secondary, false)],
+                    ("menu", 22..=40, Some(_)) => {
+                        let over = crate::scenario::rect_of("hub:menu_insert").map_or(item_at, |r| r.center());
+                        vec![egui::Event::PointerMoved(over)]
+                    }
+                    ("drag", 20, Some(at)) => vec![egui::Event::PointerMoved(at), pointer(at, egui::PointerButton::Primary, true)],
+                    ("drag", 21..=40, Some(at)) => vec![egui::Event::PointerMoved(at.lerp(target, (frame - 20) as f32 / 20.0))],
+                    _ => vec![],
+                };
+                let input = egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                });
+                test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                item = item.or_else(|| crate::scenario::rect_of("hub:item:Bracket.sc").map(|r| r.center()));
+                if frame == 59 {
+                    image = Some(test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                }
+            }
+            std::fs::create_dir_all(&directory).unwrap();
+            let name = format!("hub-insert-{scene}-{}.png", if dark { "dark" } else { "light" });
+            image.unwrap().save(std::path::Path::new(&directory).join(name)).unwrap();
+        }
+    }
+    solidcraft_theme::set_dark(previous);
+}

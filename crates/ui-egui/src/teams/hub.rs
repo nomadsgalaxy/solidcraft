@@ -299,6 +299,7 @@ impl Adapter {
         };
         let details = matches!(&request, Details { .. });
         let insert = matches!(&request, Insert { .. });
+        let at = if let Insert { at: Some(at), .. } = &request { *at } else { [0.0; 3] };
         match request {
             Choose { hub } => {
                 if self.hubs.contains_key(&hub) {
@@ -362,7 +363,7 @@ impl Adapter {
                 if details {
                     app.teams.provider.queue(Intent::Describe { item: entry.id, locator: entry.locator });
                 } else if insert && entry.can.download {
-                    app.teams.provider.queue(Intent::Insert { item: entry, target_document: target, at: [0.0; 3] });
+                    app.teams.provider.queue(Intent::Insert { item: entry, target_document: target, at });
                 } else if !insert {
                     app.teams.provider.queue(Intent::Open { item: entry, target_document: target });
                 }
@@ -914,7 +915,33 @@ mod tests {
         );
         adapter.tick(&mut app, &ctx);
         let wrong = app.session.uid.saturating_add(1);
-        adapter.action(&mut app, view::Request::Insert { hub, node: "teams/example/fixture/Bracket.sc".into(), document: Some(wrong) });
+        adapter.action(&mut app, view::Request::Insert { hub, node: "teams/example/fixture/Bracket.sc".into(), document: Some(wrong), at: None });
         assert!(app.teams.provider.drain().iter().all(|request| !matches!(request.intent, Intent::Insert { .. })));
+    }
+    #[test]
+    fn a_read_only_grant_can_still_be_inserted_where_it_was_dropped() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        // Read only: it can be seen and downloaded, not changed, moved or deleted.
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":"teams/example/fixture/Bracket.sc","path":"teams/example/fixture/Bracket.sc","name":"Bracket.sc","kind":"file","etag":"\"one\"","can":{"view":true,"download":true}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        let item = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Bracket.sc").unwrap();
+        assert!(item.abilities.insert && !item.abilities.edit && !item.abilities.rename && !item.abilities.delete);
+        let document = app.session.uid;
+        let node = "teams/example/fixture/Bracket.sc".to_string();
+        adapter.action(&mut app, view::Request::Insert { hub, node: node.clone(), document: Some(document), at: Some([12.0, -4.0, 0.0]) });
+        let queued = app.teams.provider.drain();
+        assert!(
+            queued.iter().any(|request| matches!(&request.intent,
+                Intent::Insert { item, target_document, at } if item.locator == node && *target_document == document && *at == [12.0, -4.0, 0.0])),
+            "{queued:?}"
+        );
     }
 }

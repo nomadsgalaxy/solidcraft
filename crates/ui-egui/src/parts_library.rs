@@ -438,7 +438,7 @@ fn thumb(l: &mut LibraryState, key: &str) -> Option<crate::ui_kit::PreviewArt> {
 }
 
 /// Where a part dropped at `pos` goes: the model point under it, else the ground plane there.
-fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> Vec3 {
+pub(crate) fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> Vec3 {
     for h in crate::viewport::pick_3d(app, proj, pos) {
         if let crate::viewport::Hit::Face { point, .. } = h {
             return point;
@@ -514,18 +514,18 @@ pub fn paint_drop(painter: &egui::Painter, at: egui::Pos2) {
 
 /// While a part is dragged: its name in a chip by the pointer, so it is clear what will be
 /// inserted. Tokens: the tooltip frame.
-fn drag_chip(ui: &egui::Ui, e: &Entry) {
-    let Some(at) = ui.ctx().pointer_interact_pos() else { return };
+pub(crate) fn drag_chip(ctx: &egui::Context, name: &str) {
+    let Some(at) = ctx.pointer_interact_pos() else { return };
     let t = Tokens::get();
-    let container = Container::new(ui.ctx(), Surface::Popup);
+    let container = Container::new(ctx, Surface::Popup);
     container
         .area(egui::Id::unique("sc_library_drag"))
         .order(egui::Order::Tooltip)
         .fixed_pos(at + egui::vec2(t.space_14, t.space_10))
         .interactable(false)
-        .show(ui.ctx(), |ui| {
+        .show(ctx, |ui| {
             container.tooltip_frame(ui.ctx()).show(ui, |ui| {
-                ui.label(egui::RichText::new(&e.name).color(t.form_ink).size(t.font_small));
+                ui.label(egui::RichText::new(name).color(t.form_ink).size(t.font_small));
             });
         });
 }
@@ -1002,7 +1002,7 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                 }
                 if r.dragged_by(egui::PointerButton::Primary) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    drag_chip(ui, e);
+                    drag_chip(ui.ctx(), &e.name);
                 }
                 if r.double_clicked() {
                     acts.open = Some(e.path.clone());

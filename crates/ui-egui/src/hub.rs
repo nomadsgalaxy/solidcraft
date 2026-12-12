@@ -73,6 +73,16 @@ pub struct HubState {
     pub(crate) more: bool,
     pub(crate) limited: bool,
     pub(crate) can_create_folder: bool,
+    /// Where the panel was drawn last, so a design let go over it is not inserted.
+    rect: Option<Rect>,
+}
+
+/// What a Hub design carries while it is dragged to the open design.
+#[derive(Clone, Debug)]
+pub(crate) struct Dragged {
+    hub: String,
+    node: String,
+    name: String,
 }
 enum Act {
     Show(Option<NodeId>),
@@ -80,6 +90,7 @@ enum Act {
     Select(NodeId),
     Open(NodeId),
     Insert(NodeId),
+    Drag(NodeId),
     Details(NodeId),
     Rename(NodeId),
     Delete(NodeId),
@@ -271,6 +282,7 @@ fn opened(ctx: &egui::Context, key: &str, open: bool) -> f32 {
 pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
+    browser_drop(app, &ctx);
     let progress = opened(&ctx, "open", app.hub.open);
     if progress <= 0.0 {
         app.hub.details = None;
@@ -290,6 +302,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
         let mut inner = ui.new_child(UiBuilder::new().id_salt("sc_hub_body").max_rect(body));
         inner.set_clip_rect(outer.intersect(ui.clip_rect()));
         crate::scenario::publish_rect("hub:panel", outer);
+        hub.rect = Some(outer);
         contents(app, &mut hub, &mut inner, body, now);
         edge(&mut hub, &inner, body, room);
     });
@@ -312,6 +325,53 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
         ctx.request_repaint();
     }
 }
+/// A design dragged from the Hub goes into the open design through the same insert as the item's
+/// menu: dropped on the view, at the point under the pointer. Returns where it will land, for
+/// the view's drop mark.
+pub(crate) fn view_drop(app: &mut SolveApp, ui: &Ui, rect: Rect, proj: &crate::viewport::Proj) -> Option<egui::Pos2> {
+    let ctx = ui.ctx();
+    if !egui::DragAndDrop::has_payload_of_type::<Dragged>(ctx) {
+        return None;
+    }
+    let over_hub = |p: &egui::Pos2| app.hub.rect.is_some_and(|r| r.contains(*p));
+    let pos = ctx.pointer_hover_pos().filter(|p| rect.contains(*p) && !over_hub(p) && !crate::shell::covered(app, *p))?;
+    let at = crate::parts_library::drop_point(app, proj, pos);
+    if ctx.input(|i| i.pointer.primary_released())
+        && let Some(dragged) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
+    {
+        insert(app, &dragged, Some([at.x, at.y, at.z]));
+    }
+    proj.to_screen(at)
+}
+
+/// While a Hub design is dragged: its name by the pointer, and the Browser lit when it would take
+/// it. Let go over the Browser, it goes in at the origin.
+fn browser_drop(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(dragged) = egui::DragAndDrop::payload::<Dragged>(ctx) else { return };
+    crate::parts_library::drag_chip(ctx, &dragged.name);
+    let Some(browser) = app.shell.browser.filter(|_| app.ui.show_browser && !app.home.open) else { return };
+    if !ctx.pointer_hover_pos().is_some_and(|p| browser.contains(p)) {
+        return;
+    }
+    let t = Tokens::get();
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("sc_hub_drop")))
+        .rect_stroke(browser, t.radius_md, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+    if ctx.input(|i| i.pointer.primary_released())
+        && let Some(dragged) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
+    {
+        insert(app, &dragged, None);
+    }
+}
+
+fn insert(app: &mut SolveApp, dragged: &Dragged, at: Option<[f64; 3]>) {
+    let request = Request::Insert { hub: dragged.hub.clone(), node: dragged.node.clone(), document: Some(app.session.uid), at };
+    if let Ok(value) = serde_json::to_value(request)
+        && let Err(error) = app.run("hub.action", value)
+    {
+        app.set_status(error, true);
+    }
+}
+
 fn edge(hub: &mut HubState, ui: &Ui, body: Rect, room: f32) {
     let t = Tokens::get();
     let grip = Rect::from_min_max(pos2(body.right() - 5.0, body.top()), body.max);
@@ -400,7 +460,17 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         }
         Some(Act::Insert(node)) => {
             if let Some(hub_id) = hub.identity() {
-                hub.ui_requests.push(Request::Insert { hub: hub_id, node: hub.item_key(node).unwrap_or_default(), document: Some(app.session.uid) });
+                hub.ui_requests.push(Request::Insert {
+                    hub: hub_id,
+                    node: hub.item_key(node).unwrap_or_default(),
+                    document: Some(app.session.uid),
+                    at: None,
+                });
+            }
+        }
+        Some(Act::Drag(node)) => {
+            if let (Some(hub_id), Some(item)) = (hub.identity(), hub.hub().and_then(|h| h.node(node))) {
+                egui::DragAndDrop::set_payload(&ctx, Dragged { hub: hub_id, node: item.key.clone(), name: item.name.clone() });
             }
         }
         Some(Act::Details(node)) => {
