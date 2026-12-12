@@ -27,6 +27,8 @@ The short version:
   forgotten when the tab closes unless the person ticks Remember.
 - What our server lacks (versions, reservations, review and promotion, a geometric compare) follows
   designs that already work elsewhere for binary CAD files, described below on their own merits.
+- Permissions on our server are inherited from the level above unless set explicitly lower down:
+  [permissions.md](permissions.md).
 
 ## Contents
 
@@ -218,6 +220,10 @@ other backend will:
   (`Entry.lock`) and in the details card.
 - Both are new rows in the server's operation table, show up in `/info` capabilities, and are
   covered by the same visibility rules as every other call (a hidden file is 404).
+- Who may save, open an old version, reserve and break a reservation comes from the item's
+  effective access, worked out by the permission model in [permissions.md](permissions.md)
+  (inherited from the level above unless set lower down). Its resolver is meant to land before
+  versions, so these calls ask about the item from day one.
 
 Reviews (ask someone to accept a change) follow later on the same pattern.
 
