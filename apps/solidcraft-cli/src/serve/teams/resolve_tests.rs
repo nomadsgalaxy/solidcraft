@@ -428,3 +428,22 @@ fn reservations_break_is_a_managers_by_default() {
     }
     assert!(ALL_ABILITIES.contains(&Ability::ReservationsBreak));
 }
+
+#[test]
+fn an_admins_access_lists_everything_that_covers_the_path() {
+    let mut d = today();
+    d.teams.get_mut("example").unwrap().members.insert("boss".into(), TeamRole::Viewer);
+    d.grants.push(Grant { path: "library/rnd".into(), who: vec!["group:rnd".into()], can: Can::Write });
+    // The admin role, and the grants that cover the path, the group's included.
+    let a = d.access("library/rnd/f.sc", "boss", &["rnd".into()], 10);
+    assert_eq!((a.level, a.admin), (Level::Write, true));
+    let kinds: Vec<(&str, &str)> = a.origins.iter().map(|o| (o.kind, o.principal.as_str())).collect();
+    assert_eq!(kinds.first(), Some(&("server", "user:boss")), "the admin role comes first: {kinds:?}");
+    assert!(kinds.contains(&("grant", "*")) && kinds.contains(&("grant", "group:rnd")), "{kinds:?}");
+    // Their team role shows too, and a private project they're not on keeps nothing from them.
+    let a = d.access("teams/example/secret/f.sc", "boss", &[], 10);
+    assert_eq!((a.level, a.barrier.as_deref()), (Level::Write, None));
+    assert!(a.origins.iter().any(|o| o.kind == "team" && o.role == Some(TeamRole::Viewer)), "{:?}", a.origins);
+    assert!(a.origins.iter().any(|o| o.kind == "server" && o.blocked_by.is_none()));
+    assert_eq!(ability_set(&a).len(), ALL_ABILITIES.len());
+}

@@ -126,11 +126,11 @@ impl Directory {
             denies: Vec::new(),
         };
         if s.admin {
-            // Admins reach and may do everything; no barrier or deny takes it away.
-            let mut o = Origin::new("server", String::new(), me, Level::Write);
+            // Admins reach and may do everything; no barrier or deny takes it away. What else covers
+            // a path is still listed after it, so `GET /access` says everything that applies there.
+            let mut o = Origin::new("server", String::new(), me.clone(), Level::Write);
             o.abilities = ALL_ABILITIES.to_vec();
             s.allows.push(o);
-            return s;
         }
         if active {
             s.allows.push(Origin::new("home", home, me.clone(), Level::Write));
@@ -195,6 +195,9 @@ impl Directory {
         }
         if roles.contains(&GlobalRole::Auditor) {
             s.allows.push(Origin::new("server", String::new(), me.clone(), Level::Read));
+            s.barriers.clear();
+        }
+        if s.admin {
             s.barriers.clear();
         }
         for e in &self.entries {

@@ -194,7 +194,7 @@ Retention is `[settings] trash_days` (30).
 | `POST /teams/{team}/projects` `{id, name?, private?}` | makes `teams/<team>/<id>/` | `projects.manage`, admin |
 | `PATCH /teams/{team}/projects/{project}` `{name?, private?, members?}` | edit; `members` is `{user: role}` for people on this project only | same |
 | `GET /teams/{team}/shares?state=` | the Shares view: `[{id, path, to, can, by, time, expires, state, decided_by, decided_at}]`. Managers, creators and admins see all; anyone else only their own. | who can see the team |
-| `POST /teams/{team}/shares` `{"path", "to": "user:<id>\|team:<id>", "can": "view\|read\|write", "expires"?}` | share a folder or file in the team. Answers `{id, state}`: `active`, or `pending` under the `approval` policy. A path outside `teams/<team>/` (as text or through a link) is 400; a hidden team in `to` is 404 like a missing one. | `share.<can>`, and the item's owner or an editor of it |
+| `POST /teams/{team}/shares` `{"path", "to": "user:<id>\|team:<id>", "can": "view\|read\|write", "expires"?}` | share a folder or file in the team. Answers `{id, state}`: `active`, or `pending` under the `approval` policy. A path outside `teams/<team>/` (as text or through a link) is 400; a hidden team in `to` is 404 like a missing one. The server's own token isn't a person, so a share from it is 403 `sharer_not_a_person` (share as a signed-in user); an old share recorded that way lists as `inactive` with an `inactive_reason` and gives nothing. | `share.<can>`, and the item's owner or an editor of it |
 | `POST /teams/{team}/shares/{id}:approve` / `:deny` | decide a pending share | `shares.approve`, admin |
 | `DELETE /teams/{team}/shares/{id}` | revoke; takes effect on the next request | `shares.approve`, admin, the share's maker |
 | `GET /shares/pending` | the approval queue: pending shares in every team where you have `shares.approve` (admins: all) | everyone (empty for most) |
@@ -920,8 +920,9 @@ are.
 `location=shared` lists, once each, the active shares the caller gets from someone else (`/me`'s
 `shared`): each row is the shared file or folder, with `"shared": {"team": "<team name>", "by":
 "<user>", "can": "view|read|write"}`. Opening a shared folder is `path:<its path>`, whose
-`ancestors` start at the shared folder: the parents stay hidden. A share whose maker can't share
-any more is left out ("Deny wins").
+`ancestors` start at the shared folder: the parents stay hidden. It lists every share the resolver
+counts for the caller, wherever it is, inside a private project they're not on included. A share
+whose maker can't share any more is left out ("Deny wins").
 
 `location=recent` lists the caller's Recent files on this server, newest first (`sort` and `order`
 are ignored), each with `"opened"` in seconds since 1970. A file they can't see any more, or that's gone, is left

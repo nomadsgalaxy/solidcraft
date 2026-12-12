@@ -277,7 +277,8 @@ impl Teams {
         Ok(json!({"location": head, "ancestors": ancestors, "can": can, "entries": page, "total": total, "next_cursor": next, "revision": revision}))
     }
 
-    /// The items others shared with the caller that they still reach, once each.
+    /// The items others shared with the caller that the resolver still counts for them, once each,
+    /// wherever they are (inside a private project too).
     fn shared_rows(&self, env: &Env, c: &Caller) -> Result<Vec<Value>, HttpError> {
         let t = now();
         let d = self.dir.lock().map_err(|_| broken())?;
@@ -287,9 +288,18 @@ impl Teams {
             for s in &team.shares {
                 let to_me =
                     s.to.strip_prefix("user:") == Some(c.id.as_str()) || s.to.strip_prefix("team:").is_some_and(|o| d.member_of(o, &c.id, &c.groups));
-                if !s.live(t) || !to_me || !sees(&c.reach, &s.path) || !seen.insert(s.path.clone()) {
+                if !s.live(t) || !to_me || seen.contains(&s.path) {
                     continue;
                 }
+                let honoured = d
+                    .access(&s.path, &c.id, &c.groups, t)
+                    .origins
+                    .iter()
+                    .any(|o| o.kind == "share" && o.path == s.path && o.files != super::directory::Level::None && o.blocked_by.is_none());
+                if !honoured {
+                    continue;
+                }
+                seen.insert(s.path.clone());
                 if let Some(mut r) = row(env, &s.path) {
                     r["shared"] = json!({"team": team.name, "by": s.by, "can": super::enum_name(&s.can)});
                     out.push(r);

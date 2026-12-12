@@ -938,6 +938,20 @@ impl Teams {
         serde_json::to_value(s).unwrap_or_default()
     }
 
+    /// Why a share the server keeps gives nothing, said where shares are listed: one made by
+    /// someone who isn't a person here (the server's own token, before that was refused).
+    const NO_SHARER: &'static str = "made with the server's token, not by a person, so it gives nothing; share it again as a signed-in user";
+
+    /// [`Teams::share_json`], shown as inactive when its sharer isn't a person here.
+    fn share_listed(d: &Directory, s: &Share) -> Value {
+        let mut v = Teams::share_json(s);
+        if !d.users.contains_key(&s.by) {
+            v["state"] = json!("inactive");
+            v["inactive_reason"] = json!(Teams::NO_SHARER);
+        }
+        v
+    }
+
     fn shares_list(&self, c: &Caller, tid: &str, state: Option<&str>) -> Result<Value, HttpError> {
         let d = self.dir.lock().map_err(|_| broken())?;
         let t = self.visible(&d, c, tid)?;
@@ -950,7 +964,7 @@ impl Teams {
             .iter()
             .filter(|s| all || s.by == c.id)
             .filter(|s| state.is_none_or(|w| enum_name(&s.state) == w))
-            .map(Teams::share_json)
+            .map(|s| Teams::share_listed(&d, s))
             .collect();
         Ok(json!(list))
     }
@@ -967,6 +981,12 @@ impl Teams {
             Level::Write => Ability::ShareWrite,
             Level::None => return Err(bad("`can` is view, read or write")),
         };
+        // A share is given by a person, and stops when they can't share any more. The server's own
+        // token isn't one, so what it shared would give nothing.
+        if c.token || !self.dir.lock().map_err(|_| broken())?.users.contains_key(&c.id) {
+            return Err(forbidden("shares need a person as the sharer: sign in as yourself (or use your personal token) and share it from there")
+                .with_code("sharer_not_a_person"));
+        }
         {
             // Who may share here comes first, so a hidden team says nothing about its files.
             let d = self.dir.lock().map_err(|_| broken())?;
@@ -1072,7 +1092,7 @@ impl Teams {
                 continue;
             }
             for s in t.shares.iter().filter(|s| s.state == ShareState::Pending) {
-                let mut v = Teams::share_json(s);
+                let mut v = Teams::share_listed(&d, s);
                 v["team"] = json!(tid);
                 v["kind"] = json!("share");
                 out.push(v);
@@ -2107,6 +2127,26 @@ pub fn tool_definitions() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_the_servers_token_made_lists_as_inactive_and_gives_nothing() {
+        let mut d = Directory::default();
+        d.users.insert("cat".into(), directory::User { home: "users/cat".into(), ..directory::User::default() });
+        let mut t = directory::Team { name: "Alpha".into(), ..directory::Team::default() };
+        let made = Share {
+            id: "s1".into(),
+            path: "teams/alpha/v.sc".into(),
+            to: "user:cat".into(),
+            can: Level::View,
+            by: "admin".into(),
+            ..Share::default()
+        };
+        t.shares.push(made.clone());
+        d.teams.insert("alpha".into(), t);
+        let listed = Teams::share_listed(&d, &made);
+        assert_eq!((listed["state"].clone(), listed["inactive_reason"].clone()), (json!("inactive"), json!(Teams::NO_SHARER)));
+        assert_eq!(d.access("teams/alpha/v.sc", "cat", &[], 10).level, Level::None, "still ignored, as before");
+    }
 
     #[test]
     fn rest_paths_map_to_operations() {

@@ -46,6 +46,13 @@ impl Drop for Server {
 }
 
 fn start(root: &Path) -> Server {
+    start_with(root, None)
+}
+
+/// The server's own (admin) token, for the servers that have one.
+const SERVER_TOKEN: &str = "0123456789abcdef0123456789abcdef-test-token";
+
+fn start_with(root: &Path, token: Option<&str>) -> Server {
     std::fs::write(root.join("access.toml"), "admins = [\"boss@example.com\"]\n").unwrap();
     std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
@@ -59,6 +66,7 @@ fn start(root: &Path) -> Server {
         .arg("--proxy-secret-file")
         .arg(root.join("proxy-secret"))
         .env_remove("SOLIDCRAFT_SERVE_TOKEN")
+        .envs(token.map(|t| ("SOLIDCRAFT_SERVE_TOKEN", t)))
         .env("SOLIDCRAFT_GPU", "cpu")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -680,4 +688,37 @@ fn the_hub_sees_who_has_a_file_open_and_which_designs_use_it() {
     put("teams/alpha/frame.solidcraft", &part.doc.to_json_checked().unwrap());
     let cat = call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     assert_eq!((cat["used_in"].clone(), cat["used_in_hidden"].clone()), (json!([]), json!(1)), "{cat}");
+}
+
+#[test]
+fn shares_need_a_person_and_shared_with_me_lists_what_the_resolver_counts() {
+    let dir = TempDir::new("shares");
+    let s = start_with(&dir.0, Some(SERVER_TOKEN));
+    let a = s.addr.as_str();
+    people(a);
+    ok(&call(a, "boss", "POST", "/api/v1/teams/alpha/projects", json!({"id": "priv", "name": "Private", "private": true})), "priv");
+    ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha/projects/priv", json!({"members": {"ann": "worker"}})), "priv members");
+    let inside = "teams/alpha/priv/v.sc";
+    ok(&call(a, "boss", "PUT", &format!("/api/v1/files/{inside}"), json!("v")), inside);
+    let auth = format!("Bearer {SERVER_TOKEN}");
+    let body = json!({"path": inside, "to": "user:cat", "can": "view"}).to_string();
+    let token_share =
+        request(a, "POST", "/api/v1/teams/alpha/shares", &[("Authorization", auth.as_str()), ("Content-Type", "application/json")], body.as_bytes());
+    // The server's token isn't a person: its share would give nothing, so it's refused, saying why.
+    assert_eq!((token_share.status, token_share.json()["code"].clone()), (403, json!("sharer_not_a_person")), "{}", token_share.text());
+    assert!(token_share.text().contains("sign in as yourself"), "{}", token_share.text());
+    let listed = call(a, "boss", "GET", "/api/v1/teams/alpha/shares", Value::Null).json();
+    assert_eq!(listed, json!([]), "nothing was recorded: {listed}");
+
+    // cat (a viewer in the team, not on the private project) gets a view share of a file inside
+    // it from a signed-in admin. The resolver counts it, so Shared with me lists it.
+    ok(&call(a, "boss", "POST", "/api/v1/teams/alpha/shares", json!({"path": inside, "to": "user:cat", "can": "view"})), "boss shares");
+    let shared = call(a, "cat", "GET", "/api/v1/library?location=shared", Value::Null).json();
+    let paths: Vec<&str> = shared["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, [inside], "{shared}");
+    let item = call(a, "cat", "GET", &format!("/api/v1/item/{inside}"), Value::Null);
+    ok(&item, "cat sees the shared file");
+    // Someone the share isn't to sees nothing of it.
+    let gus = call(a, "gus", "GET", "/api/v1/library?location=shared", Value::Null).json();
+    assert_eq!(gus["entries"], json!([]), "{gus}");
 }
