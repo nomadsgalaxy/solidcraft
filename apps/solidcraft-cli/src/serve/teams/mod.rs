@@ -12,6 +12,7 @@ pub mod comments;
 pub mod directory;
 mod library;
 pub mod links;
+mod presence;
 mod public;
 pub mod trash;
 
@@ -74,6 +75,7 @@ pub struct Teams {
     comments: comments::Comments,
     activity: activity::Activity,
     recent: library::Recent,
+    presence: presence::Presence,
 }
 
 fn bad(msg: impl Into<String>) -> HttpError {
@@ -191,6 +193,7 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("library", Gate::Any, false),
     ("recent.add", Gate::Any, false),
     ("recent.clear", Gate::Any, false),
+    ("presence.mark", Gate::Any, false),
     ("attention", Gate::Any, false),
 ];
 
@@ -245,6 +248,7 @@ impl Teams {
             comments: comments::Comments::open(state)?,
             activity: activity::Activity::open(state),
             recent: library::Recent::open(state),
+            presence: presence::Presence::default(),
         })
     }
 
@@ -477,8 +481,18 @@ impl Teams {
             "library" => ok(self.library(env, c, args)?),
             "recent.add" => self.recent_add(env, c, args).map(|()| (204, Value::Null)),
             "recent.clear" => self.recent_clear(c).map(|()| (204, Value::Null)),
+            "presence.mark" => ok(self.presence_mark(env, c, args)?),
             "attention" => ok(self.attention(c)?),
-            "item" => ok(self.item(env, c, need(args, "path")?)?),
+            "item" => {
+                let path = need(args, "path")?;
+                let mut item = self.item(env, c, path)?;
+                if item["kind"] == "file"
+                    && let (Some(o), Value::Object(more)) = (item.as_object_mut(), self.where_used(env, c, path.trim_matches('/'))?)
+                {
+                    o.extend(more);
+                }
+                ok(item)
+            }
             "owners.get" => ok(self.owners_get(env, c, arg(args, "path").unwrap_or(""))?),
             "owners.set" => ok(self.owner_set(c, need(args, "path")?, need(args, "user")?)?),
             "users.list" => ok(self.users_list(c, args)?),
@@ -1853,6 +1867,7 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
         ("GET", ["attention"]) => "attention",
         ("POST", ["me", "recent"]) => "recent.add",
         ("DELETE", ["me", "recent"]) => "recent.clear",
+        ("POST", ["presence"]) => "presence.mark",
         ("GET", ["notifications"]) => "notifications",
         ("POST", ["notifications:read"]) => "notifications.read",
         (m, ["comments", ..]) => {
@@ -2173,6 +2188,7 @@ mod tests {
                 "library",
                 "recent.add",
                 "recent.clear",
+                "presence.mark",
                 "attention",
             ],
             "what a Viewer may run changed: decide it here"

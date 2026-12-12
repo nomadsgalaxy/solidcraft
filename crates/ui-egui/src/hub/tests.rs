@@ -18,6 +18,9 @@ fn node(id: NodeId, parent: Option<NodeId>, name: &str, folder: bool) -> Node {
         versions: vec![],
         uses: vec![],
         drawings: vec![],
+        used_in: vec![],
+        opened_by: vec![],
+        hidden: Default::default(),
     }
 }
 fn catalog() -> Hub {
@@ -386,10 +389,22 @@ fn insert_menu_and_drag_pictures() {
     let previous = solidcraft_theme::is_dark();
     for dark in [false, true] {
         solidcraft_theme::set_dark(dark);
-        for scene in ["menu", "drag"] {
+        for scene in ["menu", "drag", "used-in"] {
             let mut app = crate::test_support::sample_app();
             let ctx = crate::fonts::test_context();
             fixture(&mut app);
+            if scene == "used-in" {
+                let catalog = &mut app.hub.hubs[0];
+                catalog.capabilities.uses = true;
+                let mut frame = node(5, Some(NodeId::MAX), "Frame.sc", false);
+                frame.key = "example-5".into();
+                catalog.nodes.push(frame);
+                let bracket = catalog.nodes.iter_mut().find(|n| n.id == 4).unwrap();
+                bracket.opened_by = vec![provider::Opener { name: "Ann".into(), since: Some(Saved::Timestamp(1_797_000_000_000)) }];
+                bracket.used_in = vec![5];
+                bracket.hidden = provider::Hidden { opened_by: 0, uses: 0, used_in: 2 };
+                app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::UsedIn });
+            }
             app.preferences.theme = if dark { "dark" } else { "light" }.into();
             app.ui.dark = dark;
             ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });

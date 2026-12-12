@@ -88,6 +88,23 @@ pub struct Node {
     pub versions: Vec<Version>,
     pub uses: Vec<NodeId>,
     pub drawings: Vec<NodeId>,
+    /// The designs that insert this one.
+    pub used_in: Vec<NodeId>,
+    /// Who else has it open, longest first.
+    pub opened_by: Vec<Opener>,
+    /// What the hub knows is there but this account may not see.
+    pub hidden: Hidden,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Opener {
+    pub name: String,
+    pub since: Option<Saved>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Hidden {
+    pub opened_by: usize,
+    pub uses: usize,
+    pub used_in: usize,
 }
 impl Node {
     pub fn is_folder(&self) -> bool {

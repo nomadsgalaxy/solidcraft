@@ -122,7 +122,9 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
 }
 
 fn face(app: &mut SolveApp, hub: &HubState, _ctx: &egui::Context, node: &Node, _now: f64) -> Face {
-    let detail = if hub.query().is_some() {
+    let detail = if let Some(open) = opened_by(node) {
+        open
+    } else if hub.query().is_some() {
         node.location.clone()
     } else if node.is_folder() {
         node.count.map(|n| if n == 1 { tr!("hub.files_one").to_owned() } else { tr!("hub.files", n = &n.to_string()) }).unwrap_or_default()
@@ -172,6 +174,25 @@ pub(super) fn kind_icon(node: &Node) -> &'static str {
         Kind::File => "new",
         Kind::Design { form: Form::Unknown } => "component",
     }
+}
+
+/// Who else has it open, in a line: the first by name and since when, how many more, and those
+/// this account may not see only counted. `None` when nobody else has it open.
+pub(super) fn opened_by(node: &Node) -> Option<String> {
+    let hidden = node.hidden.opened_by;
+    let Some(first) = node.opened_by.first() else {
+        return match hidden {
+            0 => None,
+            1 => Some(tr!("hub.opened_by_hidden_one").to_owned()),
+            n => Some(tr!("hub.opened_by_hidden", n = &n.to_string())),
+        };
+    };
+    let more = node.opened_by.len() - 1 + hidden;
+    Some(if more == 0 {
+        tr!("hub.opened_by", name = &first.name, when = &first.since.map(saved).unwrap_or_default())
+    } else {
+        tr!("hub.opened_by_more", name = &first.name, n = &more.to_string())
+    })
 }
 
 /// When a design was last saved; nothing for a folder.
@@ -381,7 +402,7 @@ fn compact_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &
     } else {
         crate::icons::paint_icon(ui.painter(), icon, kind_icon(node), 1.0);
     }
-    let detail = if node.is_folder() || hub.query().is_some() { face.detail.clone() } else { last_saved(node) };
+    let detail = if node.is_folder() || hub.query().is_some() { face.detail.clone() } else { opened_by(node).unwrap_or_else(|| last_saved(node)) };
     let font = FontId::proportional(t.font_small);
     let wide = ui.painter().layout_no_wrap(detail.clone(), font.clone(), t.text_dim).size().x.ceil() + 1.0;
     let mark = pos2(rect.right() - t.space_12, rect.center().y);
@@ -424,7 +445,7 @@ fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fac
     let mark = pos2(rect.right() - t.space_10, rect.center().y);
     let end = mark.x - t.space_10;
     let handle = format!("hub:{}", node.name);
-    let secondary = if folder { face.detail.clone() } else { last_saved(node) };
+    let secondary = if folder { face.detail.clone() } else { opened_by(node).unwrap_or_else(|| last_saved(node)) };
     let row = ui_kit::Row {
         depth,
         fold: folder.then(|| hub.unfolded.contains(&node.id)),
@@ -487,6 +508,9 @@ mod tests {
             versions: vec![],
             uses: vec![],
             drawings: vec![],
+            used_in: vec![],
+            opened_by: vec![],
+            hidden: Default::default(),
         }
     }
 
@@ -523,6 +547,15 @@ mod tests {
         app.home.open = false;
         app.session.read_only = true;
         assert_eq!(insert_item(&mut app, &design).tip.as_deref(), Some(tr!("hub.insert_needs_design")));
+
+        let mut open = file(Kind::Design { form: Form::Part }, true);
+        assert!(opened_by(&open).is_none());
+        open.hidden.opened_by = 1;
+        assert_eq!(opened_by(&open).as_deref(), Some(tr!("hub.opened_by_hidden_one")));
+        open.opened_by = vec![super::super::provider::Opener { name: "Ann".into(), since: Some(Saved::Timestamp(1_797_000_000_000)) }];
+        assert_eq!(opened_by(&open), Some(tr!("hub.opened_by_more", name = "Ann", n = "1")));
+        open.hidden.opened_by = 0;
+        assert_eq!(opened_by(&open), Some(tr!("hub.opened_by", name = "Ann", when = &saved(Saved::Timestamp(1_797_000_000_000)))));
 
         let folder = file(Kind::Folder, false);
         let face = face(&mut app, &HubState::default(), &egui::Context::default(), &folder, 0.0);

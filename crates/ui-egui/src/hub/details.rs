@@ -26,6 +26,7 @@ pub(super) enum Tab {
     Summary,
     Versions,
     Uses,
+    UsedIn,
     Drawings,
 }
 
@@ -92,8 +93,9 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
                     versions(&mut inner, node);
                     None
                 }
-                Tab::Uses => links(hub, &mut inner, &node.uses, tr!("hub.uses_none")),
-                Tab::Drawings => links(hub, &mut inner, &drawings(hub, node), tr!("hub.drawings_none")),
+                Tab::Uses => links(hub, &mut inner, &node.uses, node.hidden.uses, tr!("hub.uses_none")),
+                Tab::UsedIn => links(hub, &mut inner, &node.used_in, node.hidden.used_in, tr!("hub.used_in_none")),
+                Tab::Drawings => links(hub, &mut inner, &drawings(hub, node), 0, tr!("hub.drawings_none")),
             };
         });
     match &mut hub.details {
@@ -131,6 +133,9 @@ fn metadata(ui: &mut Ui, node: &Node) {
             ui_kit::value_row(ui, tr!("library.size"), &tr!("library.bytes", n = &size.to_string()));
         }
         ui_kit::value_row(ui, tr!("library.location"), &node.location);
+        if let Some(open) = super::items::opened_by(node) {
+            ui_kit::value_row(ui, tr!("hub.opened_by_label"), &open);
+        }
         ui_kit::value_row(
             ui,
             tr!("library.access"),
@@ -168,7 +173,8 @@ fn tabs(hub: &HubState, ui: &Ui, strip: Rect, node: &Node, tab: &mut Tab) {
     let all = [
         (Tab::Summary, "hub:tab_summary", tr!("hub.summary"), 0, true),
         (Tab::Versions, "hub:tab_versions", tr!("hub.versions"), node.versions.len(), caps.versions),
-        (Tab::Uses, "hub:tab_uses", tr!("hub.uses"), node.uses.len(), caps.uses),
+        (Tab::Uses, "hub:tab_uses", tr!("hub.uses"), node.uses.len() + node.hidden.uses, caps.uses),
+        (Tab::UsedIn, "hub:tab_used_in", tr!("hub.used_in"), node.used_in.len() + node.hidden.used_in, caps.uses),
         (Tab::Drawings, "hub:tab_drawings", tr!("hub.drawings"), node.drawings.len(), caps.drawings),
     ];
     let mut x = strip.left();
@@ -191,6 +197,10 @@ fn tabs(hub: &HubState, ui: &Ui, strip: Rect, node: &Node, tab: &mut Tab) {
         );
         let width = name.rect.width() + t.space_4 + count.rect.width() + 2.0 * t.space_8;
         let rect = Rect::from_min_size(pos2(x, strip.top()), vec2(width, strip.height()));
+        // A tab this hub doesn't offer gives way when the strip runs out of room.
+        if !enabled && rect.right() > strip.right() {
+            continue;
+        }
         let response = ui.interact(rect, Id::unique(("sc_hub_tab", handle)), if enabled { Sense::click() } else { Sense::hover() });
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
         crate::scenario::publish_target(handle, rect);
@@ -265,11 +275,18 @@ fn versions(ui: &mut Ui, node: &Node) {
 }
 
 /// Other designs or drawings, each a click from being opened, or what to say when there are none.
-fn links(hub: &HubState, ui: &mut Ui, ids: &[NodeId], none: &str) -> Option<Act> {
+/// `hidden` more are there that this account may not see: they're only counted.
+fn links(hub: &HubState, ui: &mut Ui, ids: &[NodeId], hidden: usize, none: &str) -> Option<Act> {
     let t = Tokens::get();
     let nodes: Vec<&Node> = ids.iter().filter_map(|id| hub.hub()?.node(*id)).collect();
+    let unseen = match hidden {
+        0 => None,
+        1 => Some(tr!("hub.hidden_designs_one").to_owned()),
+        n => Some(tr!("hub.hidden_designs", n = &n.to_string())),
+    };
     if nodes.is_empty() {
-        ui.painter().text(ui.max_rect().center(), Align2::CENTER_CENTER, none, FontId::proportional(t.font_label), t.text_dim);
+        let text = unseen.unwrap_or_else(|| none.to_owned());
+        ui.painter().text(ui.max_rect().center(), Align2::CENTER_CENTER, text, FontId::proportional(t.font_label), t.text_dim);
         return None;
     }
     let mut act = None;
@@ -293,6 +310,10 @@ fn links(hub: &HubState, ui: &mut Ui, ids: &[NodeId], none: &str) -> Option<Act>
             if response.clicked() {
                 act = Some(Act::Open(node.id));
             }
+        }
+        if let Some(unseen) = &unseen {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINK_ROW), Sense::hover());
+            ui_kit::paint_text(ui, rect.shrink2(vec2(t.space_12, 0.0)), unseen, FontId::proportional(t.font_small), t.text_dim, false);
         }
     });
     act

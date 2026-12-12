@@ -62,7 +62,7 @@ fn display(t: &Teams, rel: &str) -> Value {
 }
 
 /// The row for `rel` (a file or folder under the data folder), or `None` when it's gone.
-fn row(env: &Env, rel: &str) -> Option<Value> {
+pub(super) fn row(env: &Env, rel: &str) -> Option<Value> {
     let meta = std::fs::symlink_metadata(env.root.join(rel)).ok()?;
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if meta.is_dir() {
@@ -234,6 +234,13 @@ impl Teams {
             let item = r["path"].as_str().and_then(|p| self.item(env, c, p).ok());
             r["owner"] = item.as_ref().map_or(Value::Null, |i| i["owner"].clone());
             r["can"] = item.as_ref().map_or(Value::Null, |i| i["can"].clone());
+            if r["kind"] == "file"
+                && let Some(p) = r["path"].as_str().map(str::to_string)
+            {
+                let (people, hidden) = self.opened_by(c, &p);
+                r["opened_by"] = people;
+                r["opened_by_hidden"] = json!(hidden);
+            }
         }
         let needle = filter.to_lowercase();
         rows.retain(|r| r["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&needle)));

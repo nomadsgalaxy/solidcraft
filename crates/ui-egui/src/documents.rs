@@ -3642,7 +3642,14 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         };
         format!("{} · {window}", locale.given_name(&app.session.doc.name))
     });
-    let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
+    // A team design someone else has open too says who.
+    let shared = (child_title.is_none() && !no_design)
+        .then(|| {
+            let design = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&app.session.doc.name);
+            crate::teams::title_with_presence(app, &design)
+        })
+        .flatten();
+    let name = child_title.as_deref().or(shared.as_deref()).or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
     if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }

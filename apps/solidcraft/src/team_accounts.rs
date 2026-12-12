@@ -1250,6 +1250,7 @@ fn review_request(
             || (request.method == "PUT" && request.endpoint.starts_with("/folder/"))
             || (request.method == "DELETE" && (request.endpoint.starts_with("/folder/") || request.endpoint.starts_with("/files/")))
             || (request.method == "POST" && request.endpoint.starts_with("/files/") && request.endpoint.ends_with(":move"))
+            || (request.method == "POST" && request.endpoint == "/presence")
             || matches!(request.endpoint.as_str(), "/attention" | "/me/recent" | "/notifications" | "/notifications:read"))
     {
         return Err(solidcraft_ui_egui::tr!("library.local_request_refused").into());

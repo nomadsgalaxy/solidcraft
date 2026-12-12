@@ -1,6 +1,17 @@
 {
   "en": {
+    "hub.hidden_designs": "{n} designs you can't see",
+    "hub.hidden_designs_one": "1 design you can't see",
     "hub.insert_designs_only": "Only designs can go into an assembly",
-    "hub.insert_into_assembly": "Insert into assembly"
+    "hub.insert_into_assembly": "Insert into assembly",
+    "hub.opened_by": "Open by {name} since {when}",
+    "hub.opened_by_hidden": "Open by {n} people you can't see",
+    "hub.opened_by_hidden_one": "Open by someone you can't see",
+    "hub.opened_by_label": "Open by",
+    "hub.opened_by_more": "Open by {name} and {n} more",
+    "hub.title_opened_by": "{design} (also open by {who})",
+    "hub.title_opened_by_others": "{design} (also open by {n} others)",
+    "hub.used_in": "Used in",
+    "hub.used_in_none": "No design uses this one yet"
   }
 }
