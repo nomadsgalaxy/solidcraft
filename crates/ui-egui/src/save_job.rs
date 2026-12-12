@@ -325,11 +325,11 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
     } else if let Some(path) = copy.path.as_deref() {
         app.home.add_recent(path);
         crate::home::remember_session(&mut app.home, &copy);
-        let status = tr!(app, "ui.design_saved", path = crate::display_user_path(path));
+        let status = tr!(app, "ui.design_saved", path = &app.display_file_location(path));
         app.set_localized_status(status, false);
     }
     if dirty && let Some(path) = copy.path.as_deref() {
-        let status = tr!(app, "ui.browser_saved_earlier", path = crate::display_user_path(path));
+        let status = tr!(app, "ui.browser_saved_earlier", path = &app.display_file_location(path));
         app.set_localized_status(status, false);
     }
     show_warning(app, &result);
@@ -437,7 +437,7 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
                 finish_result(app, command, &r);
             } else if r.is_ok() {
                 if let Some(path) = background_saved_path.as_deref() {
-                    let status = tr!(app, "ui.design_saved", path = crate::display_user_path(path));
+                    let status = tr!(app, "ui.design_saved", path = &app.display_file_location(path));
                     app.set_localized_status(status, false);
                 }
                 offer_container(app, &r);
@@ -526,7 +526,7 @@ fn report_save_all_status(
     let skipped_count = skipped.len();
     let status = match (saved_count, skipped_count) {
         (0, 0) => tr!(app, "ui.save_all_nothing").to_string(),
-        (1, 0) => tr!(app, "ui.design_saved", path = crate::display_user_path(&saved_paths[0])),
+        (1, 0) => tr!(app, "ui.design_saved", path = &app.display_file_location(&saved_paths[0])),
         (n, 0) => tr!(app, "ui.save_all_saved", count = &n.to_string()),
         (0, k) => {
             let reasons = save_all_reasons_summary(app, skipped);
@@ -987,6 +987,25 @@ mod tests {
             item: serde_json::from_value(json!({"id":"part.solidcraft","path":"part.solidcraft","name":"part.solidcraft","kind":"file","can":{"view":true,"download":true,"edit":true}})).unwrap(),
             engine_path: path.into(),
         }
+    }
+
+    #[test]
+    fn team_save_notices_use_the_bound_name_instead_of_the_cache_path() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("team-files/cache/part.solidcraft").to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        h.app.teams.bindings.insert(h.app.session.uid, team_binding(&path));
+        h.app.finish_host_command("file.save", &Ok(json!({"path":path})));
+        let expected = tr!("ui.design_saved", path = "part.solidcraft");
+        assert_eq!(h.app.status.as_ref().unwrap().0, expected);
+        super::report_save_all_status(&mut h.app, std::slice::from_ref(&path), &[], &[], 0);
+        assert_eq!(h.app.status.as_ref().unwrap().0, expected);
+        // Background saves can resolve a binding even after its tab has closed.
+        h.app.teams.bindings.clear();
+        let cached = path.clone();
+        h.app.services.remote_binding = Some(Box::new(move |candidate| (candidate == cached).then(|| team_binding(candidate))));
+        assert_eq!(h.app.display_file_location(&path), "part.solidcraft");
+        assert_eq!(h.app.display_file_location("/local/team-files/design.solidcraft"), "/local/team-files/design.solidcraft");
     }
 
     #[test]

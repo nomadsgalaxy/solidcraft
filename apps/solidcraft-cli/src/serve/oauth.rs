@@ -236,6 +236,10 @@ fn esc(s: &str) -> String {
 
 /// A small page of serve's own, never framed and running no script.
 pub fn page(status: u16, title: &str, body_html: &str) -> Response {
+    page_with_form_action(status, title, body_html, "'self'")
+}
+
+fn page_with_form_action(status: u16, title: &str, body_html: &str, form_action: &str) -> Response {
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
          <title>{t}</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem}}\
@@ -247,7 +251,7 @@ pub fn page(status: u16, title: &str, body_html: &str) -> Response {
         .with("X-Frame-Options", "DENY")
         .with("X-Content-Type-Options", "nosniff")
         .with("Referrer-Policy", "no-referrer")
-        .with("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+        .with("Content-Security-Policy", format!("default-src 'none'; style-src 'unsafe-inline'; form-action {form_action}; frame-ancestors 'none'"))
 }
 
 /// A refusal as a page.
@@ -272,6 +276,17 @@ fn port_of(redirect: &str) -> &str {
 impl OAuth {
     /// Note `ask` for `who` and answer the page that asks them to approve it.
     pub fn approval_page(&self, who: &Identity, name: Option<&str>, ask: Ask) -> Result<Response, HttpError> {
+        if !loopback_redirect(&ask.redirect) {
+            return Err(HttpError::new(400, "the app's address must be a loopback redirect"));
+        }
+        let authority = ask
+            .redirect
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(authority, _)| authority)
+            .ok_or_else(|| HttpError::new(400, "the app's address must be a loopback redirect"))?;
+        // Chromium checks the form's redirect too. Allow only this validated listener's origin.
+        let form_action = format!("'self' http://{authority}");
         let id = solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers"))?;
         let t = now();
         let mut pending = self.pending.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
@@ -295,7 +310,7 @@ impl OAuth {
             port = esc(port_of(&ask.redirect)),
         );
         pending.push(Pending { id, user: who.id.clone(), groups: who.groups.clone(), ask, expires: t + CODE_SECS });
-        Ok(page(200, "Sign in SolidCraft", &body))
+        Ok(page_with_form_action(200, "Sign in SolidCraft", &body, &form_action))
     }
 
     /// The approval page's answer: where the browser goes back to the app.
@@ -479,6 +494,30 @@ mod tests {
         ] {
             assert!(!loopback_redirect(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn approval_csp_allows_only_the_validated_loopback_origin() {
+        let who = Identity { id: "member".into(), email: None, source: super::super::auth::Source::Proxy, groups: vec![] };
+        for (redirect, origin) in
+            [("http://127.0.0.1:43111/oauth/callback", "http://127.0.0.1:43111"), ("http://[::1]:43222/oauth/callback", "http://[::1]:43222")]
+        {
+            let request = ask(&q(&[
+                ("response_type", "code"),
+                ("client_id", CLIENT_ID),
+                ("redirect_uri", redirect),
+                ("state", "0123456789abcdef"),
+                ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+                ("code_challenge_method", "S256"),
+            ]))
+            .unwrap();
+            let response = OAuth::default().approval_page(&who, None, request).unwrap();
+            let policies: Vec<_> =
+                response.headers.iter().filter(|(name, _)| *name == "Content-Security-Policy").map(|(_, value)| value.as_str()).collect();
+            assert_eq!(policies, vec![format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {origin}; frame-ancestors 'none'")]);
+        }
+        let refusal = page(400, "Can't sign in", "");
+        assert!(refusal.headers.iter().any(|(name, value)| *name == "Content-Security-Policy" && value.contains("form-action 'self';")));
     }
 
     #[test]

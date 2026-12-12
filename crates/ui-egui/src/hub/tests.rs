@@ -112,6 +112,44 @@ fn malformed_tree_parent_cycles_are_bounded() {
     assert!(rows.len() <= 2_000);
 }
 #[test]
+fn access_problems_never_render_as_an_empty_folder() {
+    for connection in [Connection::Expired, Connection::SignedOut, Connection::Disconnected] {
+        for cached in [false, true] {
+            let mut app = crate::test_support::sample_app();
+            fixture(&mut app);
+            let mut hub = std::mem::take(&mut app.hub);
+            hub.hubs[0].connection = connection;
+            hub.motion = Some(Motion { from: HashMap::new(), shift: 1.0, start: 0.0 });
+            hub.flash = Some((4, 0.0));
+            if !cached {
+                hub.hubs[0].nodes.clear();
+            }
+            let ctx = crate::fonts::test_context();
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+                    items::show(&mut app, &mut hub, ui, 0.0);
+                }));
+            }
+            let output = output.unwrap();
+            let labels: Vec<_> = crate::test_support::text_shapes(&output).map(|text| text.galley.text()).collect();
+            let expected = match connection {
+                Connection::Expired => tr!("library.session_expired_status"),
+                Connection::SignedOut => tr!("library.signed_out"),
+                _ => tr!("library.disconnected_status"),
+            };
+            assert!(labels.contains(&expected), "{connection:?}: {labels:?}");
+            assert!(!labels.contains(&tr!("hub.empty")) && !labels.contains(&tr!("hub.no_match")));
+            assert!(hub.visible.is_empty());
+            assert!(hub.motion.is_none() && hub.flash.is_none(), "blocked lists must stop requesting animation frames");
+            if connection != Connection::Disconnected {
+                assert!(labels.contains(&tr!("library.sign_in")));
+            }
+        }
+    }
+}
+
+#[test]
 fn phone_hub_keeps_save_failure_notices_readable() {
     let mut h = crate::scenario::Harness::new();
     fixture(&mut h.app);
@@ -141,7 +179,7 @@ fn real_panel_layouts_cover_desktop_phone_themes_and_optional_details() {
     for dark in [false, true] {
         solidcraft_theme::set_dark(dark);
         for (device, width, height) in [("desktop", 1280.0, 720.0), ("phone", 390.0, 844.0)] {
-            for scene in ["root", "large", "compact", "grid", "tree", "details", "disconnected"] {
+            for scene in ["root", "large", "compact", "grid", "tree", "details", "disconnected", "expired", "signed_out"] {
                 let mut app = crate::test_support::sample_app();
                 let ctx = crate::fonts::test_context();
                 fixture(&mut app);
@@ -163,6 +201,10 @@ fn real_panel_layouts_cover_desktop_phone_themes_and_optional_details() {
                     }
                     "details" => app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary }),
                     "disconnected" => app.hub.hubs[0].connection = Connection::Disconnected,
+                    "expired" | "signed_out" => {
+                        app.hub.hubs[0].connection = if scene == "expired" { Connection::Expired } else { Connection::SignedOut };
+                        app.hub.hubs[0].nodes.clear();
+                    }
                     _ => {}
                 }
                 let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));

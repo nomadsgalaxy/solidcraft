@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
-use super::provider::{Form, Kind, Node, Saved, Sync};
+use super::provider::{Connection, Form, Kind, Node, Request, Saved, Sync};
 use super::{Act, HubState, View, animated, details, name_error, name_field, turning_arrows};
 use crate::SolveApp;
 use crate::ui_kit::{self, BackingTooltipExt as _, Item, Menu, PartCard, PartCardSize, PartFace, PreviewArt};
@@ -40,6 +40,23 @@ struct Face {
 
 pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) -> Option<Act> {
     hub.visible.clear();
+    if let Some(connection) = hub.hub().map(|hub| hub.connection).filter(|connection| *connection != Connection::Connected) {
+        hub.places.clear();
+        hub.motion = None;
+        hub.flash = None;
+        let text = match connection {
+            Connection::Expired => tr!("library.session_expired_status"),
+            Connection::SignedOut => tr!("library.signed_out"),
+            _ => tr!("library.disconnected_status"),
+        };
+        ui_kit::text(ui, text, ui_kit::Text::Inline);
+        if matches!(connection, Connection::Expired | Connection::SignedOut)
+            && ui_kit::button(ui, tr!("library.sign_in"), ui_kit::Button::Primary).clicked()
+        {
+            hub.ui_requests.push(Request::Connect);
+        }
+        return None;
+    }
     let ctx = ui.ctx().clone();
     let t = Tokens::get();
     if hub.motion.as_ref().is_some_and(|m| (now - m.start) as f32 > MOVE_S + STAGGER_S * STAGGERED as f32) || !animated(&ctx) {

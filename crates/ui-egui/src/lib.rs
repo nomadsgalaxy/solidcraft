@@ -2956,6 +2956,17 @@ impl SolveApp {
         self.finish_command_inner(id, r, false);
     }
 
+    /// A bound team's file name belongs in notices, never its private transport cache path.
+    pub(crate) fn display_file_location(&self, path: &str) -> String {
+        if let Some(binding) = self.teams.bindings.values().find(|binding| binding.engine_path == path) {
+            return binding.item.name.clone();
+        }
+        if let Some(binding) = self.services.remote_binding.as_ref().and_then(|resolve| resolve(path)) {
+            return binding.item.name;
+        }
+        display_user_path(path).to_owned()
+    }
+
     fn finish_command_inner(&mut self, id: &str, r: &Result<Value, String>, notify_live_save: bool) {
         let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
         issue_report::ticket::record_step(self, id, r);
@@ -3055,7 +3066,7 @@ impl SolveApp {
                         // an earlier signature is in the file but does not cover this save.
                         let signature = v.get("signature").and_then(Value::as_object);
                         let earlier = signature.is_none() && self.session.provenance_chain.as_ref().is_some_and(|chain| !chain.records.is_empty());
-                        let shown = display_user_path(&p);
+                        let shown = self.display_file_location(&p);
                         let saved = match signature {
                             Some(signature) => {
                                 let key = signature
@@ -3063,10 +3074,10 @@ impl SolveApp {
                                     .and_then(Value::as_str)
                                     .or_else(|| signature.get("fingerprint").and_then(Value::as_str))
                                     .unwrap_or("");
-                                tr!(self, "ui.design_saved_signed", path = shown, key = key)
+                                tr!(self, "ui.design_saved_signed", path = &shown, key = key)
                             }
-                            None if earlier => tr!(self, "ui.design_saved_earlier_signature", path = shown),
-                            None => tr!(self, "ui.design_saved", path = shown),
+                            None if earlier => tr!(self, "ui.design_saved_earlier_signature", path = &shown),
+                            None => tr!(self, "ui.design_saved", path = &shown),
                         };
                         self.set_localized_status(saved, false);
                         self.say_link_open_warning(v);

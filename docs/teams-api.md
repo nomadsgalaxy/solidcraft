@@ -721,9 +721,12 @@ same refusal (as a page). A bad `client_id` or `redirect_uri` is an error page a
 redirect. Any other bad parameter redirects back with `error=invalid_request` and the `state`.
 
 Otherwise it answers a page (`text/html`, `X-Frame-Options: DENY`, `Content-Security-Policy:
-default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`,
+default-src 'none'; style-src 'unsafe-inline'; form-action 'self' <validated-loopback-origin>; frame-ancestors 'none'`,
 `Cache-Control: no-store`) naming the account, the device and the loopback port, with Allow and
-Deny. The page holds a one-use request id that expires with the code's 2 minutes.
+Deny. The additional form target is the request's exact validated loopback origin, including its
+port (`http://127.0.0.1:<port>` or `http://[::1]:<port>`), with no wildcard. This lets Chromium
+follow the form's redirect back to the app. The page holds a one-use request id that expires
+with the code's 2 minutes.
 
 ### 2. `POST /oauth/authorize` (the page's form)
 
