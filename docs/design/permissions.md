@@ -324,6 +324,8 @@ they're right from the start once folder and file entries exist.
 | Release your own reservation | the holder | Always, even after losing write. |
 | Break someone else's reservation | new ability `reservations.break`, default for `manager` (and admin) | Writes its own audit line. A team can give it to `creator` in its role definitions. Because it's an ability in a role, a project or folder entry can give it locally. |
 | Save over someone else's reservation | refused, for everyone including admins | An admin breaks it first, which leaves the audit line. |
+| Say you have a file open (presence) | `files.view` | Same visibility as its details. Others see your name only if they're in a team with you; otherwise they only see a count. |
+| See which designs use a file (where used) | `files.view` on each design | Designs the viewer can't see are counted, never named. |
 
 Two rules carried over from shares' "Deny wins":
 

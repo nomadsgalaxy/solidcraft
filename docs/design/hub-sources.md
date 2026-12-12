@@ -227,6 +227,31 @@ other backend will:
 
 Reviews (ask someone to accept a change) follow later on the same pattern.
 
+#### Presence and where used
+
+Two lighter pieces sit next to versions and reservations. Both are built on the `hub-insert` branch.
+
+- **Opened by.** The app tells the server which team files it has open (`POST /presence {path,
+  open}`) and says it again every 30 seconds while the file stays open. The server keeps this in
+  memory only and forgets anyone it hasn't heard from in 90 seconds, so a crashed app drops off on
+  its own. The listing row and `GET /item` carry `opened_by` (who, since when), and the open design's
+  window title says "Bracket (also open by Ann)". Nothing is locked: anyone can still open and save.
+  Reservations build on this later. A reservation is an "opened by" that also blocks someone else's
+  save, so Reserve can be offered from that same line.
+- **Used in and Uses.** Insert into assembly saves a reference with each linked component (backend,
+  server, team path, revision). The server reads those references from the designs it holds and
+  answers both directions in `GET /item`: `used_in` (designs that insert this file) and `uses`
+  (files this design inserts). The details card shows them in its Uses and Used in tabs, and opening
+  one opens that design. For now the server reads every design again after any file changes. That's
+  fine for a team's server, but once servers hold tens of thousands of designs it should keep the
+  index up to date one saved file at a time.
+- **Permissions.** Both only name people and designs the viewer may see. A design is shown when
+  the viewer sees its path. A person is shown when they're in a team the viewer sees. Everything
+  else is counted: "Used in 2 designs you can't see", "Open by someone you can't see". Saying
+  you have a file open needs the same visibility as reading its details, so a hidden file is still
+  a 404. When the permission resolver lands, these checks ask it about the item, the same as
+  versions do (see [permissions.md](permissions.md#versions-and-reservations)).
+
 ### Git repository as a project
 
 #### What maps to what
