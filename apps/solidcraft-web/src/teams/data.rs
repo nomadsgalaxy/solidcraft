@@ -65,6 +65,7 @@ impl Bridge {
                         count: None,
                         etag: binding_files.server.etags.borrow().get(path).cloned(),
                         thumbnail: false,
+                        links: Default::default(),
                         can: provider::Capabilities { view: true, download: true, edit: true, ..Default::default() },
                     })
                 })?;

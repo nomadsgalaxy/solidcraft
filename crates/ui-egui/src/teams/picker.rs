@@ -118,6 +118,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 count: None,
                                 etag: None,
                                 thumbnail: false,
+                                links: Default::default(),
                                 can: provider::Capabilities { view: true, download: true, edit: true, comment: true, ..Default::default() },
                             });
                         }

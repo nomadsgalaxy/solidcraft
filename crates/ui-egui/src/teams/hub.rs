@@ -108,12 +108,13 @@ impl Adapter {
                 .collect()
         };
         let empty = Vec::new();
-        let uses = link(entry.as_ref().map_or(&empty, |entry| &entry.uses));
-        let used_in = link(entry.as_ref().map_or(&empty, |entry| &entry.used_in));
+        let uses = link(entry.as_ref().map_or(&empty, |entry| &entry.links.uses));
+        let used_in = link(entry.as_ref().map_or(&empty, |entry| &entry.links.used_in));
         let opened_by = entry
             .as_ref()
             .map(|entry| {
                 entry
+                    .links
                     .opened_by
                     .iter()
                     .map(|o| view::Opener {
@@ -124,9 +125,9 @@ impl Adapter {
             })
             .unwrap_or_default();
         let hidden = entry.as_ref().map_or_else(Default::default, |entry| view::Hidden {
-            opened_by: entry.opened_by_hidden,
-            uses: entry.uses_hidden,
-            used_in: entry.used_in_hidden,
+            opened_by: entry.links.opened_by_hidden,
+            uses: entry.links.uses_hidden,
+            used_in: entry.links.used_in_hidden,
         });
         let node = view::Node {
             key: entry.as_ref().map(|entry| entry.id.0.clone()).unwrap_or_else(|| name_of_location(&location)),

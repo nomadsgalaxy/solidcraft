@@ -1611,6 +1611,7 @@ mod web {
                             count: None,
                             etag: files.server.etags.borrow().get(&key).cloned(),
                             thumbnail: false,
+                            links: Default::default(),
                             can: solidcraft_ui_egui::parts_library::provider::Capabilities {
                                 view: true,
                                 download: true,

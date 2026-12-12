@@ -69,7 +69,13 @@ pub struct Entry {
     pub thumbnail: bool,
     #[serde(default)]
     pub can: Capabilities,
-    /// Who else has it open, as far as the caller may see them, and how many more there are.
+    /// Who has it open and the designs it's linked with (empty where the server doesn't say).
+    #[serde(flatten, default)]
+    pub links: Links,
+}
+/// Who else has an item open, as far as the caller may see them, and how many more there are.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Links {
     #[serde(default)]
     pub opened_by: Vec<Opener>,
     #[serde(default)]

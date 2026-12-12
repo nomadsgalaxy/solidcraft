@@ -354,7 +354,7 @@ fn browser_drop(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::get();
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("sc_hub_drop")))
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("sc_hub_drop")))
         .rect_stroke(browser, t.radius_md, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
     if ctx.input(|i| i.pointer.primary_released())
         && let Some(dragged) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
