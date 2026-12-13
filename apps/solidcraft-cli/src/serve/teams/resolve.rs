@@ -193,7 +193,8 @@ impl Directory {
                 }
             }
         }
-        if roles.contains(&GlobalRole::Auditor) {
+        // An admin's own server origin already covers what auditing reads: it's listed once.
+        if roles.contains(&GlobalRole::Auditor) && !s.admin {
             s.allows.push(Origin::new("server", String::new(), me.clone(), Level::Read));
             s.barriers.clear();
         }

@@ -206,6 +206,9 @@ impl Teams {
                 for (key, kind) in [("folders", "folder"), ("files", "file")] {
                     for e in v.get(key).and_then(Value::as_array).into_iter().flatten() {
                         let Some(p) = e["path"].as_str() else { continue };
+                        if kind == "folder" && super::collab::dead_end(&c.reach, p) {
+                            continue;
+                        }
                         let mut r = e.clone();
                         r["id"] = json!(p);
                         r["kind"] = json!(kind);

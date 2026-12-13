@@ -610,6 +610,35 @@ fn a_call_for_another_account_changes_nothing() {
     assert_eq!(r.status, 409);
 }
 
+/// The real reply the desktop app's tests read (`tests/fixtures/teams/`), so a change to what the
+/// server sends shows up there too. Times, sizes and tags change from run to run and are left as
+/// they were captured. `TEAMS_REPLIES_BLESS=1` writes the reply as it is now.
+fn pinned_reply(name: &str, reply: &Value) {
+    fn steady(v: &Value) -> Value {
+        match v {
+            Value::Object(o) => o
+                .iter()
+                .map(|(k, v)| {
+                    (k.clone(), if matches!(k.as_str(), "since" | "modified" | "etag" | "size") && !v.is_null() { json!(0) } else { steady(v) })
+                })
+                .collect(),
+            Value::Array(a) => a.iter().map(steady).collect(),
+            other => other.clone(),
+        }
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/teams").join(name);
+    if std::env::var_os("TEAMS_REPLIES_BLESS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string_pretty(reply).unwrap() + "\n").unwrap();
+    }
+    let pinned: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        steady(reply),
+        steady(&pinned),
+        "{name}: the server's reply changed; run with TEAMS_REPLIES_BLESS=1 and check the desktop tests that read it"
+    );
+}
+
 /// A design that inserts the team file `item`, as Insert into assembly saves it.
 fn design_inserting(item: &str) -> String {
     let mut part = solidcraft_engine::Session::default();
@@ -654,6 +683,7 @@ fn the_hub_sees_who_has_a_file_open_and_which_designs_use_it() {
     assert_eq!(opened.json()["opened_by"], json!([]));
     let cat = call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     assert_eq!((cat["opened_by"][0]["id"].clone(), cat["opened_by"][0]["name"].clone()), (json!("ann"), json!("ANN")), "{cat}");
+    pinned_reply("item-reply.json", &cat);
     let listing = call(a, "cat", "GET", "/api/v1/library?location=path:teams/alpha", Value::Null).json();
     let row = listing["entries"].as_array().unwrap().iter().find(|e| e["path"] == json!(bracket)).unwrap().clone();
     assert_eq!(row["opened_by"][0]["id"], json!("ann"), "{row}");
@@ -718,6 +748,20 @@ fn shares_need_a_person_and_shared_with_me_lists_what_the_resolver_counts() {
     assert_eq!(paths, [inside], "{shared}");
     let item = call(a, "cat", "GET", &format!("/api/v1/item/{inside}"), Value::Null);
     ok(&item, "cat sees the shared file");
+    // The private project itself stays out of cat's team folder: opening it would be a 404 that
+    // gives away its name. ann, who is on it, still sees it.
+    let names =
+        |v: &Value, key: &str| -> Vec<String> { v[key].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap().to_string()).collect() };
+    let library = call(a, "cat", "GET", "/api/v1/library?location=path:teams/alpha", Value::Null).json();
+    assert!(!names(&library, "entries").iter().any(|p| p.contains("priv")), "{library}");
+    let folder = call(a, "cat", "GET", "/api/v1/folder/teams/alpha", Value::Null);
+    ok(&folder, "cat lists the team folder");
+    assert!(!folder.text().contains("priv"), "{}", folder.text());
+    let with_can = call(a, "cat", "GET", "/api/v1/folder/teams/alpha?with=can", Value::Null);
+    assert!(!with_can.text().contains("priv"), "{}", with_can.text());
+    assert_eq!(call(a, "cat", "GET", "/api/v1/library?location=path:teams/alpha/priv", Value::Null).status, 404);
+    let ann = call(a, "ann", "GET", "/api/v1/folder/teams/alpha", Value::Null).json();
+    assert!(names(&ann, "folders").contains(&"teams/alpha/priv".to_string()), "{ann}");
     // Someone the share isn't to sees nothing of it.
     let gus = call(a, "gus", "GET", "/api/v1/library?location=shared", Value::Null).json();
     assert_eq!(gus["entries"], json!([]), "{gus}");

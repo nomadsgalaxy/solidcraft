@@ -661,6 +661,9 @@ mod nullable_metadata_tests {
 pub fn detail(mut value: serde_json::Value) -> Result<Entry, Failure> {
     let locator = value.get("path").and_then(serde_json::Value::as_str).ok_or(Failure::InvalidResponse)?.to_owned();
     let object = value.as_object_mut().ok_or(Failure::InvalidResponse)?;
+    // An item's name is its path's last part; a server that doesn't send one still has it.
+    let name = locator.rsplit('/').next().unwrap_or(&locator).to_owned();
+    object.entry("name").or_insert(serde_json::Value::String(name));
     object.entry("id").or_insert(serde_json::Value::String(locator));
     serde_json::from_value(value).map_err(|_| Failure::InvalidResponse)
 }

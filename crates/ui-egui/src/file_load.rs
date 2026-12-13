@@ -2707,6 +2707,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
                         app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
+                    } else if let Some(team) = app.services.remote_binding.as_ref().and_then(|resolve| resolve(&request.path)) {
+                        // A team file is named as the team has it, never by its private cache path.
+                        let shown = crate::i18n::tr_diagnostic(&e).replace(&request.path, &team.item.name);
+                        app.set_localized_status(shown, true);
                     } else {
                         app.set_status(e, true);
                     }

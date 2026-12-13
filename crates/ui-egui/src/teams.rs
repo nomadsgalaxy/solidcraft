@@ -689,7 +689,7 @@ fn presence(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The window's title for the active design when others have it open too: "Bracket (also open by
+/// The window's title for the active design when others have it open too: "Bracket (also opened by
 /// Ann)". `None` when nobody else does.
 pub(crate) fn title_with_presence(app: &SolveApp, design: &str) -> Option<String> {
     let (others, hidden) = app.teams.presence.get(&app.session.uid)?;

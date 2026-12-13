@@ -433,12 +433,15 @@ fn reservations_break_is_a_managers_by_default() {
 fn an_admins_access_lists_everything_that_covers_the_path() {
     let mut d = today();
     d.teams.get_mut("example").unwrap().members.insert("boss".into(), TeamRole::Viewer);
+    // An admin who is an auditor as well has the server listed once.
+    d.users.get_mut("boss").unwrap().roles.push(GlobalRole::Auditor);
     d.grants.push(Grant { path: "library/rnd".into(), who: vec!["group:rnd".into()], can: Can::Write });
     // The admin role, and the grants that cover the path, the group's included.
     let a = d.access("library/rnd/f.sc", "boss", &["rnd".into()], 10);
     assert_eq!((a.level, a.admin), (Level::Write, true));
     let kinds: Vec<(&str, &str)> = a.origins.iter().map(|o| (o.kind, o.principal.as_str())).collect();
     assert_eq!(kinds.first(), Some(&("server", "user:boss")), "the admin role comes first: {kinds:?}");
+    assert_eq!(kinds.iter().filter(|(kind, _)| *kind == "server").count(), 1, "{kinds:?}");
     assert!(kinds.contains(&("grant", "*")) && kinds.contains(&("grant", "group:rnd")), "{kinds:?}");
     // Their team role shows too, and a private project they're not on keeps nothing from them.
     let a = d.access("teams/example/secret/f.sc", "boss", &[], 10);

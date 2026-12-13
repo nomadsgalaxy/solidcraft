@@ -23,6 +23,15 @@ pub fn sees(r: &Reach, rel: &str) -> bool {
     !r.deny.iter().any(under) && (r.write.iter().any(under) || r.read.iter().any(under) || r.view.iter().any(under))
 }
 
+/// A folder row `r` can't open: a private project they're not on (or a folder a deny entry left
+/// nothing in), listed only because something inside it reaches them. What's inside is reached
+/// another way (Shared with me, a granted folder), so listing it would be a dead end that also
+/// gives away its name.
+pub fn dead_end(r: &Reach, rel: &str) -> bool {
+    let under = |p: &String| rel == p || rel.starts_with(&format!("{p}/"));
+    r.deny.iter().any(under) && super::directory::level_at(r, rel) == super::directory::Level::None
+}
+
 fn new_id(prefix: &str) -> Result<String, HttpError> {
     solidcraft_control::server::new_token()
         .map(|t| format!("{prefix}{}", t.chars().take(12).collect::<String>()))

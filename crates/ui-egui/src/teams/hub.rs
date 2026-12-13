@@ -1021,4 +1021,128 @@ mod tests {
         adapter.action(&mut app, view::Request::Open { hub, node: frame.into(), document: Some(document) });
         assert!(app.teams.provider.drain().iter().any(|request| matches!(&request.intent, Intent::Open { item, .. } if item.locator == frame)));
     }
+    #[test]
+    fn the_servers_real_item_reply_fills_the_card() {
+        // What `solidcraft-cli serve` really answers for GET /item (pinned by its own test).
+        let reply: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/item-reply.json")).unwrap();
+        let bracket = "teams/alpha/bracket.solidcraft";
+        assert_eq!(reply["path"], json!(bracket));
+        // A server from before `name` was in the reply (the staging one): the path's last part.
+        let mut nameless = reply.clone();
+        nameless.as_object_mut().unwrap().remove("name");
+        assert_eq!(provider::detail(nameless).unwrap().name, "bracket.solidcraft");
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":bracket,"path":bracket,"name":"bracket.solidcraft","kind":"file","can":{"view":true,"download":true}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        adapter.action(&mut app, view::Request::Details { hub, node: bracket.into() });
+        let request = app.teams.provider.drain().into_iter().find(|request| matches!(request.intent, Intent::Describe { .. })).unwrap();
+        let detail = provider::detail(reply).unwrap();
+        super::super::accept_response(&mut app, &ctx, provider::Response { ticket: request.ticket, result: Ok(provider::Payload::Detail(detail)) });
+        adapter.tick(&mut app, &ctx);
+        let catalog = &app.hub.hubs[0];
+        let node = catalog.nodes.iter().find(|node| node.key == bracket && node.parent != Some(LINKED)).unwrap();
+        assert_eq!(node.opened_by.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["ANN"]);
+        assert_eq!(node.hidden.used_in, 1, "the private project's design is counted");
+        assert_eq!(node.used_in.iter().map(|id| catalog.node(*id).unwrap().name.as_str()).collect::<Vec<_>>(), ["frame.solidcraft"]);
+        assert!(app.teams.provider.error.is_none(), "{:?}", app.teams.provider.error);
+    }
+    #[test]
+    fn a_team_file_that_wont_open_is_named_as_the_team_has_it() {
+        let reply: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/item-reply.json")).unwrap();
+        let item = provider::detail(reply).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        let sources = json!({"account":{"id":"member","name":null},"unread":0,"sources":[{"kind":"team","name":"Alpha","location":"path:teams/alpha","projects":[]}]});
+        super::super::install_sources(&mut h.app, "https://cad.example.org", serde_json::from_value(sources).unwrap());
+        // The app's private download of the team file, which isn't a design.
+        let cache = std::env::temp_dir().join(format!("solidcraft-team-files-{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let path = cache.join("4f1c0a-cached.solidcraft").to_string_lossy().into_owned();
+        std::fs::write(&path, b"not a design").unwrap();
+        let bound = path.clone();
+        h.app.services.remote_binding = Some(Box::new(move |asked| {
+            (asked == bound).then(|| provider::DocumentBinding {
+                origin: "https://cad.example.org".into(),
+                account: provider::AccountId("member".into()),
+                source: provider::SourceId("alpha".into()),
+                item: item.clone(),
+                engine_path: bound.clone(),
+            })
+        }));
+        h.app.open_chosen_file(&path);
+        for _ in 0..200 {
+            h.frames(5);
+            if h.app.status.as_ref().is_some_and(|s| s.2) {
+                break;
+            }
+        }
+        let (text, _, error) = h.app.status.clone().unwrap();
+        assert!(error, "{text}");
+        assert!(text.contains("bracket.solidcraft") && !text.contains(&path) && !text.contains("cached"), "{text}");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+    #[test]
+    fn a_design_dragged_in_shows_its_link_like_one_from_the_menu() {
+        for drag in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.library_open = false;
+            let sources = json!({"account":{"id":"member","name":null},"unread":0,"sources":[{"kind":"team","name":"Example team","location":"path:teams/example","projects":[{"name":"Fixture project","location":"path:teams/example/fixture"}]}]});
+            super::super::install_sources(&mut h.app, "https://cad.example.org", serde_json::from_value(sources).unwrap());
+            h.app.hub.open = true;
+            h.frames(5);
+            let hub = h.app.hub.hubs[0].id.clone();
+            h.app.run("hub.action", json!({"action":"browse","hub":hub,"node":"teams/example/fixture"})).unwrap();
+            h.frames(2);
+            let bracket = "teams/example/fixture/Bracket.sc";
+            listing(
+                &mut h.app,
+                &h.ctx,
+                "one",
+                json!([{"id":bracket,"path":bracket,"name":"Bracket.sc","kind":"file","etag":"\"one\"","can":{"view":true,"download":true}}]),
+            );
+            h.frames(20);
+            let item = crate::scenario::rect_of("hub:item:Bracket.sc").expect("the design is listed").center();
+            if drag {
+                let view = h.app.viewport.rect.unwrap();
+                let panel = crate::scenario::rect_of("hub:panel").unwrap();
+                let to = egui::pos2((panel.right() + view.right()) / 2.0, view.center().y);
+                h.step(&json!({"drag":[[item.x, item.y], [to.x, to.y]], "steps": 12})).unwrap();
+            } else {
+                h.step(&json!({"click":{"handle":"hub:item:Bracket.sc"},"button":"right"})).unwrap();
+                h.frames(2);
+                h.step(&json!({"widget": tr!("hub.insert_into_assembly")})).unwrap();
+            }
+            h.frames(3);
+            let request =
+                h.app.teams.provider.drain().into_iter().find(|r| matches!(r.intent, Intent::Insert { .. })).expect("an insert was asked for");
+            let Intent::Insert { item, target_document, at } = request.intent.clone() else { panic!("an insert was asked for") };
+            // The bytes the server sends: a real design.
+            let mut part = solidcraft_engine::Session::default();
+            part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5})).unwrap();
+            let design_data = solidcraft_engine::doc::canvas::base64_encode(part.doc.to_json_checked().unwrap().as_bytes());
+            let mut item = item;
+            item.etag = Some("\"one\"".into());
+            let ready = provider::Payload::ReadyToInsert { item, design_data, target_document, at };
+            super::super::accept_response(&mut h.app, &h.ctx, provider::Response { ticket: request.ticket, result: Ok(ready) });
+            h.frames(3);
+            let component = h.app.session.doc.links.iter().find(|(_, link)| link.reference.is_some()).map(|(id, _)| *id);
+            let component = component.unwrap_or_else(|| panic!("drag {drag}: the insert keeps its reference: {:?}", h.app.status));
+            for _ in 0..100 {
+                if h.app.tree.links.get(component).is_some() {
+                    break;
+                }
+                h.frames(3);
+            }
+            let badge = h.app.tree.links.get(component).unwrap_or_else(|| panic!("drag {drag}: no link badge"));
+            assert!(badge.file.contains(bracket), "drag {drag}: {badge:?}");
+        }
+    }
 }

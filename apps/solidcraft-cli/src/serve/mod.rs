@@ -966,13 +966,18 @@ fn teams_answer(
             let _ = std::fs::create_dir_all(config.store.root().join(rel));
         }
         let listed = config.store.folder(&c.reach.list_scope(config.store.root(), &c.scope), rel);
-        if !head.query.iter().any(|(k, v)| k == "with" && v == "can") {
-            return Some(listed);
-        }
-        // `?with=can`: each row's owner and abilities, from the same checks as `GET /item`.
+        let with_can = head.query.iter().any(|(k, v)| k == "with" && v == "can");
         return Some(listed.map(|r| {
             let http::Body::Bytes(bytes) = &r.body else { return r };
             let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return r };
+            // A private project the caller isn't on stays out, even with a share inside it.
+            if let Some(folders) = v.get_mut("folders").and_then(serde_json::Value::as_array_mut) {
+                folders.retain(|e| e["path"].as_str().is_none_or(|p| !teams::dead_end(&c.reach, p)));
+            }
+            if !with_can {
+                return Response::json(r.status, &v);
+            }
+            // `?with=can`: each row's owner and abilities, from the same checks as `GET /item`.
             for key in ["folders", "files"] {
                 for e in v.get_mut(key).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
                     if let Some(item) = e["path"].as_str().and_then(|p| t.item(&env, c, p).ok()) {

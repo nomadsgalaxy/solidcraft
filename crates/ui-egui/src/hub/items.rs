@@ -556,6 +556,7 @@ mod tests {
         assert_eq!(opened_by(&open), Some(tr!("hub.opened_by_more", name = "Ann", n = "1")));
         open.hidden.opened_by = 0;
         assert_eq!(opened_by(&open), Some(tr!("hub.opened_by", name = "Ann", when = &saved(Saved::Timestamp(1_797_000_000_000)))));
+        assert!(opened_by(&open).is_some_and(|line| line.starts_with("Opened by Ann since ")), "{:?}", opened_by(&open));
 
         let folder = file(Kind::Folder, false);
         let face = face(&mut app, &HubState::default(), &egui::Context::default(), &folder, 0.0);

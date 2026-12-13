@@ -17,6 +17,8 @@ mod public;
 pub mod resolve;
 pub mod trash;
 
+pub use collab::dead_end;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1267,6 +1269,7 @@ impl Teams {
         Ok(json!({
             "links": links,
             "path": rel,
+            "name": rel.rsplit('/').next().unwrap_or(rel),
             "kind": if abs.is_dir() { "folder" } else { "file" },
             "team": team,
             "owner": owner,

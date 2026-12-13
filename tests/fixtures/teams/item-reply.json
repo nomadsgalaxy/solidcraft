@@ -1,0 +1,63 @@
+{
+  "can": {
+    "comment": true,
+    "delete": false,
+    "download": false,
+    "edit": false,
+    "link_download": false,
+    "link_view": false,
+    "manage_comments": false,
+    "move": false,
+    "share_needs_approval": false,
+    "share_read": false,
+    "share_view": false,
+    "share_write": false,
+    "transfer_owner": false,
+    "view": true
+  },
+  "kind": "file",
+  "links": [],
+  "name": "bracket.solidcraft",
+  "opened_by": [
+    {
+      "id": "ann",
+      "name": "ANN",
+      "since": 1797113675
+    }
+  ],
+  "opened_by_hidden": 0,
+  "owner": "boss",
+  "path": "teams/alpha/bracket.solidcraft",
+  "team": "alpha",
+  "used_in": [
+    {
+      "can": {
+        "comment": true,
+        "delete": false,
+        "download": false,
+        "edit": false,
+        "link_download": false,
+        "link_view": false,
+        "manage_comments": false,
+        "move": false,
+        "share_needs_approval": false,
+        "share_read": false,
+        "share_view": false,
+        "share_write": false,
+        "transfer_owner": false,
+        "view": true
+      },
+      "etag": "\"70c1-18f0a15dc61ae023\"",
+      "id": "teams/alpha/frame.solidcraft",
+      "kind": "file",
+      "modified": 1797113675448,
+      "name": "frame.solidcraft",
+      "owner": "boss",
+      "path": "teams/alpha/frame.solidcraft",
+      "size": 28865
+    }
+  ],
+  "used_in_hidden": 1,
+  "uses": [],
+  "uses_hidden": 0
+}

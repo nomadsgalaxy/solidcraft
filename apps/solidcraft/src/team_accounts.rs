@@ -506,6 +506,16 @@ fn access(vault: &Arc<Mutex<Vault>>, origin: &str, expected: Option<&provider::A
     }
     Ok(credential.access.clone())
 }
+/// The team file a cached copy came from, as the server has it now: the item a reopen asks for
+/// again, refused when the server answers about a different one.
+fn reopened_item(vault: &Arc<Mutex<Vault>>, file: &RemoteFile) -> Result<provider::Entry, Failure> {
+    let (bytes, _) = get(vault, &file.origin, Some(&file.account), &format!("/item/{}", provider::path(&file.item.locator)), 2 << 20)?;
+    let item = provider::detail(serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)?)?;
+    if item.locator != file.item.locator || item.id != file.item.id {
+        return Err(Failure::InvalidResponse);
+    }
+    Ok(item)
+}
 fn get(
     vault: &Arc<Mutex<Vault>>,
     origin: &str,
@@ -646,12 +656,7 @@ impl Bridge {
                     .name("team-reopen".into())
                     .spawn(move || {
                         let result = (|| {
-                            let (bytes, _) =
-                                get(&vault, &file.origin, Some(&file.account), &format!("/item/{}", provider::path(&file.item.locator)), 2 << 20)?;
-                            let item = provider::detail(serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)?)?;
-                            if item.locator != file.item.locator || item.id != file.item.id {
-                                return Err(Failure::InvalidResponse);
-                            }
+                            let item = reopened_item(&vault, &file)?;
                             let source = provider::Source {
                                 id: file.source.clone(),
                                 account: file.account.clone(),
@@ -1683,6 +1688,48 @@ mod tests {
         let stored: HashMap<String, RemoteFile> = serde_json::from_slice(&metadata).unwrap();
         assert_eq!(stored.get(&cached).unwrap().item.etag.as_deref(), Some("\"new\""));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_reopen_reads_the_servers_real_item_reply() {
+        // What `solidcraft-cli serve` really answers for GET /item (pinned by its own test).
+        let reply = include_str!("../../../tests/fixtures/teams/item-reply.json");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            assert!(String::from_utf8_lossy(&request).starts_with("GET /api/v1/item/teams/alpha/bracket.solidcraft "));
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let account = Account { origin: origin.clone(), user: "cat".into(), device: "test-device".into() };
+        let vault = Arc::new(Mutex::new(Vault {
+            credentials: HashMap::from([(
+                origin.clone(),
+                Credential {
+                    account,
+                    access: "test-access".into(),
+                    refresh: "test-refresh".into(),
+                    expires: Instant::now() + Duration::from_secs(300),
+                },
+            )]),
+        }));
+        let item = provider::detail(serde_json::from_str(reply).unwrap()).unwrap();
+        let file = RemoteFile { origin, account: provider::AccountId("cat".into()), source: provider::SourceId("alpha".into()), item };
+        let again = reopened_item(&vault, &file).unwrap();
+        server.join().unwrap();
+        assert_eq!((again.name.as_str(), again.locator.as_str()), ("bracket.solidcraft", "teams/alpha/bracket.solidcraft"));
+        assert!(again.can.view && !again.can.download, "cat is a viewer");
     }
     #[test]
     fn a_forbidden_location_is_unavailable_without_expiring_the_account() {
