@@ -73,6 +73,7 @@ pub mod title_block_text;
 pub mod upright_image;
 #[cfg(feature = "usage-stats")]
 pub mod usage;
+pub mod version_compare;
 pub mod view;
 mod view_context;
 
