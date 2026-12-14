@@ -1,0 +1,201 @@
+//! Two versions of a design compared in 3D (docs/design/hub-sources.md, "Comparing versions in
+//! 3D"): the server works out which surfaces were added, removed or changed
+//! (`solidcraft_engine::version_compare`), and this shows them in a read-only tab, the two
+//! versions side by side under one camera or laid over each other, with a legend that says in
+//! words what each colour means and one row per changed body.
+
+use egui::{Align2, Color32, Sense, Vec2, vec2};
+use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+use solidcraft_engine::version_compare::{Change, Side, VersionCompare};
+use solidcraft_theme::Tokens;
+
+use crate::SolveApp;
+use crate::ui_kit::{self, Container, Surface};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// A on the left, B on the right: one camera, so they turn together.
+    #[default]
+    SideBySide,
+    /// B where it is, with A's removed and changed surfaces in the same place.
+    Overlay,
+}
+
+/// The comparison open in a tab.
+pub(crate) struct CompareView {
+    /// The tab's session, so the legend shows only there.
+    pub uid: u64,
+    pub title: String,
+    pub result: VersionCompare,
+    pub layout: Layout,
+}
+
+/// The colour a piece is painted, or `None` for the design's own neutral grey.
+fn colour(t: &Tokens, side: Side, change: Change, layout: Layout) -> Option<Color32> {
+    let [removed, changed, added, ..] = t.library_highlights;
+    match (change, layout, side) {
+        (Change::Unchanged, ..) => None,
+        (Change::Added, ..) => Some(added),
+        (Change::Removed, ..) => Some(removed),
+        (Change::Changed, Layout::SideBySide, _) => Some(changed),
+        // Laid over each other: where it was, and where it is now.
+        (Change::Changed, Layout::Overlay, Side::A) => Some(removed),
+        (Change::Changed, Layout::Overlay, Side::B) => Some(added),
+    }
+}
+
+/// The meshes to show for `layout`, coloured from the theme.
+pub(crate) fn meshes(result: &VersionCompare, layout: Layout) -> Vec<MeshData> {
+    let t = Tokens::get();
+    // Side by side: B moves right by A's width and a gap, so they never touch.
+    let mut a_box = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut b_min = f64::INFINITY;
+    for piece in &result.pieces {
+        for x in piece.mesh.positions.iter().step_by(3).copied().filter(|x| x.is_finite()) {
+            match piece.side {
+                Side::A => a_box = (a_box.0.min(x), a_box.1.max(x)),
+                Side::B => b_min = b_min.min(x),
+            }
+        }
+    }
+    let width = if a_box.1 >= a_box.0 { a_box.1 - a_box.0 } else { 0.0 };
+    let shift = match layout {
+        Layout::SideBySide if a_box.1.is_finite() && b_min.is_finite() => a_box.1 - b_min + (width * 0.25).max(5.0),
+        _ => 0.0,
+    };
+    result
+        .pieces
+        .iter()
+        .filter(|piece| layout == Layout::SideBySide || piece.side == Side::B || piece.change != Change::Unchanged)
+        .map(|piece| {
+            let mut mesh = piece.mesh.clone();
+            if piece.side == Side::B && shift != 0.0 {
+                mesh.positions = mesh.positions.iter().enumerate().map(|(i, v)| if i % 3 == 0 { v + shift } else { *v }).collect();
+            }
+            mesh.color = colour(&t, piece.side, piece.change, layout).map(|c| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
+            mesh
+        })
+        .collect()
+}
+
+/// A read-only document of `meshes`, called `title`.
+fn session(meshes: Vec<MeshData>, title: &str) -> Result<solidcraft_engine::Session, String> {
+    crate::read_only_meshes::validate(&meshes)?;
+    let mut doc = Document { name: title.to_owned(), ..Default::default() };
+    doc.add_feature(FeatureKind::MeshImport { file: String::new(), meshes }, None).map_err(|e| e.to_string())?;
+    let mut session = solidcraft_engine::Session::new(doc);
+    session.read_only = true;
+    session.mark_saved();
+    Ok(session)
+}
+
+/// Opens `result` in a new tab, side by side.
+pub(crate) fn open(app: &mut SolveApp, title: String, result: VersionCompare) -> Result<(), String> {
+    if result.pieces.is_empty() {
+        return Err(tr!("hub.compare_empty").into());
+    }
+    let layout = Layout::SideBySide;
+    if !crate::documents::adopt_in_new_tab(app, session(meshes(&result, layout), &title)?) {
+        return Err(tr!("library.unavailable").into());
+    }
+    app.home.open = false;
+    app.fitted = false;
+    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout });
+    Ok(())
+}
+
+/// The other layout, in the same tab.
+fn switch(app: &mut SolveApp, layout: Layout) {
+    let Some(view) = app.hub.compare.as_mut().filter(|view| view.uid == app.session.uid && view.layout != layout) else { return };
+    match session(meshes(&view.result, layout), &view.title) {
+        Ok(mut session) => {
+            // The same tab: it keeps its place among the open designs.
+            session.uid = app.session.uid;
+            session.document_id = app.session.document_id.clone();
+            app.session = session;
+            view.layout = layout;
+            app.fitted = false;
+        }
+        Err(error) => app.set_status(error, true),
+    }
+}
+
+/// The legend over the comparison's tab: what each colour means, the layout, and what changed.
+pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(view) = app.hub.compare.as_ref().filter(|view| view.uid == app.session.uid) else { return };
+    let t = Tokens::get();
+    let layout = view.layout;
+    let mut picked = None;
+    let [removed, changed, added, ..] = t.library_highlights;
+    let keys: Vec<(Color32, &str)> = match layout {
+        Layout::SideBySide => vec![(added, tr!("hub.compare_added")), (removed, tr!("hub.compare_removed")), (changed, tr!("hub.compare_changed"))],
+        Layout::Overlay => vec![(added, tr!("hub.compare_now")), (removed, tr!("hub.compare_before"))],
+    };
+    let rows: Vec<(String, &str)> = view
+        .result
+        .bodies
+        .iter()
+        .filter(|body| body.change != Change::Unchanged)
+        .take(12)
+        .map(|body| {
+            let what = match body.change {
+                Change::Added => tr!("hub.compare_body_added"),
+                Change::Removed => tr!("hub.compare_body_removed"),
+                _ => tr!("hub.compare_body_changed"),
+            };
+            (body.body.clone(), what)
+        })
+        .collect();
+    let limited = view.result.limited;
+    let title = view.title.clone();
+    Container::new(ctx, Surface::Popup)
+        .area(egui::Id::unique("sc_hub_compare"))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-t.space_16, -t.space_16 - t.control_height * 2.0))
+        .show(ctx, |ui| {
+            Container::show_backing(ui, Container::popup_frame(ui.style()), |ui| {
+                ui.set_max_width(280.0);
+                crate::scenario::publish_rect("hub:compare", ui.max_rect());
+                ui.label(egui::RichText::new(&title).strong());
+                ui.horizontal(|ui| {
+                    for (this, handle, label) in [
+                        (Layout::SideBySide, "hub:compare_side", tr!("hub.compare_side_by_side")),
+                        (Layout::Overlay, "hub:compare_overlay", tr!("hub.compare_overlay")),
+                    ] {
+                        let r = ui_kit::button(ui, label, if layout == this { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small });
+                        crate::scenario::publish_target(handle, r.rect);
+                        if r.clicked() {
+                            picked = Some(this);
+                        }
+                    }
+                });
+                for (colour, text) in keys {
+                    ui.horizontal(|ui| {
+                        let (swatch, _) = ui.allocate_exact_size(Vec2::splat(t.space_12), Sense::hover());
+                        ui.painter().rect_filled(swatch, t.radius_sm, colour);
+                        ui.label(text);
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let (swatch, _) = ui.allocate_exact_size(Vec2::splat(t.space_12), Sense::hover());
+                    ui.painter().rect_stroke(swatch, t.radius_sm, egui::Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
+                    ui.label(tr!("hub.compare_unchanged"));
+                });
+                ui.separator();
+                if rows.is_empty() {
+                    ui.label(tr!("hub.compare_no_change"));
+                }
+                for (body, what) in &rows {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(body).strong());
+                        ui.label(*what);
+                    });
+                }
+                if limited {
+                    ui.label(egui::RichText::new(tr!("hub.compare_limited")).color(t.warning));
+                }
+            });
+        });
+    if let Some(layout) = picked {
+        switch(app, layout);
+    }
+}

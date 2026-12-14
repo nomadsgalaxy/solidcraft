@@ -66,6 +66,8 @@ impl Bridge {
                         etag: binding_files.server.etags.borrow().get(path).cloned(),
                         thumbnail: false,
                         links: Default::default(),
+                        kept: Default::default(),
+                        version: None,
                         can: provider::Capabilities { view: true, download: true, edit: true, ..Default::default() },
                     })
                 })?;
@@ -101,7 +103,7 @@ impl Bridge {
                         if item.locator != rel || item.id.0 != rel || !item.can.download {
                             return Err(solidcraft_ui_egui::tr!("library.unavailable").to_owned());
                         }
-                        let (bytes, etag) = crate::server::fetch_file(&rel, &account).await?;
+                        let (bytes, etag) = crate::server::fetch_file(&rel, &account, None).await?;
                         Ok((item, bytes, etag))
                     }
                     .await;
@@ -256,7 +258,13 @@ impl Bridge {
                 }
                 match result {
                     Ok((bytes, etag)) => {
-                        let path = match crate::server::fresh_path(&request.ticket.account.0, &item.locator) {
+                        // A saved version gets its own name (`Bracket (version 3)`) beside the file's.
+                        let shown = match (item.version, item.locator.rsplit_once('/')) {
+                            (Some(_), Some((folder, _))) => format!("{folder}/{}", item.name),
+                            (Some(_), None) => item.name.clone(),
+                            (None, _) => item.locator.clone(),
+                        };
+                        let path = match crate::server::fresh_path(&request.ticket.account.0, &shown) {
                             Ok(path) => path,
                             Err(error) => {
                                 app.set_status(error, true);
@@ -399,7 +407,7 @@ impl Bridge {
                     let (inbox, ctx) = (self.replies.clone(), ctx.clone());
                     spawn_local(async move {
                         let _job = job;
-                        let result = match crate::server::fetch_file(&item.locator, &request.ticket.account.0).await {
+                        let result = match crate::server::fetch_file(&item.locator, &request.ticket.account.0, None).await {
                             Ok((bytes, etag)) => {
                                 item.etag = Some(etag);
                                 let design_data = solidcraft_engine::doc::canvas::base64_encode(&bytes);
@@ -420,7 +428,7 @@ impl Bridge {
                         let (inbox, ctx) = (self.downloads.clone(), ctx.clone());
                         spawn_local(async move {
                             let _job = job;
-                            let result = crate::server::fetch_file(&item.locator, &request.ticket.account.0).await;
+                            let result = crate::server::fetch_file(&item.locator, &request.ticket.account.0, item.version).await;
                             inbox.borrow_mut().push((request, result));
                             ctx.request_repaint();
                         });

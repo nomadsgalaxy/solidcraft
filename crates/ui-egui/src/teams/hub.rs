@@ -20,6 +20,15 @@ struct Mutation {
     hub: String,
     source: Source,
     target: Option<view::NodeId>,
+    /// The item whose details are asked for again once it's done (a reservation or a version
+    /// changed), with what to say when it went through.
+    describe: Option<(Entry, &'static str)>,
+    answer: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+}
+/// Two versions being compared: what the view will be called, and the server's answer.
+struct Comparing {
+    hub: String,
+    title: String,
     answer: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
 }
 #[derive(Default)]
@@ -48,6 +57,7 @@ pub struct Adapter {
     folder: Option<view::NodeId>,
     seen: Option<(SourceId, LocationId, String, usize)>,
     mutation: Option<Mutation>,
+    comparing: Option<Comparing>,
     scan: Option<Scan>,
     limited: bool,
 }
@@ -87,6 +97,18 @@ impl Adapter {
             self.ids.insert(slot, self.serial);
             self.serial
         };
+        // A listing row says nothing of versions: what the item's details said stays until the
+        // file changes.
+        let mut entry = entry;
+        if let Some(new) = entry.as_mut()
+            && new.kept.versions.is_empty()
+            && new.kept.version_can == provider::VersionCan::default()
+            && let Some(old) = self.bindings.get(&(key.clone(), id)).and_then(|binding| binding.entry.as_ref())
+            && old.modified == new.modified
+        {
+            new.kept.versions = old.kept.versions.clone();
+            new.kept.version_can = old.kept.version_can;
+        }
         let folder = entry.as_ref().is_none_or(|entry| entry.kind == "folder");
         let ready = source.connection == Connection::Connected;
         let capabilities = entry.as_ref().map(|entry| entry.can).unwrap_or_default();
@@ -124,6 +146,29 @@ impl Adapter {
                     .collect()
             })
             .unwrap_or_default();
+        let kept = entry.as_ref().map(|entry| entry.kept.clone()).unwrap_or_default();
+        let may = kept.version_can;
+        let reservation = kept.reserved_by.as_ref().map(|r| view::Reservation {
+            name: r.name.clone().or_else(|| r.id.clone()),
+            since: Some(view::Saved::Timestamp(r.since.saturating_mul(1000))),
+            mine: r.mine,
+        });
+        // Oldest first, as the card lists them from the end.
+        let versions = kept
+            .versions
+            .iter()
+            .rev()
+            .map(|v| view::Version {
+                id: v.version.to_string(),
+                label: v.version.to_string(),
+                author: Some(v.by.as_ref().and_then(|by| by.name.clone().or_else(|| by.id.clone())).unwrap_or_else(|| tr!("hub.someone").to_owned())),
+                saved: Some(view::Saved::Timestamp(v.time.saturating_mul(1000))),
+                note: match (v.note.is_empty(), v.restored_from) {
+                    (true, Some(from)) => tr!("hub.version_restored", n = &from.to_string()),
+                    _ => v.note.clone(),
+                },
+            })
+            .collect();
         let hidden = entry.as_ref().map_or_else(Default::default, |entry| view::Hidden {
             opened_by: entry.links.opened_by_hidden,
             uses: entry.links.uses_hidden,
@@ -142,6 +187,11 @@ impl Adapter {
                 delete: ready && entry.is_some() && capabilities.delete,
                 edit: capabilities.edit,
                 download: capabilities.download,
+                open_version: ready && may.open,
+                restore: ready && may.restore,
+                reserve: ready && may.reserve,
+                release: ready && may.release,
+                break_reservation: ready && may.break_reservation,
             },
             owner: entry.as_ref().and_then(|entry| entry.owner.clone()),
             modified: entry.as_ref().and_then(|entry| entry.modified.map(view::Saved::Timestamp)),
@@ -149,14 +199,22 @@ impl Adapter {
             location: entry.as_ref().map(|entry| entry.locator.clone()).unwrap_or_else(|| name_of_location(&location)),
             count: entry.as_ref().and_then(|entry| entry.count),
             sync: None,
-            versions: Vec::new(),
+            versions,
             uses,
             drawings: Vec::new(),
             used_in,
             opened_by,
+            reservation,
             hidden,
         };
         if let Some(hub) = self.hubs.get_mut(&key) {
+            // A server that keeps versions says what each item allows; an older one says nothing.
+            if (may.list || node.reservation.is_some()) && !hub.capabilities.versions {
+                hub.capabilities.versions = true;
+                hub.capabilities.locks = true;
+                hub.capabilities.compare = true;
+                self.dirty = true;
+            }
             if let Some(old) = hub.nodes.iter_mut().find(|node| node.id == id) {
                 if *old != node {
                     *old = node;
@@ -334,6 +392,7 @@ impl Adapter {
             Open { document, .. } | Insert { document, .. } => document.unwrap_or(app.session.uid),
             _ => app.session.uid,
         };
+        let request_kind = if matches!(&request, Reserve { .. }) { RequestKind::Reserve } else { RequestKind::Other };
         let details = matches!(&request, Details { .. });
         let insert = matches!(&request, Insert { .. });
         let at = if let Insert { at: Some(at), .. } = &request { *at } else { [0.0; 3] };
@@ -459,6 +518,79 @@ impl Adapter {
                     super::notifications::begin(app);
                 }
             }
+            OpenVersion { hub, node, version, document } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(mut entry) = binding.entry.clone() else { return };
+                let Ok(n) = version.parse::<u64>() else { return };
+                if binding.source.connection != Connection::Connected
+                    || !entry.kept.version_can.open
+                    || document.is_some_and(|document| document != app.session.uid)
+                {
+                    return;
+                }
+                // Read-only, under its own name, so it never saves over the current file.
+                entry.version = Some(n);
+                entry.can.edit = false;
+                entry.can.save = false;
+                entry.can.moving = false;
+                entry.can.delete = false;
+                entry.name = version_name(&entry.name, n);
+                self.scan = None;
+                self.activate(app, &binding);
+                app.teams.provider.queue(Intent::Open { item: entry, target_document: app.session.uid });
+            }
+            Promote { hub, node, version } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(entry) = binding.entry.clone().filter(|entry| entry.kept.version_can.restore) else { return };
+                let Ok(n) = version.parse::<u64>() else { return };
+                let endpoint = format!("/versions/{}:promote", provider::path(&entry.locator));
+                self.mutate(app, hub, binding.source, "POST", endpoint, Some(json!({"version": n})), None);
+                if let Some(pending) = &mut self.mutation {
+                    pending.describe = Some((entry, tr!("hub.promoted")));
+                }
+            }
+            Reserve { hub, node } | Release { hub, node } => {
+                let reserve = matches!(request_kind, RequestKind::Reserve);
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let can = binding.entry.as_ref().map(|entry| entry.kept.version_can).unwrap_or_default();
+                let allowed = if reserve { can.reserve } else { can.release || can.break_reservation };
+                let Some(entry) = binding.entry.clone().filter(|_| allowed) else { return };
+                let said = match (reserve, can.release) {
+                    (true, _) => tr!("hub.reserved_now"),
+                    (false, true) => tr!("hub.released_now"),
+                    (false, false) => tr!("hub.broken_now"),
+                };
+                let endpoint = format!("/reservations/{}", provider::path(&entry.locator));
+                self.mutate(app, hub, binding.source, if reserve { "POST" } else { "DELETE" }, endpoint, None, None);
+                if let Some(pending) = &mut self.mutation {
+                    pending.describe = Some((entry, said));
+                }
+            }
+            Compare { hub, node, from, to } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(entry) = binding.entry.clone().filter(|entry| entry.kept.version_can.open) else { return };
+                let (Ok(a), Ok(b)) = (from.parse::<u64>(), to.parse::<u64>()) else { return };
+                if self.comparing.is_some() || binding.source.connection != Connection::Connected {
+                    return;
+                }
+                let Some(transport) = &app.services.team_http else { return };
+                // Older first, so additions are what the newer one has.
+                let (a, b) = (a.min(b), a.max(b));
+                let (sender, answer) = std::sync::mpsc::channel();
+                transport(
+                    crate::review_pins::server::Request {
+                        origin: binding.source.origin.clone(),
+                        account: binding.source.account.clone(),
+                        method: "GET",
+                        endpoint: format!("/versions/{}:compare?a={a}&b={b}", provider::path(&entry.locator)),
+                        body: None,
+                    },
+                    sender,
+                );
+                let title = tr!("hub.compare_title", name = &entry.name, a = &a.to_string(), b = &b.to_string());
+                app.set_status(tr!("hub.comparing"), false);
+                self.comparing = Some(Comparing { hub, title, answer });
+            }
             Toggle { .. } | View { .. } | Connect => {}
         }
     }
@@ -482,7 +614,7 @@ impl Adapter {
             crate::review_pins::server::Request { origin: source.origin.clone(), account: source.account.clone(), method, endpoint, body },
             sender,
         );
-        self.mutation = Some(Mutation { hub, source, target, answer });
+        self.mutation = Some(Mutation { hub, source, target, describe: None, answer });
     }
     fn poll_mutation(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         let Some(pending) = self.mutation.take() else { return };
@@ -499,6 +631,14 @@ impl Adapter {
                     return;
                 }
                 match result {
+                    Ok(Ok(_)) if pending.describe.is_some() => {
+                        // The item's card shows its versions and reservation as they are now.
+                        if let Some((entry, said)) = pending.describe {
+                            app.set_status(said.to_owned(), false);
+                            app.teams.provider.queue(Intent::Describe { item: entry.id, locator: entry.locator });
+                        }
+                        self.seen = None;
+                    }
                     Ok(Ok(_)) => {
                         // A path is an identity: refresh the parent instead of retargeting a tab.
                         let back = if pending.target.is_some() && pending.target == self.folder {
@@ -514,6 +654,27 @@ impl Adapter {
                     Err(_) => app.hub.error = Some(tr!("library.unavailable").into()),
                 }
             }
+        }
+    }
+    fn poll_compare(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        let Some(pending) = self.comparing.take() else { return };
+        let result = match pending.answer.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.comparing = Some(pending);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tr!("library.unavailable").to_owned()),
+            Ok(result) => result,
+        };
+        if self.active.as_deref() != Some(&pending.hub) {
+            return;
+        }
+        let opened = result
+            .and_then(|value| serde_json::from_value(value).map_err(|_| tr!("library.invalid_response").to_owned()))
+            .and_then(|result| crate::hub::compare::open(app, pending.title, result));
+        if let Err(error) = opened {
+            app.set_status(error, true);
         }
     }
     fn listing(&mut self, app: &mut SolveApp) {
@@ -649,6 +810,7 @@ impl Adapter {
             self.action(app, request);
         }
         self.poll_mutation(app, ctx);
+        self.poll_compare(app, ctx);
         if app.teams.provider.listing.is_none()
             && matches!(app.teams.provider.error, Some(provider::Failure::Unavailable | provider::Failure::InvalidResponse))
             && let (Some(source), Some(location)) = (app.teams.provider.source(), app.teams.provider.location.as_ref())
@@ -737,6 +899,18 @@ impl Adapter {
         }
     }
 }
+enum RequestKind {
+    Reserve,
+    Other,
+}
+
+/// What a saved version is called when it's open: `Bracket (version 3).solidcraft`.
+fn version_name(name: &str, n: u64) -> String {
+    let (stem, extension) = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).unwrap_or((name, ""));
+    let named = tr!("hub.version_file", name = stem, n = &n.to_string());
+    if extension.is_empty() { named } else { format!("{named}.{extension}") }
+}
+
 fn name_of_location(location: &LocationId) -> String {
     location.0.strip_prefix("path:").unwrap_or(&location.0).to_owned()
 }
@@ -1053,6 +1227,48 @@ mod tests {
         assert_eq!(node.hidden.used_in, 1, "the private project's design is counted");
         assert_eq!(node.used_in.iter().map(|id| catalog.node(*id).unwrap().name.as_str()).collect::<Vec<_>>(), ["frame.solidcraft"]);
         assert!(app.teams.provider.error.is_none(), "{:?}", app.teams.provider.error);
+    }
+    #[test]
+    fn the_servers_real_versions_and_reservation_fill_the_card_and_open_read_only() {
+        // What `solidcraft-cli serve` answers a viewer for GET /item while Ann holds the file, with
+        // the version abilities a worker gets from GET /versions (both pinned by the server's test).
+        let mut reply: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/item-reserved-reply.json")).unwrap();
+        let worker: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/versions-reply.json")).unwrap();
+        let viewer = provider::detail(reply.clone()).unwrap();
+        assert!(viewer.kept.version_can.list && !viewer.kept.version_can.open && !viewer.kept.version_can.reserve);
+        reply["version_can"] = worker["version_can"].clone();
+        let bracket = reply["path"].as_str().unwrap().to_owned();
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(
+            &mut app,
+            &ctx,
+            "one",
+            json!([{"id":bracket,"path":bracket,"name":"bracket.solidcraft","kind":"file","can":{"view":true,"download":true}}]),
+        );
+        adapter.tick(&mut app, &ctx);
+        adapter.action(&mut app, view::Request::Details { hub: hub.clone(), node: bracket.clone() });
+        let request = app.teams.provider.drain().into_iter().find(|request| matches!(request.intent, Intent::Describe { .. })).unwrap();
+        let detail = provider::detail(reply).unwrap();
+        super::super::accept_response(&mut app, &ctx, provider::Response { ticket: request.ticket, result: Ok(provider::Payload::Detail(detail)) });
+        adapter.tick(&mut app, &ctx);
+        let node = app.hub.hubs[0].nodes.iter().find(|node| node.key == bracket && node.parent != Some(LINKED)).unwrap();
+        let held = node.reservation.as_ref().expect("Ann's reservation shows");
+        assert_eq!((held.name.as_deref(), held.mine), (Some("ANN"), false));
+        assert_eq!(node.versions.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["1", "2"], "oldest first");
+        // A worker may open old versions, but not make one current or reserve while Ann holds it.
+        assert!(node.abilities.open_version && !node.abilities.restore && !node.abilities.reserve && !node.abilities.break_reservation);
+        // Opening version 1 downloads that version, read-only, under its own name.
+        adapter.action(&mut app, view::Request::OpenVersion { hub, node: bracket.clone(), version: "1".into(), document: None });
+        let open = app.teams.provider.drain().into_iter().find_map(|request| match request.intent {
+            Intent::Open { item, .. } => Some(item),
+            _ => None,
+        });
+        let item = open.expect("an Open is queued");
+        assert_eq!((item.version, item.can.edit, item.locator.as_str()), (Some(1), false, bracket.as_str()));
+        assert_ne!(item.name, "bracket.solidcraft", "named as the old version");
     }
     #[test]
     fn a_team_file_that_wont_open_is_named_as_the_team_has_it() {

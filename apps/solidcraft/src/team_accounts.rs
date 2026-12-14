@@ -604,7 +604,10 @@ fn resolve(vault: &Arc<Mutex<Vault>>, files: &RemoteFiles, origin: &str, request
             Ok(Payload::Picture { item: item.clone(), bytes })
         }
         Intent::Open { item, target_document } if item.can.download => {
-            let (bytes, etag) = get(vault, origin, Some(&request.ticket.account), &format!("/files/{}", provider::path(&item.locator)), 128 << 20)?;
+            // A saved version opens read-only from its own bytes (`?version=N`).
+            let query = item.version.map(|n| format!("?version={n}")).unwrap_or_default();
+            let (bytes, etag) =
+                get(vault, origin, Some(&request.ticket.account), &format!("/files/{}{query}", provider::path(&item.locator)), 128 << 20)?;
             let mut item = item.clone();
             item.etag = Some(etag.ok_or(Failure::InvalidResponse)?);
             let path = cache_file(origin, &request.ticket.account, &item)?;
@@ -1231,6 +1234,7 @@ fn persist_at(
             return Err(solidcraft_ui_egui::tr!("library.signin_save").into());
         }
         412 => return Err(solidcraft_ui_egui::tr!("library.save_conflict").into()),
+        423 => return Err(solidcraft_ui_egui::tr!("hub.save_reserved").into()),
         _ => return Err(solidcraft_ui_egui::tr!("library.save_refused").into()),
     }
     let etag = response.headers().get("ETag").and_then(|h| h.to_str().ok()).ok_or(solidcraft_ui_egui::tr!("library.save_unacknowledged"))?.to_owned();
@@ -1256,6 +1260,9 @@ fn review_request(
             || (request.method == "DELETE" && (request.endpoint.starts_with("/folder/") || request.endpoint.starts_with("/files/")))
             || (request.method == "POST" && request.endpoint.starts_with("/files/") && request.endpoint.ends_with(":move"))
             || (request.method == "POST" && request.endpoint == "/presence")
+            || (request.method == "GET" && request.endpoint.starts_with("/versions/"))
+            || (request.method == "POST" && request.endpoint.starts_with("/versions/") && request.endpoint.ends_with(":promote"))
+            || (matches!(request.method, "POST" | "DELETE") && request.endpoint.starts_with("/reservations/"))
             || matches!(request.endpoint.as_str(), "/attention" | "/me/recent" | "/notifications" | "/notifications:read"))
     {
         return Err(solidcraft_ui_egui::tr!("library.local_request_refused").into());
@@ -1294,13 +1301,18 @@ fn review_request(
         }
         let _ = events.send(Event::Expired(request.origin.clone(), request.account.clone()));
     }
+    if response.status() == 423 {
+        return Err(solidcraft_ui_egui::tr!("hub.reserved_refused").into());
+    }
     if !response.status().is_success() {
         return Err(refused.into());
     }
     if response.status() == 204 {
         return Ok(serde_json::Value::Null);
     }
-    let bytes = response.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|_| unreadable)?;
+    // A comparison carries both versions' meshes.
+    let limit = if request.endpoint.ends_with(":compare") || request.endpoint.contains(":compare?") { 96 << 20 } else { 8 << 20 };
+    let bytes = response.body_mut().with_config().limit(limit).read_to_vec().map_err(|_| unreadable)?;
     serde_json::from_slice(&bytes).map_err(|_| invalid.into())
 }
 

@@ -138,7 +138,7 @@ fn references(path: &Path) -> BTreeSet<String> {
 impl Teams {
     /// Whether the caller may see the file or design at `rel`, by the resolver: at least View there,
     /// or an admin.
-    fn resolved_sees(&self, d: &Directory, c: &Caller, rel: &str, t: u64) -> bool {
+    pub(super) fn resolved_sees(&self, d: &Directory, c: &Caller, rel: &str, t: u64) -> bool {
         if self.is_admin(d, c) {
             return true;
         }
@@ -150,7 +150,7 @@ impl Teams {
     /// both of them resolve to at least View at the folder of the team `rel` is in (so a guest on
     /// one project, or someone with only a share, is counted rather than named, and doesn't see
     /// names either).
-    fn sees_person(&self, d: &Directory, c: &Caller, u: &str, rel: &str, t: u64) -> bool {
+    pub(super) fn sees_person(&self, d: &Directory, c: &Caller, u: &str, rel: &str, t: u64) -> bool {
         if u == c.id || self.is_admin(d, c) {
             return true;
         }

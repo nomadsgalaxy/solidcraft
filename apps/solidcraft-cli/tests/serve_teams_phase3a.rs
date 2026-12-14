@@ -619,7 +619,10 @@ fn pinned_reply(name: &str, reply: &Value) {
             Value::Object(o) => o
                 .iter()
                 .map(|(k, v)| {
-                    (k.clone(), if matches!(k.as_str(), "since" | "modified" | "etag" | "size") && !v.is_null() { json!(0) } else { steady(v) })
+                    (
+                        k.clone(),
+                        if matches!(k.as_str(), "since" | "modified" | "etag" | "size" | "time") && !v.is_null() { json!(0) } else { steady(v) },
+                    )
                 })
                 .collect(),
             Value::Array(a) => a.iter().map(steady).collect(),
@@ -765,4 +768,144 @@ fn shares_need_a_person_and_shared_with_me_lists_what_the_resolver_counts() {
     // Someone the share isn't to sees nothing of it.
     let gus = call(a, "gus", "GET", "/api/v1/library?location=shared", Value::Null).json();
     assert_eq!(gus["entries"], json!([]), "{gus}");
+}
+
+/// A design container with its display meshes, as the app's Save writes it: a box of `height`.
+fn saved_box(height: f64) -> Vec<u8> {
+    let mut part = solidcraft_engine::Session::default();
+    part.execute("solid.box", &json!({"length": 10, "width": 20, "height": height})).unwrap();
+    let path = std::env::temp_dir().join(format!("solidcraft-p3a-box-{}-{height}.solidcraft", std::process::id()));
+    part.execute("file.save", &json!({"path": path, "preview": true})).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}.bak", path.display()));
+    bytes
+}
+
+#[test]
+fn saves_keep_versions_and_a_reservation_keeps_others_from_saving_over_it() {
+    let dir = TempDir::new("versions");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+    for (id, role) in [("dan", "worker"), ("mia", "manager")] {
+        ok(
+            &call(a, "boss", "POST", "/api/v1/admin/users", json!({"id": id, "name": id.to_uppercase(), "emails": [format!("{id}@example.com")]})),
+            id,
+        );
+        ok(&call(a, "boss", "PUT", &format!("/api/v1/teams/alpha/members/{id}"), json!({"role": role})), role);
+    }
+    let bracket = "teams/alpha/bracket.solidcraft";
+    let (one, two) = (saved_box(5.0), saved_box(8.0));
+    let put = |user: &str, bytes: &[u8], query: &str| {
+        as_person(a, user, "PUT", &format!("/api/v1/files/{bracket}{query}"), bytes, "application/octet-stream")
+    };
+
+    // Every save is a version; saving the same bytes again isn't a new one.
+    let first = put("ann", &one, "");
+    ok(&first, "v1");
+    assert_eq!(first.header("X-SolidCraft-Version").as_deref(), Some("1"));
+    assert_eq!(put("ann", &two, "").header("X-SolidCraft-Version").as_deref(), Some("2"));
+    let same = put("ann", &two, "");
+    ok(&same, "same bytes");
+    assert_eq!(same.header("X-SolidCraft-Version"), None, "no change, no version");
+
+    // A viewer sees the list (newest first, who and when) but may not open an old one.
+    let cat = call(a, "cat", "GET", &format!("/api/v1/versions/{bracket}"), Value::Null).json();
+    let numbers: Vec<u64> = cat["versions"].as_array().unwrap().iter().map(|v| v["version"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [2, 1], "{cat}");
+    assert_eq!((cat["versions"][0]["current"].clone(), cat["versions"][0]["by"]["name"].clone()), (json!(true), json!("ANN")), "{cat}");
+    assert_eq!((cat["version_can"]["list"].clone(), cat["version_can"]["open"].clone()), (json!(true), json!(false)), "{cat}");
+    assert_eq!(as_person(a, "cat", "GET", &format!("/api/v1/files/{bracket}?version=1"), b"", "").status, 403);
+    // Someone who can't see the file learns nothing.
+    assert_eq!(call(a, "zed", "GET", &format!("/api/v1/versions/{bracket}"), Value::Null).status, 404);
+    // A worker opens version 1 read-only: exactly the bytes saved then.
+    let old = as_person(a, "dan", "GET", &format!("/api/v1/files/{bracket}?version=1"), b"", "");
+    ok(&old, "open v1");
+    assert_eq!(old.body, one, "version 1's bytes");
+
+    // Ann reserves it: others see who and since when, in the details and in the listing.
+    ok(&call(a, "ann", "POST", &format!("/api/v1/reservations/{bracket}"), Value::Null), "ann reserves");
+    let item = call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
+    assert_eq!((item["reserved_by"]["name"].clone(), item["reserved_by"]["mine"].clone()), (json!("ANN"), json!(false)), "{item}");
+    pinned_reply("item-reserved-reply.json", &call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json());
+    pinned_reply("versions-reply.json", &call(a, "dan", "GET", &format!("/api/v1/versions/{bracket}"), Value::Null).json());
+    let listing = call(a, "cat", "GET", "/api/v1/library?location=path:teams/alpha", Value::Null).json();
+    let row = listing["entries"].as_array().unwrap().iter().find(|e| e["path"] == json!(bracket)).unwrap().clone();
+    assert_eq!(row["reserved_by"]["id"], json!("ann"), "{row}");
+    let mine = call(a, "ann", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
+    assert_eq!((mine["reserved_by"]["mine"].clone(), mine["version_can"]["release"].clone()), (json!(true), json!(true)), "{mine}");
+
+    // Nobody else saves, deletes, moves, restores or reserves it: not a worker, not an admin.
+    let refused = put("dan", &one, "");
+    assert_eq!((refused.status, refused.json()["code"].clone()), (423, json!("reserved")), "{}", refused.text());
+    assert_eq!(put("boss", &one, "").status, 423, "admins break a reservation first, which is audited");
+    assert_eq!(as_person(a, "dan", "DELETE", &format!("/api/v1/files/{bracket}"), b"", "").status, 423);
+    assert_eq!(call(a, "dan", "POST", &format!("/api/v1/files/{bracket}:move"), json!({"to": "teams/alpha/b2.solidcraft"})).status, 423);
+    assert_eq!(call(a, "dan", "POST", &format!("/api/v1/versions/{bracket}:promote"), json!({"version": 1})).status, 423);
+    assert_eq!(call(a, "dan", "POST", &format!("/api/v1/reservations/{bracket}"), Value::Null).status, 423);
+    // A worker can't break it; the details say so before anyone tries.
+    let dan = call(a, "dan", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
+    assert_eq!((dan["version_can"]["break"].clone(), dan["version_can"]["restore"].clone()), (json!(false), json!(false)), "{dan}");
+    assert_eq!(call(a, "dan", "DELETE", &format!("/api/v1/reservations/{bracket}"), Value::Null).status, 403);
+
+    // Ann saves and lets go in one step.
+    let released = put("ann", &one, "?release=true");
+    assert_eq!(released.header("X-SolidCraft-Version").as_deref(), Some("3"), "{}", released.text());
+    let item = call(a, "dan", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
+    assert_eq!((item["reserved_by"].clone(), item["version_can"]["reserve"].clone()), (Value::Null, json!(true)), "{item}");
+
+    // A manager breaks Ann's reservation: allowed, audited, and Ann is told.
+    ok(&call(a, "ann", "POST", &format!("/api/v1/reservations/{bracket}"), Value::Null), "ann reserves again");
+    let mia = call(a, "mia", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
+    assert_eq!(mia["version_can"]["break"], json!(true), "{mia}");
+    ok(&call(a, "mia", "DELETE", &format!("/api/v1/reservations/{bracket}"), Value::Null), "mia breaks it");
+    let audit = call(a, "boss", "GET", "/api/v1/admin/audit?action=reservation.break", Value::Null).json();
+    let line = audit.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (line["actor"].clone(), line["target"].clone(), line["before"]["by"].clone()),
+        (json!("mia"), json!(bracket), json!("ann")),
+        "{audit}"
+    );
+    let told = call(a, "ann", "GET", "/api/v1/notifications", Value::Null).text();
+    assert!(told.contains("reservation.break"), "{told}");
+
+    // Version 1 made current again: a new version with its bytes, the later ones kept.
+    let promoted = call(a, "dan", "POST", &format!("/api/v1/versions/{bracket}:promote"), json!({"version": 2, "note": "back to the tall one"}));
+    ok(&promoted, "promote");
+    assert_eq!((promoted.json()["version"].clone(), promoted.json()["restored_from"].clone()), (json!(4), json!(2)));
+    assert_eq!(as_person(a, "dan", "GET", &format!("/api/v1/files/{bracket}"), b"", "").body, two);
+    let list = call(a, "dan", "GET", &format!("/api/v1/versions/{bracket}"), Value::Null).json();
+    assert_eq!(
+        (list["versions"][0]["restored_from"].clone(), list["versions"][0]["note"].clone()),
+        (json!(2), json!("back to the tall one")),
+        "{list}"
+    );
+    assert_eq!(call(a, "cat", "POST", &format!("/api/v1/versions/{bracket}:promote"), json!({"version": 1})).status, 403, "a viewer can't");
+
+    // A reservation lapses once its holder can't write the file any more.
+    ok(&call(a, "dan", "POST", &format!("/api/v1/reservations/{bracket}"), Value::Null), "dan reserves");
+    assert_eq!(put("ann", &one, "").status, 423);
+    ok(&call(a, "boss", "PUT", "/api/v1/teams/alpha/members/dan", json!({"role": "viewer"})), "dan becomes a viewer");
+    ok(&put("ann", &one, ""), "dan's reservation lapsed");
+
+    // A move takes the history along.
+    ok(&call(a, "ann", "POST", &format!("/api/v1/files/{bracket}:move"), json!({"to": "teams/alpha/moved.solidcraft"})), "move");
+    let moved = call(a, "ann", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft", Value::Null).json();
+    assert_eq!(moved["versions"].as_array().map(Vec::len), Some(5), "{moved}");
+
+    // Compare two versions: the box grew, so its body changed.
+    let diff = call(a, "ann", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft:compare?a=1&b=2", Value::Null);
+    ok(&diff, "compare");
+    let diff = diff.json();
+    assert_eq!(diff["bodies"].as_array().map(Vec::len), Some(1), "{}", diff["bodies"]);
+    assert_eq!(diff["bodies"][0]["change"], json!("changed"));
+    let changes: Vec<&str> = diff["pieces"].as_array().unwrap().iter().filter_map(|p| p["change"].as_str()).collect();
+    assert!(changes.contains(&"changed") && changes.contains(&"unchanged"), "the top moved, the base didn't: {changes:?}");
+    let same = call(a, "ann", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft:compare?a=2&b=4", Value::Null).json();
+    assert_eq!(same["bodies"][0]["change"], json!("unchanged"), "{}", same["bodies"]);
+    pinned_reply("compare-reply.json", &same);
+    assert_eq!(call(a, "cat", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft:compare?a=1&b=2", Value::Null).status, 403);
+    let info = call(a, "ann", "GET", "/api/v1/info", Value::Null).json();
+    assert_eq!((info["capabilities"]["reservations"].clone(), info["capabilities"]["versions"]["compare"].clone()), (json!(true), json!(true)));
 }

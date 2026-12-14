@@ -16,6 +16,7 @@ mod presence;
 mod public;
 pub mod resolve;
 pub mod trash;
+mod versions;
 
 pub use collab::dead_end;
 
@@ -79,6 +80,7 @@ pub struct Teams {
     activity: activity::Activity,
     recent: library::Recent,
     presence: presence::Presence,
+    versions: versions::Versions,
 }
 
 fn bad(msg: impl Into<String>) -> HttpError {
@@ -201,6 +203,11 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("recent.clear", Gate::Any, false),
     ("presence.mark", Gate::Any, false),
     ("attention", Gate::Any, false),
+    ("versions.list", Gate::Path(Ability::FilesView), false),
+    ("versions.promote", Gate::Path(Ability::FilesWrite), false),
+    ("versions.compare", Gate::Path(Ability::FilesRead), false),
+    ("reservations.reserve", Gate::Path(Ability::FilesWrite), false),
+    ("reservations.release", Gate::Any, false),
 ];
 
 impl Teams {
@@ -255,6 +262,7 @@ impl Teams {
             activity: activity::Activity::open(state),
             recent: library::Recent::open(state),
             presence: presence::Presence::default(),
+            versions: versions::Versions::open(state)?,
         })
     }
 
@@ -494,14 +502,21 @@ impl Teams {
             "recent.add" => self.recent_add(env, c, args).map(|()| (204, Value::Null)),
             "recent.clear" => self.recent_clear(c).map(|()| (204, Value::Null)),
             "presence.mark" => ok(self.presence_mark(env, c, args)?),
+            "versions.list" => ok(self.versions_list(env, c, need(args, "path")?)?),
+            "versions.promote" => ok(self.version_promote(env, c, args)?),
+            "versions.compare" => ok(self.version_compare(env, c, args)?),
+            "reservations.reserve" => ok(self.reserve(env, c, need(args, "path")?)?),
+            "reservations.release" => ok(self.release(env, c, need(args, "path")?)?),
             "attention" => ok(self.attention(c)?),
             "item" => {
                 let path = need(args, "path")?;
                 let mut item = self.item(env, c, path)?;
                 if item["kind"] == "file"
-                    && let (Some(o), Value::Object(more)) = (item.as_object_mut(), self.where_used(env, c, path.trim_matches('/'))?)
+                    && let (Some(o), Value::Object(more), Value::Object(kept)) =
+                        (item.as_object_mut(), self.where_used(env, c, path.trim_matches('/'))?, self.item_versions(c, path.trim_matches('/'))?)
                 {
                     o.extend(more);
+                    o.extend(kept);
                 }
                 ok(item)
             }
@@ -1142,6 +1157,7 @@ impl Teams {
             return Err(forbidden("team, project and home folders are moved by their admins, not here"));
         }
         let src = env.store.resolve_any(&c.scope, from, false, true)?;
+        self.check_reservation(c, from)?;
         let dst = env.store.resolve_any(&c.scope, to, true, true)?;
         if !src.is_dir() && super::files::check_relative(to).is_err() {
             return Err(bad(format!("{to}: a file keeps a design or model extension")));
@@ -1156,6 +1172,7 @@ impl Teams {
         let dst = env.store.resolve_any(&c.scope, to, true, true)?;
         trash::move_item(&src, &dst).map_err(|e| HttpError::new(500, format!("{from}: could not move: {e}")))?;
         self.move_owners(from, Some(to));
+        self.versions.moved(from, to);
         self.comments.moved(from, to);
         self.links.moved(from, to);
         self.act(&c.id, "move", from, Some(to), Value::Null, Vec::new());
@@ -1902,6 +1919,27 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
         ("POST", ["me", "recent"]) => "recent.add",
         ("DELETE", ["me", "recent"]) => "recent.clear",
         ("POST", ["presence"]) => "presence.mark",
+        ("GET", ["versions", ..]) => {
+            let path = rest.strip_prefix("versions/")?;
+            match path.strip_suffix(":compare") {
+                Some(path) => {
+                    set("path", path);
+                    "versions.compare"
+                }
+                None => {
+                    set("path", path);
+                    "versions.list"
+                }
+            }
+        }
+        ("POST", ["versions", ..]) => {
+            set("path", rest.strip_prefix("versions/")?.strip_suffix(":promote")?);
+            "versions.promote"
+        }
+        (m @ ("POST" | "DELETE"), ["reservations", ..]) => {
+            set("path", rest.strip_prefix("reservations/")?);
+            if m == "POST" { "reservations.reserve" } else { "reservations.release" }
+        }
         ("GET", ["notifications"]) => "notifications",
         ("POST", ["notifications:read"]) => "notifications.read",
         (m, ["comments", ..]) => {
@@ -2117,6 +2155,15 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
         "The Parts library: with no location, the sources you can pick; else one page {location: path:<folder>|recent|shared, limit?, sort?: name|modified, order?: asc|desc, filter?, cursor?}.",
     ),
     ("attention", "attention", "Your unread notifications, counted by library source."),
+    ("versions_list", "versions.list", "A file's saved versions, newest first, and its reservation {path}."),
+    ("versions_promote", "versions.promote", "Make an old version current again, as a new version {path, version, note?}."),
+    ("versions_compare", "versions.compare", "What changed between two versions of a design, body by body {path, a, b, tolerance?}."),
+    ("reservations_reserve", "reservations.reserve", "Reserve a file so nobody else saves over it {path}."),
+    (
+        "reservations_release",
+        "reservations.release",
+        "Release your reservation of a file {path}; on someone else's, breaks it (needs reservations.break, audited).",
+    ),
 ];
 
 /// The MCP tool definitions (`tools/list`).
@@ -2196,6 +2243,11 @@ mod tests {
             ("GET", "attention"),
             ("POST", "me/recent"),
             ("DELETE", "me/recent"),
+            ("GET", "versions/teams/t/a b/c.sc"),
+            ("GET", "versions/teams/t/a.sc:compare"),
+            ("POST", "versions/teams/t/a.sc:promote"),
+            ("POST", "reservations/teams/t/a.sc"),
+            ("DELETE", "reservations/teams/t/a.sc"),
         ];
         for (m, p) in routes {
             let (op, _) = route(m, p, &[], json!({})).unwrap_or_else(|| panic!("{m} {p}: no route"));
@@ -2246,6 +2298,8 @@ mod tests {
                 "recent.clear",
                 "presence.mark",
                 "attention",
+                "versions.list",
+                "reservations.release",
             ],
             "what a Viewer may run changed: decide it here"
         );

@@ -1,6 +1,7 @@
 # Hub sources: one Hub panel, several kinds of backend
 
-Status: plan only. Nothing here is built yet, and no product code changes with this document.
+Status: partly built. Our server's versions, reservations and version compare are in (see
+[What's built](#whats-built-versions-reservations-compare)); Git and the other backends are still a plan.
 
 The Hub panel (upstream issue #30104) is a full-height panel at the window's left for browsing the
 folders and designs a team shares. Its first real backend is our self-hosted SolidCraft server
@@ -195,9 +196,9 @@ Our server is the reference adapter: everything else is described by how it diff
 | Abilities | per item `can`, per location `can`, server-wide `capabilities` in `/info` |
 | Open | download into the app's cache (`cache_file`), bound to origin and account |
 | Save, upload | `PUT /api/v1/files/…` with `If-Match` / `If-None-Match: *` |
-| Versions | not yet; the first thing to add (below) |
+| Versions | `GET /api/v1/versions/…`, `GET /api/v1/files/…?version=N` (below) |
 | Sync state | can be worked out from a cached copy's ETag against the listing's ETag: `ToReceive` when they differ. No offline queue, so no `ToSend`. |
-| Reservations | not yet; added right after versions (below) |
+| Reservations | `POST` and `DELETE /api/v1/reservations/…` (below) |
 | Move, copy | not yet |
 | Comments, share | yes (phase 2) |
 
@@ -226,6 +227,54 @@ other backend will:
   versions, so these calls ask about the item from day one.
 
 Reviews (ask someone to accept a change) follow later on the same pattern.
+
+#### What's built: versions, reservations, compare
+
+This is what the server and both apps do now. Where it differs from the plan above, this wins.
+
+- **A version is an explicit save.** Every `PUT /api/v1/files/…` that the server accepts keeps
+  the bytes it was sent as the next numbered version. The app only PUTs when someone presses Save
+  (or Save to team); autosave writes local recovery and never reaches the server, so autosave never
+  makes a version. A save of the exact bytes already on top makes no new version. If the server
+  finds bytes on disk that no version holds (a file copied in by hand, or saved before versions
+  existed), it keeps them first as a version by the file's owner, so nothing saved is ever lost.
+  The reply carries the new number in `X-SolidCraft-Version`.
+- **Storage.** Version bytes live under the server's `state/versions/` by SHA-256, so identical
+  bytes are stored once however many files or versions share them. The list per path is
+  `state/versions.json`. Moving a file in the Hub moves its history and reservation with it. Files
+  stay plain `.solidcraft` files where they always were; versions sit next to them, never inside.
+- **List, open, make current.** `GET /api/v1/versions/{path}` lists them newest first (at most 200
+  a reply). `GET /api/v1/files/{path}?version=N` downloads one; the app opens it as a separate,
+  read-only copy named "Bracket (version 3)". `POST /api/v1/versions/{path}:promote {version,
+  note?}` makes an old version current: it's a new save of the old bytes, so it makes a new version
+  with `restored_from` and goes through the same reservation check as any save.
+- **Reservations.** `POST /api/v1/reservations/{path}` reserves, `DELETE` releases. While someone
+  else holds a file, a save, delete, move or make-current of it is refused with `423` and code
+  `reserved`, naming who and since when. `PUT …?release=true` saves and releases in one go. The
+  listing row and `GET /item` carry `reserved_by`, and the Hub shows "Reserved by Ann since 10:42"
+  next to Opened by. A manager or admin who releases someone else's reservation is breaking it: the
+  button says **Break reservation** in the danger style, the audit log gets a `reservation.break`
+  line with who held it, and the holder gets a notification. Reservations live in the same
+  `state/versions.json`, so they survive a restart.
+- **Permissions.** Every one of these asks the resolver about the item (`Directory::may` with an
+  `ItemAction`), the rules in [permissions.md](permissions.md#versions-and-reservations). There's no
+  second permission path. The version list needs View, opening an old version needs Read, make
+  current and reserve need Write, breaking needs `reservations.break`. A person's name (who saved a
+  version, who holds a reservation) shows only to someone who'd see them in Opened by; everyone else
+  sees "someone".
+- **Compare.** Pick two versions in the Versions tab (or one, to compare it with the current one)
+  and press Compare. The server runs `GET /api/v1/versions/{path}:compare?a=N&b=M` from the preview
+  meshes stored in both design files, matching bodies by name and then by shape, and returns each
+  body's pieces marked unchanged, added, removed or changed. The app opens the result in a new
+  read-only tab, side by side (A left, B right) or overlaid, with a legend in words and colours from
+  the theme. A design saved without a preview can't be compared yet; the reply says so (`422`).
+- `/info` capabilities gain `versions` and `reservations`, and the Hub only shows the Versions tab,
+  Reserve and Compare when the server offers them.
+
+Still to do, in rough order: a retention setting (versions are kept forever for now, up to 10,000
+per file), a note field in the Save dialog, "Release when I save" in the app (the API has it),
+running compare off the server's request thread with a hard time limit, linked cameras in two
+viewports, and compare in the browser without the server.
 
 #### Presence and where used
 
@@ -410,10 +459,10 @@ and no network.
 | thumbnails | ✓ | from file | from file, lazily | from file |
 | upload, save | ✓ | ✓ commit | ✓ commit via API | ✓ |
 | create, rename, move, delete | partly | ✓ | ✓ | ✓ |
-| versions | first (planned) | ✓ commits | ✓ commits | – |
+| versions | ✓ | ✓ commits | ✓ commits | – |
 | sync, sync state | partial (ToReceive) | ✓ | ✓ | – |
 | offline | – | ✓ (local commits) | ✓ (browser queue) | ✓ |
-| locks | right after versions | later, with LFS | later, with LFS | later, advisory |
+| locks | ✓ | later, with LFS | later, with LFS | later, advisory |
 | comments, share | ✓ | – | – | – |
 | search | server-side | `git ls-files` | host search or tree walk | walk, capped |
 

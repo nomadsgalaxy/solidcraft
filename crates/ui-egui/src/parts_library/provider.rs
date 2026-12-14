@@ -72,6 +72,71 @@ pub struct Entry {
     /// Who has it open and the designs it's linked with (empty where the server doesn't say).
     #[serde(flatten, default)]
     pub links: Links,
+    /// Its saved versions and reservation (empty where the server doesn't keep them).
+    #[serde(flatten, default)]
+    pub kept: Kept,
+    /// The saved version this entry stands for, when it isn't the current file: it opens
+    /// read-only. Never on the wire from the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+}
+/// An item's versions and reservation as the server reports them (`GET /item`, listing rows).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Kept {
+    /// Who has it reserved; `None`: nobody (or a reservation that lapsed).
+    #[serde(default)]
+    pub reserved_by: Option<Holder>,
+    /// Newest first (`GET /item` only).
+    #[serde(default)]
+    pub versions: Vec<KeptVersion>,
+    #[serde(default)]
+    pub version_can: VersionCan,
+}
+/// Who holds a reservation: no id or name when the caller may not see them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Holder {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default)]
+    pub mine: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KeptVersion {
+    pub version: u64,
+    #[serde(default)]
+    pub time: u64,
+    #[serde(default)]
+    pub by: Option<Author>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub restored_from: Option<u64>,
+    #[serde(default)]
+    pub current: bool,
+}
+/// Who saved a version: no id or name when the caller may not see them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Author {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+/// What the caller may do with an item's versions and reservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VersionCan {
+    pub list: bool,
+    pub open: bool,
+    pub restore: bool,
+    pub reserve: bool,
+    pub release: bool,
+    #[serde(rename = "break")]
+    pub break_reservation: bool,
 }
 /// Who else has an item open, as far as the caller may see them, and how many more there are.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

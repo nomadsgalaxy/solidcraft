@@ -1,0 +1,44 @@
+{
+  "path": "teams/alpha/bracket.solidcraft",
+  "reserved_by": {
+    "id": "ann",
+    "mine": false,
+    "name": "ANN",
+    "since": 1797204428
+  },
+  "version_can": {
+    "break": false,
+    "list": true,
+    "open": true,
+    "release": false,
+    "reserve": false,
+    "restore": false
+  },
+  "version_count": 2,
+  "versions": [
+    {
+      "by": {
+        "id": "ann",
+        "name": "ANN"
+      },
+      "current": true,
+      "note": "",
+      "restored_from": null,
+      "size": 28973,
+      "time": 1797204428,
+      "version": 2
+    },
+    {
+      "by": {
+        "id": "ann",
+        "name": "ANN"
+      },
+      "current": false,
+      "note": "",
+      "restored_from": null,
+      "size": 32018,
+      "time": 1797204428,
+      "version": 1
+    }
+  ]
+}

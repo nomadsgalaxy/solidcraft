@@ -14,6 +14,8 @@ const HEAD: f32 = 92.0;
 const TABS: f32 = 30.0;
 const LIST: f32 = 164.0;
 const VERSION_ROW: f32 = 40.0;
+/// The row of buttons under the versions.
+const FOOTER: f32 = 28.0;
 const LINK_ROW: f32 = 32.0;
 /// How far the card stands off its item, which is the height of its tip.
 const POINT: f32 = 7.0;
@@ -35,12 +37,16 @@ pub(super) struct Details {
     pub node: NodeId,
     pub since: f64,
     pub tab: Tab,
+    /// The versions picked in the Versions tab, at most two, the latest pick last.
+    pub picked: Vec<String>,
 }
 
 /// The card of `node` by its `item`, when it is the one open. It points at `arrow`, where the item
 /// has one.
 pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Option<Rect>, node: &Node, now: f64) -> Option<Act> {
-    let (since, mut tab) = hub.details.as_ref().filter(|d| d.node == node.id).map(|d| (d.since, d.tab))?;
+    let (since, mut tab, mut picked) = hub.details.as_ref().filter(|d| d.node == node.id).map(|d| (d.since, d.tab, d.picked.clone()))?;
+    // A version that's gone (a refresh) is no longer picked.
+    picked.retain(|id| node.versions.iter().any(|v| &v.id == id));
     let t = Tokens::get();
     let ctx = anchor.ctx.clone();
     let grown = if animated(&ctx) { solidcraft_theme::panel_motion_ease((now - since) as f32 / UNFOLD_S) } else { 1.0 };
@@ -85,21 +91,20 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
             let mut inner = body.new_child(UiBuilder::new().id_salt(("sc_hub_details_list", tab as u8)).max_rect(list));
             inner.set_clip_rect(clip);
             act = match tab {
-                Tab::Summary => {
-                    metadata(&mut inner, node);
-                    None
-                }
-                Tab::Versions => {
-                    versions(&mut inner, node);
-                    None
-                }
+                Tab::Summary => metadata(&mut inner, node),
+                Tab::Versions => versions(hub, &mut inner, node, &mut picked),
                 Tab::Uses => links(hub, &mut inner, &node.uses, node.hidden.uses, tr!("hub.uses_none")),
                 Tab::UsedIn => links(hub, &mut inner, &node.used_in, node.hidden.used_in, tr!("hub.used_in_none")),
                 Tab::Drawings => links(hub, &mut inner, &drawings(hub, node), 0, tr!("hub.drawings_none")),
             };
         });
+    // Reserving, releasing or making a version current keeps the card open: it shows the result.
+    let keep = matches!(act, None | Some(Act::Reserve(_) | Act::Release(_) | Act::Promote(..)));
     match &mut hub.details {
-        Some(details) if open && act.is_none() => details.tab = tab,
+        Some(details) if open && keep => {
+            details.tab = tab;
+            details.picked = if act.is_some() { Vec::new() } else { picked };
+        }
         _ => hub.details = None,
     }
     act
@@ -121,7 +126,8 @@ fn drawings(_hub: &HubState, node: &Node) -> Vec<NodeId> {
     node.drawings.clone()
 }
 
-fn metadata(ui: &mut Ui, node: &Node) {
+fn metadata(ui: &mut Ui, node: &Node) -> Option<Act> {
+    let mut act = None;
     egui::ScrollArea::vertical().id_salt("hub_metadata").show(ui, |ui| {
         if let Some(owner) = &node.owner {
             ui_kit::value_row(ui, tr!("hub.owner"), owner);
@@ -136,6 +142,10 @@ fn metadata(ui: &mut Ui, node: &Node) {
         if let Some(open) = super::items::opened_by(node) {
             ui_kit::value_row(ui, tr!("hub.opened_by_label"), &open);
         }
+        if let Some(reserved) = super::items::reserved(node) {
+            ui_kit::value_row(ui, tr!("hub.reserved_label"), &reserved);
+        }
+        act = reservation_buttons(ui, node);
         ui_kit::value_row(
             ui,
             tr!("library.access"),
@@ -148,6 +158,42 @@ fn metadata(ui: &mut Ui, node: &Node) {
             },
         );
     });
+    act
+}
+
+/// Reserve, Release, or, for someone allowed to end another person's reservation, a button that
+/// says plainly that it breaks it and what follows.
+fn reservation_buttons(ui: &mut Ui, node: &Node) -> Option<Act> {
+    let a = node.abilities;
+    if !(a.reserve || a.release || a.break_reservation) {
+        return None;
+    }
+    let mut act = None;
+    ui.horizontal_wrapped(|ui| {
+        if a.reserve {
+            let r = ui_kit::button(ui, tr!("hub.reserve"), ui_kit::Button::Small).backing_on_hover_text(tr!("hub.reserve_tip"));
+            crate::scenario::publish_target("hub:reserve", r.rect);
+            if r.clicked() {
+                act = Some(Act::Reserve(node.id));
+            }
+        }
+        if a.release {
+            let r = ui_kit::button(ui, tr!("hub.release"), ui_kit::Button::Small).backing_on_hover_text(tr!("hub.release_tip"));
+            crate::scenario::publish_target("hub:release", r.rect);
+            if r.clicked() {
+                act = Some(Act::Release(node.id));
+            }
+        } else if a.break_reservation {
+            let who = node.reservation.as_ref().and_then(|r| r.name.clone()).unwrap_or_else(|| tr!("hub.someone").to_owned());
+            let r = ui_kit::button(ui, tr!("hub.break_reservation"), ui_kit::Button::DangerOutlined)
+                .backing_on_hover_text(tr!("hub.break_reservation_tip", name = &who));
+            crate::scenario::publish_target("hub:break_reservation", r.rect);
+            if r.clicked() {
+                act = Some(Act::Release(node.id));
+            }
+        }
+    });
+    act
 }
 
 /// The name, what it is, and its modification time.
@@ -230,21 +276,48 @@ fn tabs(hub: &HubState, ui: &Ui, strip: Rect, node: &Node, tab: &mut Tab) {
 }
 
 /// Every version, the newest first: its number, what was written about it, who saved it and when.
-fn versions(ui: &mut Ui, node: &Node) {
+/// A click picks a version (two at most); the row of buttons under the list acts on the picks.
+fn versions(hub: &HubState, ui: &mut Ui, node: &Node, picked: &mut Vec<String>) -> Option<Act> {
     let t = Tokens::get();
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let whole = ui.max_rect();
+    let footer = Rect::from_min_max(pos2(whole.left(), whole.bottom() - FOOTER), whole.max);
+    let mut rows_ui = ui.new_child(UiBuilder::new().id_salt("sc_hub_version_rows").max_rect(whole.with_max_y(footer.top() - t.space_4)));
+    rows_ui.set_clip_rect(rows_ui.max_rect().intersect(ui.clip_rect()));
+    rows_ui.spacing_mut().item_spacing = Vec2::ZERO;
     let small = FontId::proportional(t.font_small);
+    let newest = node.versions.last().map(|v| v.id.clone());
+    if node.versions.is_empty() {
+        let text = if node.abilities.edit { tr!("hub.versions_none_yet") } else { tr!("hub.versions_none") };
+        rows_ui.painter().text(rows_ui.max_rect().center(), Align2::CENTER_CENTER, text, FontId::proportional(t.font_label), t.text_dim);
+    }
     egui::ScrollArea::vertical().id_salt("sc_hub_versions").auto_shrink([false, false]).show_rows(
-        ui,
+        &mut rows_ui,
         VERSION_ROW,
         node.versions.len(),
         |ui, rows| {
             for row in rows {
                 let Some(version) = node.versions.iter().rev().nth(row) else { continue };
                 let current = row == 0;
-                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), VERSION_ROW), Sense::hover());
-                if response.hovered() {
+                let chosen = picked.contains(&version.id);
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), VERSION_ROW), Sense::hover());
+                let response = ui.interact(rect, Id::unique(("sc_hub_version", node.id, row)), Sense::click());
+                let label = tr!("hub.version_n", n = &version.label);
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, chosen, &label));
+                crate::scenario::publish_target(&format!("hub:version:{}", version.label), rect);
+                if chosen {
+                    ui.painter().rect(rect, t.radius_md, t.accent_soft, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                } else if response.hovered() {
                     ui.painter().rect_filled(rect, t.radius_md, t.hover);
+                }
+                if response.clicked() {
+                    if chosen {
+                        picked.retain(|id| id != &version.id);
+                    } else {
+                        picked.push(version.id.clone());
+                        if picked.len() > 2 {
+                            picked.remove(0);
+                        }
+                    }
                 }
                 let middle = rect.center().y;
                 let badge = Rect::from_center_size(pos2(rect.left() + t.space_24, middle), vec2(34.0, 20.0));
@@ -272,6 +345,66 @@ fn versions(ui: &mut Ui, node: &Node) {
             }
         },
     );
+    // The actions on the picks.
+    let mut bar =
+        ui.new_child(UiBuilder::new().id_salt("sc_hub_version_bar").max_rect(footer).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let caps = hub.hub().map(|hub| hub.capabilities).unwrap_or_default();
+    let a = node.abilities;
+    let mut act = None;
+    let mut add = |bar: &mut Ui, handle: &str, label: &str, tip: &str, enabled: bool, then: Act| {
+        let r = ui_kit::button(bar, label, if enabled { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) }).backing_on_hover_text(tip);
+        crate::scenario::publish_target(handle, r.rect);
+        if enabled && r.clicked() {
+            act = Some(then);
+        }
+    };
+    match picked.as_slice() {
+        [] => {
+            bar.label(egui::RichText::new(tr!("hub.versions_pick")).size(t.font_small).color(t.text_dim));
+        }
+        [one] => {
+            let is_newest = newest.as_ref() == Some(one);
+            add(
+                &mut bar,
+                "hub:version_open",
+                tr!("hub.version_open"),
+                tr!("hub.version_open_tip"),
+                a.open_version,
+                Act::OpenVersion(node.id, one.clone()),
+            );
+            if !is_newest {
+                add(
+                    &mut bar,
+                    "hub:version_promote",
+                    tr!("hub.version_promote"),
+                    tr!("hub.version_promote_tip"),
+                    a.restore,
+                    Act::Promote(node.id, one.clone()),
+                );
+                if let Some(newest) = &newest {
+                    add(
+                        &mut bar,
+                        "hub:version_compare_current",
+                        tr!("hub.version_compare_current"),
+                        tr!("hub.version_compare_tip"),
+                        a.open_version && caps.compare,
+                        Act::Compare(node.id, one.clone(), newest.clone()),
+                    );
+                }
+            }
+        }
+        [first, second, ..] => {
+            add(
+                &mut bar,
+                "hub:version_compare",
+                tr!("hub.version_compare"),
+                tr!("hub.version_compare_tip"),
+                a.open_version && caps.compare,
+                Act::Compare(node.id, first.clone(), second.clone()),
+            );
+        }
+    }
+    act
 }
 
 /// Other designs or drawings, each a click from being opened, or what to say when there are none.

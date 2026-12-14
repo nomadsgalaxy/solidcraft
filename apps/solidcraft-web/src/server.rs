@@ -582,8 +582,13 @@ mod web {
     }
 
     /// Download once; the host checks the request's document/account before adopting it.
-    pub async fn fetch_file(rel: &str, subject: &str) -> Result<(Vec<u8>, String), String> {
-        let reply = request("GET", &file_url(rel), None, &[("X-SolidCraft-Subject", subject)]).await?;
+    /// The server file `rel` (or its saved `version`) and its tag.
+    pub async fn fetch_file(rel: &str, subject: &str, version: Option<u64>) -> Result<(Vec<u8>, String), String> {
+        let url = match version {
+            Some(n) => format!("{}?version={n}", file_url(rel)),
+            None => file_url(rel),
+        };
+        let reply = request("GET", &url, None, &[("X-SolidCraft-Subject", subject)]).await?;
         if reply.status == 409 && reply.json()["code"] == "account_changed" {
             return Err("account_changed".into());
         }

@@ -244,6 +244,7 @@ impl Teams {
                 let (people, hidden) = self.opened_by(c, &p);
                 r["opened_by"] = people;
                 r["opened_by_hidden"] = json!(hidden);
+                r["reserved_by"] = self.reserved_row(c, &p);
             }
         }
         let needle = filter.to_lowercase();

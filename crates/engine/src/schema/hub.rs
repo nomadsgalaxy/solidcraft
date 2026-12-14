@@ -6,20 +6,91 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Connect,
-    Toggle { visible: Option<bool> },
-    View { view: String },
-    Choose { hub: String },
-    Browse { hub: String, node: Option<String> },
-    Search { hub: String, query: String },
-    Refresh { hub: String },
-    More { hub: String },
-    Open { hub: String, node: String, document: Option<u64> },
-    Insert { hub: String, node: String, document: Option<u64>, at: Option<[f64; 3]> },
-    Details { hub: String, node: String },
-    CreateFolder { hub: String, parent: Option<String>, name: String },
-    Rename { hub: String, node: String, name: String },
-    Delete { hub: String, node: String },
-    Notifications { hub: String },
+    Toggle {
+        visible: Option<bool>,
+    },
+    View {
+        view: String,
+    },
+    Choose {
+        hub: String,
+    },
+    Browse {
+        hub: String,
+        node: Option<String>,
+    },
+    Search {
+        hub: String,
+        query: String,
+    },
+    Refresh {
+        hub: String,
+    },
+    More {
+        hub: String,
+    },
+    Open {
+        hub: String,
+        node: String,
+        document: Option<u64>,
+    },
+    Insert {
+        hub: String,
+        node: String,
+        document: Option<u64>,
+        at: Option<[f64; 3]>,
+    },
+    Details {
+        hub: String,
+        node: String,
+    },
+    CreateFolder {
+        hub: String,
+        parent: Option<String>,
+        name: String,
+    },
+    Rename {
+        hub: String,
+        node: String,
+        name: String,
+    },
+    Delete {
+        hub: String,
+        node: String,
+    },
+    Notifications {
+        hub: String,
+    },
+    /// Open one saved version of an item, read-only.
+    OpenVersion {
+        hub: String,
+        node: String,
+        version: String,
+        document: Option<u64>,
+    },
+    /// Make an old version the current one again (a new version with its bytes).
+    Promote {
+        hub: String,
+        node: String,
+        version: String,
+    },
+    /// Show what changed between two versions of a design.
+    Compare {
+        hub: String,
+        node: String,
+        from: String,
+        to: String,
+    },
+    /// Reserve an item so nobody else saves over it.
+    Reserve {
+        hub: String,
+        node: String,
+    },
+    /// End a reservation: your own, or (with the right to) someone else's.
+    Release {
+        hub: String,
+        node: String,
+    },
 }
 
 impl Request {
@@ -37,7 +108,12 @@ impl Request {
             | Self::CreateFolder { hub, .. }
             | Self::Rename { hub, .. }
             | Self::Delete { hub, .. }
-            | Self::Notifications { hub } => Some(hub),
+            | Self::Notifications { hub }
+            | Self::OpenVersion { hub, .. }
+            | Self::Promote { hub, .. }
+            | Self::Compare { hub, .. }
+            | Self::Reserve { hub, .. }
+            | Self::Release { hub, .. } => Some(hub),
         }
     }
 }

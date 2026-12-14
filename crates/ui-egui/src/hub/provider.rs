@@ -21,6 +21,15 @@ pub struct Abilities {
     pub delete: bool,
     pub edit: bool,
     pub download: bool,
+    /// Open a saved version read-only.
+    pub open_version: bool,
+    /// Make an old version current again.
+    pub restore: bool,
+    pub reserve: bool,
+    /// End this account's own reservation.
+    pub release: bool,
+    /// End someone else's reservation (a manager's or an admin's right).
+    pub break_reservation: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
@@ -31,6 +40,10 @@ pub struct Capabilities {
     pub copy: bool,
     pub moving: bool,
     pub sync_state: bool,
+    /// Reservations: someone can keep others from saving over an item.
+    pub locks: bool,
+    /// Two versions can be compared in 3D.
+    pub compare: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Form {
@@ -92,6 +105,8 @@ pub struct Node {
     pub used_in: Vec<NodeId>,
     /// Who else has it open, longest first.
     pub opened_by: Vec<Opener>,
+    /// Who has it reserved, if anyone.
+    pub reservation: Option<Reservation>,
     /// What the hub knows is there but this account may not see.
     pub hidden: Hidden,
 }
@@ -99,6 +114,13 @@ pub struct Node {
 pub struct Opener {
     pub name: String,
     pub since: Option<Saved>,
+}
+/// A reservation: `name` is `None` when this account may not see who holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Reservation {
+    pub name: Option<String>,
+    pub since: Option<Saved>,
+    pub mine: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Hidden {

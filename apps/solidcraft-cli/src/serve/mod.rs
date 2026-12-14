@@ -670,7 +670,7 @@ fn answer(
             let rel = p.strip_prefix("/api/v1/files/").unwrap_or("");
             match method {
                 "GET" | "HEAD" => config.store.get(scope, rel),
-                "PUT" => config.store.put(scope, rel, head, stream, config.max_upload),
+                "PUT" => config.store.put(scope, rel, head, stream, config.max_upload, None),
                 "DELETE" => config.store.delete(scope, rel, head, None),
                 _ => Err(HttpError::new(405, "GET, PUT or DELETE")),
             }
@@ -726,6 +726,9 @@ fn capabilities(config: &Config) -> serde_json::Value {
         "library": if teams { json!({"identity": "path", "max_limit": 200, "sorts": ["name", "modified"]}) } else { serde_json::Value::Null },
         "recent": teams,
         "attention": teams,
+        // Every save keeps a version; reservations keep others from saving over a file.
+        "versions": if teams { json!({"max_listed": 200, "open": true, "promote": true, "compare": true}) } else { serde_json::Value::Null },
+        "reservations": teams,
         "comments": if teams {
             json!({"max_text": 4000, "max_reply": 4000, "max_per_file": 1000, "states": ["open", "resolved"], "pins": true, "attachments": false})
         } else {
@@ -991,7 +994,17 @@ fn teams_answer(
     }
     if let Some(rel) = rest.strip_prefix("files/") {
         match method {
+            "GET" | "HEAD" => {
+                // `?version=N`: one kept version's bytes instead of the current file.
+                if let Some((_, n)) = head.query.iter().find(|(k, _)| k == "version") {
+                    return Some(t.version_file(&env, c, rel, n));
+                }
+            }
             "DELETE" => {
+                // Nobody deletes a file someone else has reserved.
+                if let Err(e) = t.check_reservation(c, rel) {
+                    return Some(Err(e));
+                }
                 let trash = |p: &std::path::Path| t.trash_file(p, rel, &c.id);
                 let deleted = config.store.delete(&c.scope, rel, head, Some(&trash));
                 if deleted.is_ok() {
@@ -1001,10 +1014,27 @@ fn teams_answer(
             }
             "PUT" => {
                 let new = config.store.resolve(&c.scope, rel, true, true).map(|p| !p.exists()).unwrap_or(false);
-                let saved = config.store.put(&c.scope, rel, head, stream, config.max_upload);
+                // Every save here is one someone asked for (autosave stays on their computer), so
+                // each keeps a version; a file someone else has reserved is refused under the lock.
+                let staged = std::cell::RefCell::new(None);
+                let hook = |tmp: &std::path::Path, old: Option<&std::path::Path>| -> Result<(), HttpError> {
+                    *staged.borrow_mut() = Some(t.before_save(c, rel, tmp, old)?);
+                    Ok(())
+                };
+                let saved = config.store.put(&c.scope, rel, head, stream, config.max_upload, Some(&hook));
                 if new && saved.is_ok() {
                     t.set_owner_if_new(rel, &c.id);
                 }
+                let release = head.query.iter().any(|(k, v)| k == "release" && v == "true");
+                let saved = match (saved, staged.into_inner()) {
+                    (Ok(r), Some(s)) => match t.after_save(c, rel, &s, release) {
+                        Ok(Some(n)) => Ok(r.with("X-SolidCraft-Version", n.to_string())),
+                        Ok(None) => Ok(r),
+                        // Saved, but its version wasn't kept: say so rather than lose it quietly.
+                        Err(e) => Err(HttpError::new(500, format!("{rel}: saved, but its version was not kept: {}", e.message))),
+                    },
+                    (saved, _) => saved,
+                };
                 if saved.is_ok() {
                     t.file_changed(c, if new { "upload" } else { "save" }, rel);
                 }

@@ -1,4 +1,5 @@
 //! A full-height Hub panel beside the workspace. Backend adapters supply its read model.
+pub(crate) mod compare;
 mod details;
 mod items;
 #[cfg(test)]
@@ -75,6 +76,8 @@ pub struct HubState {
     pub(crate) can_create_folder: bool,
     /// Where the panel was drawn last, so a design let go over it is not inserted.
     rect: Option<Rect>,
+    /// Two versions compared, open in a tab of their own.
+    pub(crate) compare: Option<compare::CompareView>,
 }
 
 /// What a Hub design carries while it is dragged to the open design.
@@ -94,6 +97,15 @@ enum Act {
     Details(NodeId),
     Rename(NodeId),
     Delete(NodeId),
+    /// Open a saved version read-only.
+    OpenVersion(NodeId, String),
+    /// Make a saved version current again.
+    Promote(NodeId, String),
+    /// Compare two versions.
+    Compare(NodeId, String, String),
+    Reserve(NodeId),
+    /// Release a reservation, or break someone else's.
+    Release(NodeId),
 }
 impl HubState {
     pub(crate) fn is_searching(&self) -> bool {
@@ -480,7 +492,7 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         Some(Act::Details(node)) => {
             let shown = hub.details.take().is_some_and(|d| d.node == node);
             hub.selected = Some(node);
-            hub.details = (!shown).then(|| details::Details { node, since: now, tab: details::Tab::default() });
+            hub.details = (!shown).then(|| details::Details { node, since: now, tab: details::Tab::default(), picked: Vec::new() });
             if let Some(hub_id) = hub.identity() {
                 hub.ui_requests.push(Request::Details { hub: hub_id, node: hub.item_key(node).unwrap_or_default() });
             }
@@ -491,8 +503,26 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
             hub.edit = Some(Edit { node: Some(node), text, error: None, focused: false });
         }
         Some(Act::Delete(node)) => hub.deleting = Some(node),
+        Some(act @ (Act::OpenVersion(..) | Act::Promote(..) | Act::Compare(..) | Act::Reserve(_) | Act::Release(_))) => {
+            if let Some(request) = version_request(hub, act, app.session.uid) {
+                hub.ui_requests.push(request);
+            }
+        }
         None => {}
     }
+}
+/// What a version or reservation action on the card asks the hub's adapter to do.
+fn version_request(hub: &HubState, act: Act, document: u64) -> Option<Request> {
+    let id = hub.identity()?;
+    let key = |node: NodeId| hub.item_key(node);
+    Some(match act {
+        Act::OpenVersion(node, version) => Request::OpenVersion { hub: id, node: key(node)?, version, document: Some(document) },
+        Act::Promote(node, version) => Request::Promote { hub: id, node: key(node)?, version },
+        Act::Compare(node, from, to) => Request::Compare { hub: id, node: key(node)?, from, to },
+        Act::Reserve(node) => Request::Reserve { hub: id, node: key(node)? },
+        Act::Release(node) => Request::Release { hub: id, node: key(node)? },
+        _ => return None,
+    })
 }
 fn header(hub: &mut HubState, ui: &mut Ui, now: f64) {
     let t = Tokens::get();

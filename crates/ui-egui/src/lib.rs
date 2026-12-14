@@ -6238,6 +6238,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         teams::accounts_window(self, ui.ctx());
         teams::picker::show(self, ui.ctx());
+        hub::compare::show(self, ui.ctx());
         teams::notifications::show(self, ui.ctx());
         file_load::show(self, ui.ctx());
         // A file's import options are asked on Home too, where Open and Import start.

@@ -13,7 +13,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("hub.action", "Hub Action", crate::checked!("hub.action", run))
         .contract(&CONTRACT).output(output_schema_for::<Request>).icon("folder")
         .noundo().read_only().doc_only()
-        .params("action: toggle|view|choose|browse|search|refresh|more|open|insert|details|create_folder|rename|delete|notifications; hub?: opaque hub id; node?: item id; at?: [x,y,z] mm for insert; parent?: folder id; name?: new name; query?: text → validated Hub intent; no dialog"),
+        .params("action: toggle|view|choose|browse|search|refresh|more|open|insert|details|create_folder|rename|delete|notifications|open_version|promote|compare|reserve|release; hub?: opaque hub id; node?: item id; at?: [x,y,z] mm for insert; parent?: folder id; name?: new name; query?: text; version?: a saved version (open_version: read-only; promote: make it current again); from?, to?: two versions to compare; reserve/release: keep others from saving over an item, or end that (someone else's needs the right to break it) → validated Hub intent; no dialog"),
 ];
 fn run(_: &mut Session, value: &Value) -> Result<Value> {
     let request: Request = serde_json::from_value(value.clone()).map_err(|e| bad("hub.action", e.to_string()))?;
@@ -34,7 +34,21 @@ fn run(_: &mut Session, value: &Value) -> Result<Value> {
         | Request::Insert { hub, .. }
         | Request::Details { hub, .. }
         | Request::Delete { hub, .. }
-        | Request::Notifications { hub } => Some(hub),
+        | Request::Notifications { hub }
+        | Request::Reserve { hub, .. }
+        | Request::Release { hub, .. } => Some(hub),
+        Request::OpenVersion { hub, version, .. } | Request::Promote { hub, version, .. } => {
+            if !bounded(version, 64) {
+                return Err(bad("hub.action", "give a version, at most 64 characters"));
+            }
+            Some(hub)
+        }
+        Request::Compare { hub, from, to, .. } => {
+            if !bounded(from, 64) || !bounded(to, 64) || from == to {
+                return Err(bad("hub.action", "compare two different versions, each at most 64 characters"));
+            }
+            Some(hub)
+        }
         Request::Search { hub, query } => {
             if query.chars().take(257).count() > 256 || query.chars().any(char::is_control) {
                 return Err(bad("hub.action", "query exceeds 256 characters or contains controls"));
@@ -58,7 +72,12 @@ fn run(_: &mut Session, value: &Value) -> Result<Value> {
         | Request::Insert { node, .. }
         | Request::Details { node, .. }
         | Request::Rename { node, .. }
-        | Request::Delete { node, .. } => Some(node.as_str()),
+        | Request::Delete { node, .. }
+        | Request::OpenVersion { node, .. }
+        | Request::Promote { node, .. }
+        | Request::Compare { node, .. }
+        | Request::Reserve { node, .. }
+        | Request::Release { node, .. } => Some(node.as_str()),
         _ => None,
     };
     if node.is_some_and(|id| !bounded(id, 4096)) {
@@ -90,6 +109,11 @@ mod tests {
             json!({"action":"open","hub":"example","node":"part"}),
             json!({"action":"toggle","visible":true}),
             json!({"action":"insert","hub":"example","node":"part","document":1,"at":[10,-5,0]}),
+            json!({"action":"open_version","hub":"example","node":"part","version":"3","document":1}),
+            json!({"action":"promote","hub":"example","node":"part","version":"3"}),
+            json!({"action":"compare","hub":"example","node":"part","from":"2","to":"3"}),
+            json!({"action":"reserve","hub":"example","node":"part"}),
+            json!({"action":"release","hub":"example","node":"part"}),
         ] {
             assert!(run(&mut session, &value).is_ok());
         }
@@ -99,6 +123,9 @@ mod tests {
             json!({"action":"search","hub":"example","query":"x".repeat(257)}),
             json!({"action":"insert","hub":"example","node":"part","at":[1.0e9,0,0]}),
             json!({"action":"insert","hub":"example","node":"part","at":[0,0]}),
+            json!({"action":"compare","hub":"example","node":"part","from":"3","to":"3"}),
+            json!({"action":"promote","hub":"example","node":"part","version":""}),
+            json!({"action":"reserve","hub":"example"}),
         ] {
             assert!(run(&mut session, &value).is_err());
         }

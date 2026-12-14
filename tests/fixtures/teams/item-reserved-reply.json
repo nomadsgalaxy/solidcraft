@@ -1,0 +1,71 @@
+{
+  "can": {
+    "comment": true,
+    "delete": false,
+    "download": false,
+    "edit": false,
+    "link_download": false,
+    "link_view": false,
+    "manage_comments": false,
+    "move": false,
+    "share_needs_approval": false,
+    "share_read": false,
+    "share_view": false,
+    "share_write": false,
+    "transfer_owner": false,
+    "view": true
+  },
+  "kind": "file",
+  "links": [],
+  "name": "bracket.solidcraft",
+  "opened_by": [],
+  "opened_by_hidden": 0,
+  "owner": "ann",
+  "path": "teams/alpha/bracket.solidcraft",
+  "reserved_by": {
+    "id": "ann",
+    "mine": false,
+    "name": "ANN",
+    "since": 1797204428
+  },
+  "team": "alpha",
+  "used_in": [],
+  "used_in_hidden": 0,
+  "uses": [],
+  "uses_hidden": 0,
+  "version_can": {
+    "break": false,
+    "list": true,
+    "open": false,
+    "release": false,
+    "reserve": false,
+    "restore": false
+  },
+  "version_count": 2,
+  "versions": [
+    {
+      "by": {
+        "id": "ann",
+        "name": "ANN"
+      },
+      "current": true,
+      "note": "",
+      "restored_from": null,
+      "size": 28973,
+      "time": 1797204428,
+      "version": 2
+    },
+    {
+      "by": {
+        "id": "ann",
+        "name": "ANN"
+      },
+      "current": false,
+      "note": "",
+      "restored_from": null,
+      "size": 32018,
+      "time": 1797204428,
+      "version": 1
+    }
+  ]
+}

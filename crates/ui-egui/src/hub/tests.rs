@@ -8,7 +8,7 @@ fn node(id: NodeId, parent: Option<NodeId>, name: &str, folder: bool) -> Node {
         parent,
         name: name.into(),
         kind: if folder { Kind::Folder } else { Kind::Design { form: Form::Unknown } },
-        abilities: Abilities { open: true, insert: !folder, download: true, edit: true, rename: true, delete: true },
+        abilities: Abilities { open: true, insert: !folder, download: true, edit: true, rename: true, delete: true, ..Default::default() },
         owner: (!folder).then(|| "member".into()),
         modified: (!folder).then_some(Saved::Timestamp(1_797_000_000_000)),
         size: (!folder).then_some(4096),
@@ -20,6 +20,7 @@ fn node(id: NodeId, parent: Option<NodeId>, name: &str, folder: bool) -> Node {
         drawings: vec![],
         used_in: vec![],
         opened_by: vec![],
+        reservation: None,
         hidden: Default::default(),
     }
 }
@@ -202,7 +203,7 @@ fn real_panel_layouts_cover_desktop_phone_themes_and_optional_details() {
                         app.hub.view = View::Tree;
                         app.hub.unfolded.extend([1, 2, 3]);
                     }
-                    "details" => app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary }),
+                    "details" => app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary, picked: Vec::new() }),
                     "disconnected" => app.hub.hubs[0].connection = Connection::Disconnected,
                     "expired" | "signed_out" => {
                         app.hub.hubs[0].connection = if scene == "expired" { Connection::Expired } else { Connection::SignedOut };
@@ -403,7 +404,7 @@ fn insert_menu_and_drag_pictures() {
                 bracket.opened_by = vec![provider::Opener { name: "Ann".into(), since: Some(Saved::Timestamp(1_797_000_000_000)) }];
                 bracket.used_in = vec![5];
                 bracket.hidden = provider::Hidden { opened_by: 0, uses: 0, used_in: 2 };
-                app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::UsedIn });
+                app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::UsedIn, picked: Vec::new() });
             }
             app.preferences.theme = if dark { "dark" } else { "light" }.into();
             app.ui.dark = dark;

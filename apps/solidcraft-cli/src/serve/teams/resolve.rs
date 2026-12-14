@@ -89,9 +89,6 @@ pub fn files_level(abilities: &[Ability]) -> Level {
 
 /// What an item's versions and reservation allow (docs/design/permissions.md, "Versions and
 /// reservations"), always from the person's effective access at the item.
-// shortcut: nothing calls these until server versions and reservations land (hub-sources phase 1);
-// drop the allow then.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemAction {
     /// Save, which makes a version.
@@ -101,6 +98,8 @@ pub enum ItemAction {
     /// A new save of an old version's bytes.
     RestoreVersion,
     /// Retention: admins only.
+    // shortcut: there's no retention setting yet (versions are kept forever); drop the allow with it.
+    #[cfg_attr(not(test), allow(dead_code))]
     PruneVersions,
     Reserve,
     /// Break someone else's reservation.
@@ -320,7 +319,6 @@ impl Directory {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Directory {
     /// Whether `id` may do `action` to the item at `path` (docs/design/permissions.md, "Versions
     /// and reservations"). Versions follow the item's effective access, shares included.
@@ -344,6 +342,8 @@ impl Directory {
 
     /// Whether `by` may save `path` while `holder` (if anyone) has it reserved. Nobody saves over
     /// someone else's standing reservation, admins included: they break it first, which is audited.
+    /// The server checks the reservation and the save separately; this pins the rule in tests.
+    #[cfg(test)]
     pub fn may_save_reserved(&self, path: &str, by: &str, groups: &[String], holder: Option<&str>, now: u64) -> bool {
         self.may(path, by, groups, now, ItemAction::Save) && holder.is_none_or(|h| h == by || !self.reservation_holds(path, h, now))
     }

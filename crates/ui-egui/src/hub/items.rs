@@ -122,7 +122,7 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
 }
 
 fn face(app: &mut SolveApp, hub: &HubState, _ctx: &egui::Context, node: &Node, _now: f64) -> Face {
-    let detail = if let Some(open) = opened_by(node) {
+    let detail = if let Some(open) = presence(node) {
         open
     } else if hub.query().is_some() {
         node.location.clone()
@@ -193,6 +193,24 @@ pub(super) fn opened_by(node: &Node) -> Option<String> {
     } else {
         tr!("hub.opened_by_more", name = &first.name, n = &more.to_string())
     })
+}
+
+/// Who has it reserved, in a line: by name and since when, "you" for this account, or only that
+/// someone has when this account may not see who. `None` when nobody has.
+pub(super) fn reserved(node: &Node) -> Option<String> {
+    let r = node.reservation.as_ref()?;
+    let when = r.since.map(saved).unwrap_or_default();
+    Some(match (&r.name, r.mine) {
+        (_, true) => tr!("hub.reserved_by_you", when = &when),
+        (Some(name), false) => tr!("hub.reserved_by", name = name, when = &when),
+        (None, false) => tr!("hub.reserved_by_hidden").to_owned(),
+    })
+}
+
+/// A row's line about people: who has it reserved, then who else has it open.
+pub(super) fn presence(node: &Node) -> Option<String> {
+    let parts: Vec<String> = [reserved(node), opened_by(node)].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// When a design was last saved; nothing for a folder.
@@ -402,7 +420,7 @@ fn compact_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &
     } else {
         crate::icons::paint_icon(ui.painter(), icon, kind_icon(node), 1.0);
     }
-    let detail = if node.is_folder() || hub.query().is_some() { face.detail.clone() } else { opened_by(node).unwrap_or_else(|| last_saved(node)) };
+    let detail = if node.is_folder() || hub.query().is_some() { face.detail.clone() } else { presence(node).unwrap_or_else(|| last_saved(node)) };
     let font = FontId::proportional(t.font_small);
     let wide = ui.painter().layout_no_wrap(detail.clone(), font.clone(), t.text_dim).size().x.ceil() + 1.0;
     let mark = pos2(rect.right() - t.space_12, rect.center().y);
@@ -445,7 +463,7 @@ fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fac
     let mark = pos2(rect.right() - t.space_10, rect.center().y);
     let end = mark.x - t.space_10;
     let handle = format!("hub:{}", node.name);
-    let secondary = if folder { face.detail.clone() } else { opened_by(node).unwrap_or_else(|| last_saved(node)) };
+    let secondary = if folder { face.detail.clone() } else { presence(node).unwrap_or_else(|| last_saved(node)) };
     let row = ui_kit::Row {
         depth,
         fold: folder.then(|| hub.unfolded.contains(&node.id)),
@@ -510,6 +528,7 @@ mod tests {
             drawings: vec![],
             used_in: vec![],
             opened_by: vec![],
+            reservation: None,
             hidden: Default::default(),
         }
     }

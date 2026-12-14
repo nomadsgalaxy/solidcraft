@@ -423,8 +423,9 @@ the directory has today and checks the resolver gives the old `Reach`, `abilitie
   private project can no longer transfer ownership of, or purge, something inside it, and a
   project role's `owner.transfer` now counts on its project. Sharing, links and team settings stay
   team-level, as decided.
-- **Versions and reservations** are rules only (`Directory::may`, `reservation_holds`,
-  `may_save_reserved`, `may_release`) until the server has versions. Breaking needs
+- **Versions and reservations** go through these rules (`Directory::may`, `reservation_holds`,
+  `may_release`); the server's version and reservation calls ask them for every item, see
+  [hub-sources.md](hub-sources.md#whats-built-versions-reservations-compare). Breaking needs
   `reservations.break` effective at the item; prune needs an admin. A reservation outside a team
   (a home, a grant) can only be broken by an admin, since only team paths have abilities.
 

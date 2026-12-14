@@ -29,6 +29,10 @@ pub const MAX_LISTED: usize = 10_000;
 /// the same `If-Match` can't both win.
 static REPLACE: Mutex<()> = Mutex::new(());
 
+/// What [`Store::put`] runs before a replace: the new bytes' temporary file, and the file they
+/// replace if there is one. An error refuses the save.
+pub type Hook<'a> = &'a dyn Fn(&Path, Option<&Path>) -> Result<(), HttpError>;
+
 /// The data folder.
 pub struct Store {
     root: PathBuf,
@@ -184,8 +188,41 @@ impl Store {
             .with("ETag", etag(&meta)))
     }
 
-    /// `PUT /api/v1/files/{rel}`: the body becomes the file, atomically.
-    pub fn put(&self, scope: &PathScope, rel: &str, head: &Head, body: &mut impl std::io::Read, max: u64) -> Result<Response, HttpError> {
+    /// `PUT /api/v1/files/{rel}`: the body becomes the file, atomically. `hook` runs under the save
+    /// lock once the body is in its temporary file and `If-Match` held, before the replace, with the
+    /// temporary file and the file it replaces (if any): Teams refuses a reserved file there and
+    /// keeps the version.
+    pub fn put(
+        &self,
+        scope: &PathScope,
+        rel: &str,
+        head: &Head,
+        body: &mut impl std::io::Read,
+        max: u64,
+        hook: Option<Hook>,
+    ) -> Result<Response, HttpError> {
+        let (path, dir) = self.target(scope, rel)?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
+        let written = head.copy_body(body, max, &mut file).map(|_| ());
+        self.replace(rel, &path, tmp, file, written, Some(head), hook)
+    }
+
+    /// The bytes of `src` become the file `rel`, as [`Store::put`] does without a request: an old
+    /// version made current again.
+    pub fn put_file(&self, scope: &PathScope, rel: &str, src: &Path, hook: Option<Hook>) -> Result<Response, HttpError> {
+        let (path, dir) = self.target(scope, rel)?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
+        let written = std::fs::File::open(src)
+            .and_then(|mut from| std::io::copy(&mut from, &mut file))
+            .map(|_| ())
+            .map_err(|e| HttpError::new(500, format!("{rel}: could not read the version: {e}")));
+        self.replace(rel, &path, tmp, file, written, None, hook)
+    }
+
+    /// The file `rel` will be written to, its folder made, and that folder.
+    fn target(&self, scope: &PathScope, rel: &str) -> Result<(PathBuf, PathBuf), HttpError> {
         let path = self.resolve(scope, rel, true, true)?;
         let dir = path.parent().ok_or_else(|| HttpError::new(400, "no folder"))?.to_path_buf();
         std::fs::create_dir_all(&dir).map_err(|e| HttpError::new(500, format!("{rel}: could not make its folder: {e}")))?;
@@ -194,21 +231,40 @@ impl Store {
         if path.is_dir() {
             return Err(HttpError::new(409, format!("{rel}: a folder, not a file")));
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
-        let written = (|| {
-            head.copy_body(body, max, &mut file)?;
+        Ok((path, dir))
+    }
+
+    /// `tmp` (written into `file`, `written` says how that went) replaces `path` under the save lock.
+    #[allow(clippy::too_many_arguments)]
+    fn replace(
+        &self,
+        rel: &str,
+        path: &Path,
+        tmp: PathBuf,
+        file: std::fs::File,
+        written: Result<(), HttpError>,
+        head: Option<&Head>,
+        hook: Option<Hook>,
+    ) -> Result<Response, HttpError> {
+        let done = (|| {
+            written?;
             file.sync_all().map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
             drop(file);
             let _held = REPLACE.lock().map_err(|_| HttpError::new(500, "the save lock is broken"))?;
-            precondition(head, std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file).as_ref())?;
-            std::fs::rename(&tmp, &path).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))
+            let current = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file);
+            if let Some(head) = head {
+                precondition(head, current.as_ref())?;
+            }
+            if let Some(hook) = hook {
+                hook(&tmp, current.is_some().then_some(path))?;
+            }
+            std::fs::rename(&tmp, path).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))
         })();
-        if let Err(e) = written {
+        if let Err(e) = done {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        let meta = std::fs::metadata(&path).map_err(|e| HttpError::new(500, format!("{rel}: saved, but {e}")))?;
+        let meta = std::fs::metadata(path).map_err(|e| HttpError::new(500, format!("{rel}: saved, but {e}")))?;
         Ok(Response::json(200, &describe(rel, &meta)).with("ETag", etag(&meta)))
     }
 
