@@ -9,7 +9,7 @@
 //! Booleans: two versions of one part share almost every surface, the case Booleans handle worst.
 //! See docs/design/hub-sources.md, "Comparing versions in 3D".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use cad_values::Vec3;
@@ -222,6 +222,52 @@ fn tree(tris: &[Tri]) -> TriangleTree {
     TriangleTree::new(&Mesh { positions, triangles, ..Mesh::default() })
 }
 
+/// Exact key of a point: splits are midpoints, so a vertex shared by two triangles has the same bits.
+fn key(p: Vec3) -> [u64; 3] {
+    // +0.0 for -0.0, so the two zeros are one point.
+    [p.x + 0.0, p.y + 0.0, p.z + 0.0].map(f64::to_bits)
+}
+
+/// The split points strictly inside edge `p`-`q`, in order from `p`: every split is a midpoint, so
+/// they are found by asking for midpoints, halving as long as there is one.
+fn edge_points(p: Vec3, q: Vec3, at: &HashSet<[u64; 3]>, depth: u8, out: &mut Vec<Vec3>) {
+    let m = (p + q) * 0.5;
+    if depth > MAX_DEPTH || !at.contains(&key(m)) {
+        return;
+    }
+    edge_points(p, m, at, depth + 1, out);
+    out.push(m);
+    edge_points(m, q, at, depth + 1, out);
+}
+
+/// `tris` without T-junctions: a triangle with another one's corner on its edge becomes a fan
+/// around its centre through those corners. The viewport groups flat triangles into faces, and a
+/// T-junction there shows as triangles of the wrong piece across the face.
+fn conform(tris: &[Tri], limited: &mut bool) -> Vec<Tri> {
+    let at: HashSet<[u64; 3]> = tris.iter().flatten().map(|p| key(*p)).collect();
+    let mut out = Vec::with_capacity(tris.len());
+    let mut ring = Vec::new();
+    for t in tris {
+        ring.clear();
+        for i in 0..3 {
+            let (p, q) = (t[i], t[(i + 1) % 3]);
+            ring.push(p);
+            edge_points(p, q, &at, 0, &mut ring);
+        }
+        if ring.len() == 3 {
+            out.push(*t);
+            continue;
+        }
+        let centre = (t[0] + t[1] + t[2]) / 3.0;
+        out.extend((0..ring.len()).map(|i| [centre, ring[i], ring[(i + 1) % ring.len()]]));
+        if out.len() > MAX_OUTPUT {
+            *limited = true;
+            return tris.to_vec();
+        }
+    }
+    out
+}
+
 fn piece(side: Side, body: &str, change: Change, tris: &[Tri]) -> Piece {
     let positions: Vec<f64> = tris.iter().flatten().flat_map(|p| [p.x, p.y, p.z]).collect();
     let triangles: Vec<u32> = (0..tris.len().saturating_mul(3)).map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect();
@@ -319,7 +365,7 @@ pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) 
             (Side::B, &y.name, Change::Changed, &changed_b),
         ] {
             if !tris.is_empty() {
-                pieces.push(piece(side, name, change, tris));
+                pieces.push(piece(side, name, change, &conform(tris, &mut limited)));
             }
         }
         let change = if changed_a.is_empty() && changed_b.is_empty() { Change::Unchanged } else { Change::Changed };
@@ -431,6 +477,22 @@ mod tests {
             // A loses a 1 mm strip on two faces (~20 mm²); B gains the 14 mm² chamfer: not the 600 mm² box.
             assert!(changed > 5.0 && changed < 40.0, "{side:?}: changed {changed} of {total}");
             assert!((total - 600.0).abs() < 10.0, "{side:?}: {total}");
+        }
+        // Split triangles meet corner to corner: no piece keeps a corner on another's edge, which
+        // the viewport would draw as triangles of the wrong colour across a flat face.
+        for p in &r.pieces {
+            let point = |i: &u32| {
+                let k = *i as usize * 3;
+                Vec3::new(p.mesh.positions[k], p.mesh.positions[k + 1], p.mesh.positions[k + 2])
+            };
+            let at: HashSet<[u64; 3]> = p.mesh.triangles.iter().map(|i| key(point(i))).collect();
+            for t in p.mesh.triangles.as_chunks::<3>().0 {
+                for e in 0..3 {
+                    let mut inside = Vec::new();
+                    edge_points(point(&t[e]), point(&t[(e + 1) % 3]), &at, 0, &mut inside);
+                    assert!(inside.is_empty(), "{:?} {:?}: a T-junction", p.side, p.change);
+                }
+            }
         }
     }
 

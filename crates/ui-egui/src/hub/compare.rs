@@ -28,6 +28,12 @@ pub(crate) struct CompareView {
     pub title: String,
     pub result: VersionCompare,
     pub layout: Layout,
+    /// The bounds last framed: the bodies are meshed over a few frames after the tab opens, and
+    /// each that comes in widens them. Unchanged bounds leave the camera to the person.
+    pub framed: Option<solidcraft_engine::geom::Aabb3>,
+    /// When it was opened or switched (`SolveApp::now`): the view is framed again for a second
+    /// after, while the new tab's layout settles.
+    pub since: f64,
 }
 
 /// The colour a piece is painted, or `None` for the design's own neutral grey.
@@ -99,8 +105,7 @@ pub(crate) fn open(app: &mut SolveApp, title: String, result: VersionCompare) ->
         return Err(tr!("library.unavailable").into());
     }
     app.home.open = false;
-    app.fitted = false;
-    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout });
+    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout, framed: None, since: app.now });
     Ok(())
 }
 
@@ -114,14 +119,33 @@ fn switch(app: &mut SolveApp, layout: Layout) {
             session.document_id = app.session.document_id.clone();
             app.session = session;
             view.layout = layout;
-            app.fitted = false;
+            view.framed = None;
+            view.since = app.now;
         }
         Err(error) => app.set_status(error, true),
     }
 }
 
+/// How long after opening the view is framed again: the first frames of a new tab frame it
+/// against the last tab's layout.
+const SETTLE_S: f64 = 1.0;
+
 /// The legend over the comparison's tab: what each colour means, the layout, and what changed.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    // Framed on its bodies as they are meshed: framing at open would frame an empty view.
+    let bounds = crate::viewport::view_bounds(app);
+    if !bounds.is_empty()
+        && let Some(view) = app
+            .hub
+            .compare
+            .as_mut()
+            .filter(|view| view.uid == app.session.uid && (view.framed != Some(bounds) || app.now - view.since < SETTLE_S))
+    {
+        view.framed = Some(bounds);
+        // The new tab's camera may still be gliding from the last one; that would undo the fit.
+        app.cancel_view_animation();
+        app.fit_view();
+    }
     let Some(view) = app.hub.compare.as_ref().filter(|view| view.uid == app.session.uid) else { return };
     let t = Tokens::get();
     let layout = view.layout;
