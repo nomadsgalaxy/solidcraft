@@ -1046,6 +1046,32 @@ fn pen_wiggle_evidence(h: &mut Harness, pointer: egui::Pos2, name: &str) {
         .unwrap();
 }
 
+/// Lines placed by taps: the shake comes with the pen hovering, tip up. An ELAN pen on Linux
+/// shook up and down about 18 points with a turn every 80 to 100 ms; here at 125 Hz.
+#[test]
+fn pen_wiggle_a_shake_in_the_air_between_taps_switches() {
+    use crate::input_sources::{Phase, PointerFrame, Source};
+    use egui::Event;
+    let mut h = chain_with_a_line(false);
+    let b = pen_wiggle_screen(&mut h, [20., 15.]);
+    let hover = |h: &mut Harness, p: egui::Pos2, time: f64| {
+        let mut e = wiggle_event(Source::Pen, Phase::Move, p, time);
+        e.buttons = 0;
+        h.frame_with_input(vec![Event::PointerMoved(p)], PointerFrame { events: vec![e], ..Default::default() });
+    };
+    // Moving over to where the next point goes is not a shake.
+    for i in 0..40 {
+        hover(&mut h, b + egui::vec2(-40. + i as f32, 0.), i as f64 * 0.008);
+    }
+    assert_eq!(tool(&h), Some("sketch.line"));
+    for i in 0..30 {
+        let phase = (i % 22) as f32 / 11.;
+        let y = 18. * if phase <= 1. { phase } else { 2. - phase };
+        hover(&mut h, b + egui::vec2(0., y), 0.4 + i as f64 * 0.008);
+    }
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+}
+
 #[test]
 fn pen_wiggle_a_short_shaken_stroke_is_an_arc_even_inside_the_pen_tap_distance() {
     use crate::input_sources::Phase;
@@ -1245,4 +1271,36 @@ fn pen_wiggle_a_typed_length_keeps_a_deliberate_line_switch_through_lift() {
     assert_eq!(curves(&h), 2, "the typed Line draft is placed");
     let last = *lines(&h).last().unwrap();
     assert!((last[0].dist(last[1]) - 30.).abs() < 1e-6);
+}
+
+/// Pen Preview 4.6 on the HP Envy x360 (ELAN2513, Chrome 159, Plasma), 2026-12-15: lines placed
+/// by taps, and "shake on line didn't convert to arc". No tap held the tip down long enough to
+/// shake; the shakes came with the pen hovering, and only the hover detector sees them.
+#[test]
+fn pen_wiggle_the_beta_46_hover_shakes_are_seen_in_the_air() {
+    use crate::input_sources::{Phase, PointerEvent, Source};
+    let text = include_str!("test_data/pen/chrome159-linux-elan2513-beta46-hover-shake.jsonl");
+    let mut detector = crate::sketch_line_arc::PenWiggle::default();
+    let (mut in_air, mut tip_down) = (Vec::new(), 0);
+    for line in text.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let phase = match v["kind"].as_str().unwrap() {
+            "pointerdown" => Phase::Down,
+            "pointermove" => Phase::Move,
+            "pointerup" => Phase::Up,
+            "pointerleave" => Phase::Leave,
+            _ => Phase::Cancel,
+        };
+        let at = egui::pos2(v["x"].as_f64().unwrap() as f32, v["y"].as_f64().unwrap() as f32);
+        let time = v["time"].as_f64().unwrap() / 1000.;
+        let mut e = PointerEvent::new(Source::Pen, v["id"].as_i64().unwrap(), phase, at, time);
+        e.buttons = v["buttons"].as_u64().unwrap() as u16;
+        e.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
+        if detector.event(&e) {
+            if e.buttons == 0 { in_air.push(time) } else { tip_down += 1 }
+        }
+    }
+    assert_eq!(tip_down, 0);
+    // The one after the second tap (38.0 s) has a line to switch.
+    assert!(in_air.iter().any(|t| (38.0..39.4).contains(t)), "{in_air:?}");
 }
