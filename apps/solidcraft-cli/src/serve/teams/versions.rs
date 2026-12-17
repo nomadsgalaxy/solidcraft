@@ -46,6 +46,8 @@ const GRACE: u64 = 5;
 pub const MAX_LISTED: usize = 200;
 /// The largest version compared, in bytes.
 const MAX_COMPARED: u64 = 128 << 20;
+/// The largest compare result handed back, as JSON bytes: under what desktop and web clients read.
+const MAX_RESULT: usize = 64 << 20;
 /// The longest note on a version, in characters.
 const MAX_NOTE: usize = 500;
 
@@ -354,7 +356,7 @@ fn finished(
     use solidcraft_engine::version_compare::{CompareError, Side};
     match out {
         Err(_) => Err(("failed", "These versions could not be compared.".into())),
-        Ok(Ok(result)) => serde_json::to_value(result).map_err(|e| ("failed", format!("The comparison could not be sent: {e}"))),
+        Ok(Ok(result)) => sent(&result, MAX_RESULT),
         Ok(Err(CompareError::Stopped)) if job.cancel.load(Ordering::Relaxed) => Err(("cancelled", "The comparison was cancelled.".into())),
         Ok(Err(CompareError::Stopped)) => Err(("timeout", out_of_time(job.limit))),
         Ok(Err(CompareError::NoPreview(side))) => {
@@ -368,6 +370,32 @@ fn finished(
         }
         Ok(Err(CompareError::Invalid(e))) => Err(("failed", format!("These versions could not be compared: {e}"))),
     }
+}
+
+/// A finished compare as the job keeps it, unless its JSON would be over `max` bytes.
+fn sent(result: &solidcraft_engine::version_compare::VersionCompare, max: usize) -> Outcome {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Count(0);
+    if serde_json::to_writer(&mut size, result).is_ok() && size.0 > max {
+        return Err((
+            "too_large",
+            format!(
+                "These versions have too much geometry to show side by side ({} MB, and this server sends at most {} MB). Try a part with fewer bodies.",
+                size.0 >> 20,
+                max >> 20
+            ),
+        ));
+    }
+    serde_json::to_value(result).map_err(|e| ("failed", format!("The comparison could not be sent: {e}")))
 }
 
 /// A compare as `GET /compare/{job}` tells it.
@@ -864,6 +892,15 @@ impl Teams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compare_too_big_to_send_says_so() {
+        let result = solidcraft_engine::version_compare::VersionCompare { pieces: vec![], bodies: vec![], tolerance: 0.01, limited: false };
+        assert!(sent(&result, 1 << 20).is_ok());
+        let (code, message) = sent(&result, 10).unwrap_err();
+        assert_eq!(code, "too_large");
+        assert!(message.contains("too much geometry"), "{message}");
+    }
 
     #[test]
     fn unchanged_bytes_make_no_version_and_are_kept_once() {

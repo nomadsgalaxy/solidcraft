@@ -1292,7 +1292,8 @@ fn review_request(
             .post(&url)
             .header("Authorization", &auth)
             .header("Content-Type", "application/json")
-            .send(request.body.unwrap_or(serde_json::Value::Null).to_string()),
+            // No body is an empty object: the server takes only an object, so `null` would be refused.
+            .send(request.body.unwrap_or_else(|| serde_json::json!({})).to_string()),
         "DELETE" => agent().delete(&url).header("Authorization", &auth).call(),
         "PUT" => agent().put(&url).header("Authorization", &auth).send(&[][..]),
         _ => return Err(solidcraft_ui_egui::tr!("library.local_request_refused").into()),
@@ -1645,6 +1646,49 @@ mod tests {
         let (bytes, _) = get(&vault, &origin, Some(&provider::AccountId("reviewer".into())), "/library", 1024).unwrap();
         assert_eq!(bytes, b"{}");
         server.join().unwrap();
+    }
+    #[test]
+    fn a_post_without_a_body_sends_an_empty_object() {
+        // Reserving a file posts no body; the server refuses `null` with 400.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let vault = Arc::new(Mutex::new(Vault {
+            credentials: HashMap::from([(
+                origin.clone(),
+                Credential {
+                    account: Account { origin: origin.clone(), user: "dan".into(), device: "test-device".into() },
+                    access: "token".into(),
+                    refresh: "test-refresh".into(),
+                    expires: Instant::now() + Duration::from_secs(300),
+                },
+            )]),
+        }));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"{}") && !request.ends_with(b"null") {
+                let mut buffer = [0; 1024];
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let request = solidcraft_ui_egui::review_pins::server::Request {
+            origin: origin.clone(),
+            account: provider::AccountId("dan".into()),
+            method: "POST",
+            endpoint: "/reservations/teams/alpha/Plate.solidcraft".into(),
+            body: None,
+        };
+        let (events, _) = mpsc::channel();
+        assert_eq!(review_request(&vault, request, &events), Ok(serde_json::json!({})));
+        let sent = server.join().unwrap();
+        assert!(sent.ends_with("\r\n\r\n{}"), "{sent}");
     }
     #[test]
     fn an_acknowledged_save_keeps_cached_bytes_and_version_together() {

@@ -287,7 +287,9 @@ job on a thread of its own and answers `{"job", "state": "running", "progress", 
 person who started a job can see or cancel it. Two compares run at once; a third gets `503` with
 code `busy`. A compare that runs past `compare_seconds` (60 by default, 5 to 600) stops and answers
 `failed` with code `timeout` and a message that says so. A version saved without a preview answers
-code `no_preview`, naming the version and what to do about it. The app shows the progress with a
+code `no_preview`, naming the version and what to do about it. A result over 64 MB, from parts
+with a lot of bodies, answers code `too_large` instead of a reply the app can't read. The app
+shows the progress with a
 Cancel button and opens the result in its own tab.
 
 **Release on save.** `PUT /api/v1/files/{path}?release=true` saves and lets go of your own

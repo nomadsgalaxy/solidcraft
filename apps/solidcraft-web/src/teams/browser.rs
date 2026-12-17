@@ -12,6 +12,8 @@ use super::{Page, escape, form_value, path_url, render, segment};
 thread_local! { static LINK_PASSWORD: RefCell<String> = const { RefCell::new(String::new()) }; }
 
 const MAX_JSON: usize = 16 * 1024 * 1024;
+/// A finished version compare carries both versions' meshes; the server sends at most 64 MiB.
+const MAX_COMPARE_JSON: usize = 96 * 1024 * 1024;
 const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -1104,7 +1106,7 @@ impl App {
                 .map_err(js_error)?
                 .dyn_into::<web_sys::Response>()
                 .map_err(js_error)?;
-            decode_response(response).await?;
+            decode_response(response, MAX_JSON).await?;
             done += 1;
             if let Some(progress) = document().and_then(|d| d.get_element_by_id("upload-progress")) {
                 let _ = progress.remove_attribute("hidden");
@@ -1198,17 +1200,17 @@ async fn request_with_match(method: &str, endpoint: &str, body: Option<&Value>, 
     if subject.is_some() && response.status() == 401 {
         return Err("session_expired".into());
     }
-    decode_response(response).await
+    decode_response(response, if method == "GET" && endpoint.starts_with("/compare/") { MAX_COMPARE_JSON } else { MAX_JSON }).await
 }
-async fn decode_response(response: web_sys::Response) -> Result<Value, String> {
+async fn decode_response(response: web_sys::Response, limit: usize) -> Result<Value, String> {
     if response.status() == 204 {
         return Ok(Value::Null);
     }
     // Check before reading when possible; the API owns the JSON size as well.
-    if response.headers().get("Content-Length").ok().flatten().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > MAX_JSON as u64) {
+    if response.headers().get("Content-Length").ok().flatten().and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > limit as u64) {
         return Err(solidcraft_ui_egui::tr!("teams.the_server_reply_exceeds_16_mib").into());
     }
-    let body = crate::http_body::read(&response, MAX_JSON).await?;
+    let body = crate::http_body::read(&response, limit).await?;
     let value: Value =
         serde_json::from_slice(&body).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_reply", status = &response.status().to_string()))?;
     if response.status() == 409 && value["code"] == ACCOUNT_CHANGED {

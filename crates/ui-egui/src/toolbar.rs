@@ -843,7 +843,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
     // Only while this account holds the open team design's reservation; off until turned on.
     if crate::teams::holds_reservation(app) {
-        let mut release = row("release_on_save", tr!(app, "hub.release_on_save"), "", "lock", shown);
+        let mut release = row("release_on_save", tr!(app, "hub.release_on_save"), "", "save", shown);
         release.checked = Some(app.teams.release_on_save.contains(&app.session.uid));
         release.tip = Some(tr!(app, "hub.release_on_save_tip").into());
         rows.push(release);
