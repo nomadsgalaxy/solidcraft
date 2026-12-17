@@ -29,13 +29,35 @@ const MAX_DEPTH: usize = 32;
 pub struct Presence {
     /// Path → person → (opened since, last heard from), seconds since 1970.
     open: Mutex<BTreeMap<String, BTreeMap<String, (u64, u64)>>>,
-    /// Design → the team files it inserts; `None` until it's needed or after a file changed.
-    uses: Mutex<Option<BTreeMap<String, BTreeSet<String>>>>,
+    /// Old versions open read-only: (path, version) → person → last heard from. Retention keeps them.
+    versions: Mutex<BTreeMap<(String, u64), BTreeMap<String, u64>>>,
+    /// Design → the team files it inserts → the revisions its references name; `None` until it's
+    /// needed or after a file changed.
+    uses: Mutex<Option<Index>>,
 }
+
+/// Design → team file → the revisions (file ETags) its insert references were made from.
+type Index = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
 
 impl Presence {
     /// Someone opened `rel` (or is still in it), or closed it.
-    fn mark(&self, rel: &str, user: &str, open: bool, t: u64) -> Result<(), HttpError> {
+    fn mark(&self, rel: &str, user: &str, open: bool, t: u64, version: Option<u64>) -> Result<(), HttpError> {
+        if let Some(n) = version {
+            let mut all = self.versions.lock().map_err(|_| broken())?;
+            all.retain(|_, people| {
+                people.retain(|_, seen| t.saturating_sub(*seen) <= STALE_S);
+                !people.is_empty()
+            });
+            let key = (rel.to_string(), n);
+            if open && (all.contains_key(&key) || all.len() < MAX_FILES) {
+                let people = all.entry(key).or_default();
+                if people.contains_key(user) || people.len() < MAX_PEOPLE {
+                    people.insert(user.to_string(), t);
+                }
+            } else if let Some(people) = all.get_mut(&key) {
+                people.remove(user);
+            }
+        }
         let mut all = self.open.lock().map_err(|_| broken())?;
         all.retain(|_, people| {
             people.retain(|_, (_, seen)| t.saturating_sub(*seen) <= STALE_S);
@@ -71,6 +93,20 @@ impl Presence {
         people
     }
 
+    /// The old versions of `rel` someone has open now.
+    pub fn versions_open(&self, rel: &str, t: u64) -> BTreeSet<u64> {
+        let Ok(all) = self.versions.lock() else { return BTreeSet::new() };
+        all.range((rel.to_string(), 0)..=(rel.to_string(), u64::MAX))
+            .filter(|(_, people)| people.values().any(|seen| t.saturating_sub(*seen) <= STALE_S))
+            .map(|((_, n), _)| *n)
+            .collect()
+    }
+
+    /// The revisions of `rel` that insert references under `root` were made from.
+    pub fn pinned(&self, root: &Path, rel: &str) -> Result<BTreeSet<String>, HttpError> {
+        Ok(self.index(root)?.values().filter_map(|items| items.get(rel)).flatten().cloned().collect())
+    }
+
     /// A file changed: the where-used index is read again the next time it's asked for.
     pub fn files_changed(&self) {
         if let Ok(mut uses) = self.uses.lock() {
@@ -79,7 +115,7 @@ impl Presence {
     }
 
     /// The index, read from the designs under `root` when it isn't current.
-    fn index(&self, root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, HttpError> {
+    fn index(&self, root: &Path) -> Result<Index, HttpError> {
         let mut uses = self.uses.lock().map_err(|_| broken())?;
         if uses.is_none() {
             *uses = Some(read_index(root));
@@ -92,7 +128,7 @@ impl Presence {
 /// keeps (`component.insert_design`'s `reference`, backend `solidcraft-server`).
 // shortcut: reads every design again after any change, fine for a team's server; keep the index
 // up to date per saved file when servers hold tens of thousands of designs.
-fn read_index(root: &Path) -> BTreeMap<String, BTreeSet<String>> {
+fn read_index(root: &Path) -> Index {
     let mut out = BTreeMap::new();
     let mut folders = vec![(root.to_path_buf(), 0usize)];
     let mut read = 0usize;
@@ -120,19 +156,20 @@ fn read_index(root: &Path) -> BTreeMap<String, BTreeSet<String>> {
     out
 }
 
-/// The team files the design at `path` inserts.
-fn references(path: &Path) -> BTreeSet<String> {
+/// The team files the design at `path` inserts, with the revisions each reference names.
+fn references(path: &Path) -> BTreeMap<String, BTreeSet<String>> {
     let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_DESIGN_BYTES);
     let Some(doc) = small.then(|| std::fs::read(path).ok()).flatten().and_then(|bytes| solidcraft_engine::io::read_design(&bytes).ok()) else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
-    doc.links
-        .values()
-        .filter_map(|link| link.reference.as_ref())
-        .filter(|r| r.backend == "solidcraft-server")
-        .map(|r| r.item.trim_matches('/').to_string())
-        .filter(|item| !item.is_empty())
-        .collect()
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for r in doc.links.values().filter_map(|link| link.reference.as_ref()).filter(|r| r.backend == "solidcraft-server") {
+        let item = r.item.trim_matches('/');
+        if !item.is_empty() {
+            out.entry(item.to_string()).or_default().extend(r.revision.clone());
+        }
+    }
+    out
 }
 
 impl Teams {
@@ -185,6 +222,11 @@ impl Teams {
     pub(super) fn presence_mark(&self, env: &Env, c: &Caller, args: &Value) -> Result<Value, HttpError> {
         let rel = need(args, "path")?.trim_matches('/').to_string();
         let open = args.get("open").and_then(Value::as_bool).ok_or_else(|| super::bad("`open` is true or false"))?;
+        // An old version open read-only: retention keeps it while it's open.
+        let version = match args.get("version") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| super::bad("`version` is a version number"))?),
+        };
         let gone = || HttpError::new(404, format!("{rel}: no such file"));
         let visible = self.dir.lock().map_err(|_| broken())?;
         if !self.resolved_sees(&visible, c, &rel, now()) || !env.root.join(&rel).is_file() {
@@ -192,7 +234,7 @@ impl Teams {
         }
         drop(visible);
         env.store.resolve(&c.reach.list_scope(env.root, &c.scope), &rel, false, false).map_err(|e| if e.status == 400 { e } else { gone() })?;
-        self.presence.mark(&rel, &c.id, open, now())?;
+        self.presence.mark(&rel, &c.id, open, now(), version)?;
         let (people, hidden) = self.opened_by(c, &rel);
         Ok(json!({"path": rel, "opened_by": people, "opened_by_hidden": hidden}))
     }
@@ -220,8 +262,8 @@ impl Teams {
                 .collect();
             (rows, hidden.len())
         };
-        let (used_in, used_in_hidden) = shown(index.iter().filter(|(_, items)| items.contains(rel)).map(|(design, _)| design).collect());
-        let (uses, uses_hidden) = shown(index.get(rel).map(|items| items.iter().collect()).unwrap_or_default());
+        let (used_in, used_in_hidden) = shown(index.iter().filter(|(_, items)| items.contains_key(rel)).map(|(design, _)| design).collect());
+        let (uses, uses_hidden) = shown(index.get(rel).map(|items| items.keys().collect()).unwrap_or_default());
         let (people, hidden) = self.opened_by(c, rel);
         Ok(json!({
             "opened_by": people,
@@ -241,14 +283,26 @@ mod tests {
     #[test]
     fn presence_drops_someone_who_stops_saying_they_are_there() {
         let p = Presence::default();
-        p.mark("teams/a/x.solidcraft", "ann", true, 1000).unwrap();
-        p.mark("teams/a/x.solidcraft", "bob", true, 1010).unwrap();
-        p.mark("teams/a/x.solidcraft", "ann", true, 1060).unwrap();
+        p.mark("teams/a/x.solidcraft", "ann", true, 1000, None).unwrap();
+        p.mark("teams/a/x.solidcraft", "bob", true, 1010, None).unwrap();
+        p.mark("teams/a/x.solidcraft", "ann", true, 1060, None).unwrap();
         // Ann keeps her first time; Bob hasn't been heard from in more than STALE_S.
         assert_eq!(p.on("teams/a/x.solidcraft", 1060 + STALE_S), vec![("ann".to_string(), 1000)]);
         // Ann closes it; Bob is still in it until he goes quiet for longer than STALE_S.
-        p.mark("teams/a/x.solidcraft", "ann", false, 1070).unwrap();
+        p.mark("teams/a/x.solidcraft", "ann", false, 1070, None).unwrap();
         assert_eq!(p.on("teams/a/x.solidcraft", 1070), vec![("bob".to_string(), 1010)]);
         assert!(p.on("teams/a/x.solidcraft", 1010 + STALE_S + 1).is_empty());
+    }
+
+    #[test]
+    fn an_old_version_open_counts_until_it_is_closed_or_goes_quiet() {
+        let p = Presence::default();
+        p.mark("teams/a/x.solidcraft", "ann", true, 1000, Some(2)).unwrap();
+        p.mark("teams/a/x.solidcraft", "bob", true, 1000, Some(3)).unwrap();
+        p.mark("teams/a/xy.solidcraft", "bob", true, 1000, Some(9)).unwrap();
+        assert_eq!(p.versions_open("teams/a/x.solidcraft", 1010), BTreeSet::from([2, 3]));
+        p.mark("teams/a/x.solidcraft", "bob", false, 1020, Some(3)).unwrap();
+        assert_eq!(p.versions_open("teams/a/x.solidcraft", 1020), BTreeSet::from([2]));
+        assert!(p.versions_open("teams/a/x.solidcraft", 1000 + STALE_S + 1).is_empty());
     }
 }

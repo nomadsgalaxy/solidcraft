@@ -45,6 +45,11 @@ pub struct TeamsState {
     presence_sent: HashMap<u64, provider::DocumentBinding>,
     presence_pending: Vec<(u64, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
     presence_at: f64,
+    /// Documents whose next save also releases this account's reservation of their team file
+    /// (File menu, "Release reservation when saving"; off until someone turns it on).
+    pub release_on_save: HashSet<u64>,
+    /// Releases sent after a save, waiting for the server.
+    release_pending: Vec<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
 }
 
 /// Seconds between saying again that a team design is still open; the server forgets after 90.
@@ -59,6 +64,79 @@ pub enum AccountAction {
     SignOut(provider::SourceId),
     Devices(provider::SourceId),
     DevicesInBrowser(provider::SourceId),
+}
+
+/// Whether this account holds the reservation of the open design's team file: from the Hub's
+/// latest details of it when it has them, else from what it was opened with.
+pub(crate) fn holds_reservation(app: &SolveApp) -> bool {
+    let Some(binding) = app.teams.bindings.get(&app.session.uid).filter(|b| b.item.version.is_none() && b.matches_path(app.session.path.as_deref()))
+    else {
+        return false;
+    };
+    let same_source = app.teams.provider.source().is_some_and(|s| s.origin == binding.origin && s.account == binding.account);
+    let item = app.teams.provider.detail.as_ref().filter(|d| same_source && d.locator == binding.item.locator).unwrap_or(&binding.item);
+    item.kept.reserved_by.as_ref().is_some_and(|r| r.mine)
+}
+
+/// `hub.action release_on_save`: stays off unless this account holds the open design's reservation.
+pub(crate) fn set_release_on_save(app: &mut SolveApp, on: bool) {
+    let uid = app.session.uid;
+    if on && holds_reservation(app) {
+        app.teams.release_on_save.insert(uid);
+    } else {
+        app.teams.release_on_save.remove(&uid);
+    }
+}
+
+/// After the server acknowledged a save of document `uid`: releases this account's reservation of
+/// it when the person asked for that. Only their own: `?mine=true` never breaks anyone else's.
+pub(crate) fn release_after_save(app: &mut SolveApp, uid: u64) {
+    if !app.teams.release_on_save.remove(&uid) {
+        return;
+    }
+    let (Some(binding), Some(transport)) = (app.teams.bindings.get(&uid), &app.services.team_http) else { return };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    transport(
+        crate::review_pins::server::Request {
+            origin: binding.origin.clone(),
+            account: binding.account.clone(),
+            method: "DELETE",
+            endpoint: format!("/reservations/{}?mine=true", provider::path(&binding.item.locator)),
+            body: None,
+        },
+        sender,
+    );
+    app.teams.release_pending.push(receiver);
+}
+
+/// What came of the releases sent after a save.
+fn released(app: &mut SolveApp, ctx: &egui::Context) {
+    let mut pending = std::mem::take(&mut app.teams.release_pending);
+    pending.retain(|receiver| match receiver.try_recv() {
+        Ok(Ok(value)) => {
+            if value["reserved_by"].is_null() {
+                app.set_status(tr!("hub.released_on_save").to_owned(), false);
+            }
+            // The card shows the reservation as it is now.
+            if let Some(path) = value["path"].as_str()
+                && let Some(detail) = app.teams.provider.detail.as_ref().filter(|d| d.locator == path)
+            {
+                let (item, locator) = (detail.id.clone(), detail.locator.clone());
+                app.teams.provider.queue(provider::Intent::Describe { item, locator });
+            }
+            false
+        }
+        Ok(Err(error)) => {
+            app.set_status(tr!("hub.release_after_save_failed", error = &error), true);
+            false
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            true
+        }
+    });
+    app.teams.release_pending.extend(pending);
 }
 
 pub(crate) fn can_open_bound(app: &SolveApp, path: &str) -> bool {
@@ -614,6 +692,7 @@ pub fn sign_out_origin(app: &mut SolveApp, origin: &str) {
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     attention(app, ctx);
     presence(app, ctx);
+    released(app, ctx);
     let mut hub = std::mem::take(&mut app.teams.hub);
     hub.tick(app, ctx);
     app.teams.hub = hub;
@@ -651,7 +730,7 @@ fn presence(app: &mut SolveApp, ctx: &egui::Context) {
                 account: binding.account.clone(),
                 method: "POST",
                 endpoint: "/presence".into(),
-                body: Some(json!({"path": binding.item.locator, "open": open})),
+                body: Some(json!({"path": binding.item.locator, "open": open, "version": binding.item.version})),
             },
             sender,
         );

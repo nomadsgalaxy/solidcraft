@@ -621,7 +621,11 @@ fn pinned_reply(name: &str, reply: &Value) {
                 .map(|(k, v)| {
                     (
                         k.clone(),
-                        if matches!(k.as_str(), "since" | "modified" | "etag" | "size" | "time") && !v.is_null() { json!(0) } else { steady(v) },
+                        if matches!(k.as_str(), "since" | "modified" | "etag" | "size" | "time" | "job" | "elapsed") && !v.is_null() {
+                            json!(0)
+                        } else {
+                            steady(v)
+                        },
                     )
                 })
                 .collect(),
@@ -644,11 +648,16 @@ fn pinned_reply(name: &str, reply: &Value) {
 
 /// A design that inserts the team file `item`, as Insert into assembly saves it.
 fn design_inserting(item: &str) -> String {
+    design_inserting_at(item, "\"one\"")
+}
+
+/// [`design_inserting`] with the reference made from `revision` (the file's ETag then).
+fn design_inserting_at(item: &str, revision: &str) -> String {
     let mut part = solidcraft_engine::Session::default();
     part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5})).unwrap();
     let document = part.doc.to_json_checked().unwrap();
     let mut assembly = solidcraft_engine::Session::default();
-    let reference = json!({"backend": "solidcraft-server", "source": "https://cad.example.org", "item": item, "revision": "\"one\""});
+    let reference = json!({"backend": "solidcraft-server", "source": "https://cad.example.org", "item": item, "revision": revision});
     assembly.execute("component.insert_design", &json!({"document": document, "reference": reference, "structure": false})).unwrap();
     assembly.doc.to_json_checked().unwrap()
 }
@@ -770,12 +779,36 @@ fn shares_need_a_person_and_shared_with_me_lists_what_the_resolver_counts() {
     assert_eq!(gus["entries"], json!([]), "{gus}");
 }
 
+/// Asks after compare `job` until it isn't running any more.
+fn until_done(addr: &str, user: &str, job: &str) -> Value {
+    for _ in 0..600 {
+        let r = call(addr, user, "GET", &format!("/api/v1/compare/{job}"), Value::Null);
+        ok(&r, "compare status");
+        let v = r.json();
+        if v["state"] != json!("running") {
+            return v;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("compare {job} still running after 30 s");
+}
+
+fn put_file(addr: &str, user: &str, path: &str, bytes: &[u8]) -> Reply {
+    as_person(addr, user, "PUT", &format!("/api/v1/files/{path}"), bytes, "application/octet-stream")
+}
+
 /// A design container with its display meshes, as the app's Save writes it: a box of `height`.
 fn saved_box(height: f64) -> Vec<u8> {
+    saved_box_with(height, true)
+}
+
+/// [`saved_box`], with or without the preview a compare reads.
+/// `preview: false` also leaves out the saved model, which a reader would otherwise mesh as the preview.
+fn saved_box_with(height: f64, preview: bool) -> Vec<u8> {
     let mut part = solidcraft_engine::Session::default();
     part.execute("solid.box", &json!({"length": 10, "width": 20, "height": height})).unwrap();
-    let path = std::env::temp_dir().join(format!("solidcraft-p3a-box-{}-{height}.solidcraft", std::process::id()));
-    part.execute("file.save", &json!({"path": path, "preview": true})).unwrap();
+    let path = std::env::temp_dir().join(format!("solidcraft-p3a-box-{}-{height}-{preview}.solidcraft", std::process::id()));
+    part.execute("file.save", &json!({"path": path, "preview": preview, "cache": preview})).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}.bak", path.display()));
@@ -859,6 +892,10 @@ fn saves_keep_versions_and_a_reservation_keeps_others_from_saving_over_it() {
     ok(&call(a, "ann", "POST", &format!("/api/v1/reservations/{bracket}"), Value::Null), "ann reserves again");
     let mia = call(a, "mia", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     assert_eq!(mia["version_can"]["break"], json!(true), "{mia}");
+    // Releasing only your own (what Save's "Release reservation" sends) never breaks someone else's.
+    let kept = call(a, "mia", "DELETE", &format!("/api/v1/reservations/{bracket}?mine=true"), Value::Null);
+    ok(&kept, "mine only");
+    assert_eq!(kept.json()["reserved_by"]["id"], json!("ann"), "{}", kept.text());
     ok(&call(a, "mia", "DELETE", &format!("/api/v1/reservations/{bracket}"), Value::Null), "mia breaks it");
     let audit = call(a, "boss", "GET", "/api/v1/admin/audit?action=reservation.break", Value::Null).json();
     let line = audit.as_array().unwrap().last().unwrap().clone();
@@ -894,18 +931,98 @@ fn saves_keep_versions_and_a_reservation_keeps_others_from_saving_over_it() {
     let moved = call(a, "ann", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft", Value::Null).json();
     assert_eq!(moved["versions"].as_array().map(Vec::len), Some(5), "{moved}");
 
-    // Compare two versions: the box grew, so its body changed.
-    let diff = call(a, "ann", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft:compare?a=1&b=2", Value::Null);
-    ok(&diff, "compare");
-    let diff = diff.json();
+    // Compare two versions: a job on its own thread, followed until it's done. The box grew, so its
+    // body changed.
+    let moved = "/api/v1/versions/teams/alpha/moved.solidcraft:compare";
+    let started = call(a, "ann", "POST", moved, json!({"a": 1, "b": 2}));
+    ok(&started, "compare");
+    let started = started.json();
+    assert_eq!((started["state"].clone(), started["a"].clone(), started["b"].clone()), (json!("running"), json!(1), json!(2)), "{started}");
+    let job = started["job"].as_str().unwrap().to_string();
+    // Someone else can't follow or cancel it.
+    assert_eq!(call(a, "dan", "GET", &format!("/api/v1/compare/{job}"), Value::Null).status, 404);
+    assert_eq!(call(a, "dan", "DELETE", &format!("/api/v1/compare/{job}"), Value::Null).status, 404);
+    let done = until_done(a, "ann", &job);
+    assert_eq!(done["state"], json!("done"), "{done}");
+    let diff = done["result"].clone();
     assert_eq!(diff["bodies"].as_array().map(Vec::len), Some(1), "{}", diff["bodies"]);
     assert_eq!(diff["bodies"][0]["change"], json!("changed"));
     let changes: Vec<&str> = diff["pieces"].as_array().unwrap().iter().filter_map(|p| p["change"].as_str()).collect();
     assert!(changes.contains(&"changed") && changes.contains(&"unchanged"), "the top moved, the base didn't: {changes:?}");
-    let same = call(a, "ann", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft:compare?a=2&b=4", Value::Null).json();
-    assert_eq!(same["bodies"][0]["change"], json!("unchanged"), "{}", same["bodies"]);
-    pinned_reply("compare-reply.json", &same);
-    assert_eq!(call(a, "cat", "GET", "/api/v1/versions/teams/alpha/moved.solidcraft:compare?a=1&b=2", Value::Null).status, 403);
+    // A result is given once.
+    assert_eq!(call(a, "ann", "GET", &format!("/api/v1/compare/{job}"), Value::Null).status, 404);
+    let job = call(a, "ann", "POST", moved, json!({"a": 2, "b": 4})).json()["job"].as_str().unwrap().to_string();
+    let mut same = until_done(a, "ann", &job);
+    assert_eq!(same["result"]["bodies"][0]["change"], json!("unchanged"), "{}", same["result"]["bodies"]);
+    pinned_reply("compare-reply.json", &same["result"]);
+    same.as_object_mut().unwrap().remove("result");
+    pinned_reply("compare-job-reply.json", &same);
+    // Cancelled: it's gone.
+    let job = call(a, "ann", "POST", moved, json!({"a": 1, "b": 4})).json()["job"].as_str().unwrap().to_string();
+    let cancelled = call(a, "ann", "DELETE", &format!("/api/v1/compare/{job}"), Value::Null);
+    ok(&cancelled, "cancel");
+    assert_eq!(cancelled.json()["state"], json!("cancelled"));
+    assert_eq!(call(a, "ann", "GET", &format!("/api/v1/compare/{job}"), Value::Null).status, 404);
+    assert_eq!(call(a, "cat", "POST", moved, json!({"a": 1, "b": 2})).status, 403);
+    // A version saved without a preview: the job says which one and what to do, not a bare error.
+    ok(&put_file(a, "ann", "teams/alpha/moved.solidcraft", &saved_box_with(9.0, false)), "a save with no preview");
+    let job = call(a, "ann", "POST", moved, json!({"a": 4, "b": 6})).json()["job"].as_str().unwrap().to_string();
+    let failed = until_done(a, "ann", &job);
+    assert_eq!((failed["state"].clone(), failed["error"]["code"].clone()), (json!("failed"), json!("no_preview")), "{failed}");
+    assert!(failed["error"]["message"].as_str().unwrap().contains("Version 6 was saved without a preview"), "{failed}");
+    pinned_reply("compare-no-preview-reply.json", &failed);
     let info = call(a, "ann", "GET", "/api/v1/info", Value::Null).json();
     assert_eq!((info["capabilities"]["reservations"].clone(), info["capabilities"]["versions"]["compare"].clone()), (json!(true), json!(true)));
+}
+
+#[test]
+fn retention_lets_old_versions_go_but_keeps_the_current_an_open_and_a_pinned_one() {
+    let dir = TempDir::new("retention");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+    let part = "teams/alpha/plate.solidcraft";
+    // Five saves; the reference an assembly keeps was made right after the second.
+    let mut etags = Vec::new();
+    for h in 1..=5 {
+        let r = put_file(a, "ann", part, &saved_box(f64::from(h)));
+        ok(&r, "save");
+        etags.push(r.header("ETag").unwrap());
+    }
+    ok(&put_file(a, "ann", "teams/alpha/frame.solidcraft", design_inserting_at(part, &etags[1]).as_bytes()), "an assembly pins version 2");
+    // Ann has version 3 open read-only.
+    ok(&call(a, "ann", "POST", "/api/v1/presence", json!({"path": part, "open": true, "version": 3})), "open v3");
+
+    // Out of range, and not for anyone but an admin.
+    assert_eq!(call(a, "boss", "PATCH", "/api/v1/admin/settings", json!({"versions": {"keep": 20000}})).status, 400);
+    assert_eq!(call(a, "boss", "PATCH", "/api/v1/admin/settings", json!({"versions": {"compare_seconds": 1}})).status, 400);
+    assert_eq!(call(a, "ann", "PATCH", "/api/v1/admin/settings", json!({"versions": {"keep": 1}})).status, 403);
+    let before = call(a, "boss", "GET", "/api/v1/admin/settings", Value::Null).json();
+    assert_eq!(before["versions"], json!({"keep": 0, "days": 0, "compare_seconds": 60}), "keep all by default: {before}");
+
+    // Keep one: 1 and 4 go; 5 is current, 3 is open, 2 is pinned.
+    let set = call(a, "boss", "PATCH", "/api/v1/admin/settings", json!({"versions": {"keep": 1}}));
+    ok(&set, "keep 1");
+    assert_eq!(set.json()["versions"], json!({"keep": 1, "days": 0, "compare_seconds": 60}), "a partial change keeps the rest");
+    let left = call(a, "ann", "GET", &format!("/api/v1/versions/{part}"), Value::Null).json();
+    let numbers: Vec<u64> = left["versions"].as_array().unwrap().iter().map(|v| v["version"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [5, 3, 2], "{left}");
+    let audit = call(a, "boss", "GET", "/api/v1/admin/audit?action=versions.prune", Value::Null).json();
+    let line = audit.as_array().unwrap().iter().find(|l| l["target"] == json!(part)).cloned().unwrap_or_default();
+    assert_eq!(
+        (line["before"]["versions"].clone(), line["after"]["held"].clone(), line["rule"]["keep"].clone(), line["team"].clone()),
+        (json!([1, 4]), json!(2), json!(1), json!("alpha")),
+        "{audit}"
+    );
+    // The setting is in the server's TOML, where an admin can also set it by hand.
+    let toml = std::fs::read_to_string(dir.0.join("state/directory.toml")).unwrap();
+    assert!(toml.contains("[settings.versions]") && toml.contains("keep = 1"), "{toml}");
+
+    // Once closed and no longer pinned, the next save lets them go too.
+    ok(&call(a, "ann", "POST", "/api/v1/presence", json!({"path": part, "open": false, "version": 3})), "close v3");
+    ok(&put_file(a, "ann", "teams/alpha/frame.solidcraft", design_inserting_at(part, &etags[4]).as_bytes()), "the assembly moves on to 5");
+    ok(&put_file(a, "ann", part, &saved_box(6.0)), "save 6");
+    let left = call(a, "ann", "GET", &format!("/api/v1/versions/{part}"), Value::Null).json();
+    let numbers: Vec<u64> = left["versions"].as_array().unwrap().iter().map(|v| v["version"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [6, 5], "{left}");
 }

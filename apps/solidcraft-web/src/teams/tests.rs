@@ -94,7 +94,10 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
             json!([{"id":"alice","name":"Alice","emails":["alice@example.org"],"state":"active","roles":["admin"]},{"id":"bob","name":"Bob","emails":["bob@example.org"],"state":"pending","roles":[]}]),
         ),
         ("admin/user", json!({"id":"bob","name":"Bob","emails":["bob@example.org"],"state":"pending","roles":[],"version":7})),
-        ("admin/settings", json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"group_roles":{},"trash_days":30,"version":7})),
+        (
+            "admin/settings",
+            json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"group_roles":{},"trash_days":30,"versions":{"keep":0,"days":0,"compare_seconds":60},"version":7}),
+        ),
         ("admin/grants", json!([{"path":"shared","who":"user:alice","can":"read"}])),
         ("admin/storage", json!({"teams":{"fixtures":24080},"users":{"alice":12300},"trash":4096})),
         ("admin/audit", json!([{"time":1796688000,"actor":"alice","action":"user.approve","target":"bob","after":{"state":"active"}}])),
@@ -246,6 +249,25 @@ fn user_manager_cannot_edit_sign_up_settings_from_a_direct_link() {
     assert!(html.contains("Only admins can change these settings."));
     assert!(!html.contains("Save sign-up settings"));
     assert!(!html.contains("data-method=\"PATCH\""));
+}
+
+#[test]
+fn admins_set_version_retention_and_the_compare_limit_on_the_settings_page() {
+    solidcraft_ui_egui::i18n::install();
+    let settings = json!({"signup":{"mode":"approve"},"trash_days":30,"versions":{"keep":50,"days":0,"compare_seconds":60},"version":7});
+    let html = render(&Page::parse("/teams/admin/settings", ""), &json!({"id":"boss","roles":["admin"]}), &settings, &Value::Null);
+    for (name, value) in [("versions.keep", "50"), ("versions.days", "0"), ("versions.compare_seconds", "60")] {
+        assert!(html.contains(&format!("name=\"{name}\"")) && html.contains(&format!("value=\"{value}\"")), "{name}: {html}");
+    }
+    assert!(html.contains("Save version settings"), "{html}");
+    // What the form sends: numbers under `versions`, which the server merges with what it has.
+    let fields: Vec<(String, String, String)> = [("versions.keep", "20"), ("versions.days", "365"), ("versions.compare_seconds", "120")]
+        .map(|(n, v)| (n.into(), v.into(), "number".into()))
+        .into();
+    assert_eq!(form_value(&fields).unwrap(), json!({"versions":{"keep":20,"days":365,"compare_seconds":120}}));
+    // Someone who isn't an admin doesn't get the form.
+    let manager = render(&Page::parse("/teams/admin/settings", ""), &json!({"id":"manager","roles":["user-manager"]}), &settings, &Value::Null);
+    assert!(!manager.contains("Save version settings"));
 }
 
 #[test]

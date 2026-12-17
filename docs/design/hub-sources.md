@@ -263,18 +263,27 @@ This is what the server and both apps do now. Where it differs from the plan abo
   version, who holds a reservation) shows only to someone who'd see them in Opened by; everyone else
   sees "someone".
 - **Compare.** Pick two versions in the Versions tab (or one, to compare it with the current one)
-  and press Compare. The server runs `GET /api/v1/versions/{path}:compare?a=N&b=M` from the preview
-  meshes stored in both design files, matching bodies by name and then by shape, and returns each
-  body's pieces marked unchanged, added, removed or changed. The app opens the result in a new
-  read-only tab, side by side (A left, B right) or overlaid, with a legend in words and colours from
-  the theme. A design saved without a preview can't be compared yet; the reply says so (`422`).
+  and press Compare. `POST /api/v1/versions/{path}:compare {a, b}` starts a job on its own thread
+  with the server's time limit (`[settings.versions] compare_seconds`, 60 by default); the app asks
+  `GET /api/v1/compare/{job}` how far it got, shows that with a Cancel button (`DELETE` the job),
+  and opens the result when it's done. The compare reads the preview meshes stored in both design
+  files, matches bodies by name and then by shape, and returns each body's pieces marked unchanged,
+  added, removed or changed. The app opens the result in a new read-only tab, side by side (A left,
+  B right) or overlaid, with a legend in words and colours from the theme that follow a theme
+  switch. A version saved without a preview, or a compare that runs out of time, ends with a message
+  that names the version or the limit instead of a bare error.
+- **Retention.** An admin sets how many versions a file keeps and for how long; pruning never takes
+  the current version, one someone has open or one an insert reference pins, and each prune is
+  audited (docs/server-edition.md, "Versions, retention and compare").
+- **Release on save.** The File menu's **Release reservation when saving** shows only while you
+  hold the open file's reservation, and is off until you turn it on.
+- **Access.** While someone else holds a file you could write, the card's Access row says
+  "Read-only for you: reserved by Ann" instead of Writable.
 - `/info` capabilities gain `versions` and `reservations`, and the Hub only shows the Versions tab,
   Reserve and Compare when the server offers them.
 
-Still to do, in rough order: a retention setting (versions are kept forever for now, up to 10,000
-per file), a note field in the Save dialog, "Release when I save" in the app (the API has it),
-running compare off the server's request thread with a hard time limit, linked cameras in two
-viewports, and compare in the browser without the server.
+Still to do, in rough order: a note field in the Save dialog, a "moved" class in compare,
+linked cameras in two viewports, and compare in the browser without the server.
 
 #### Presence and where used
 

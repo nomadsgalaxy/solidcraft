@@ -248,6 +248,54 @@ Only design and model files are served and saved: `.sc` (and the older design ex
 (`.step`, `.stp`), `.stl`, `.3mf`, `.obj`, `.gltf`/`.glb`, `.dxf`, `.svg`, `.fcstd`, `.3dm`.
 Anything else answers `415`, so a repository's code, keys or notes are never served.
 
+## Versions, retention and compare (Teams)
+
+With Teams on (`--auth proxy` and `--state`), every save through the API keeps the bytes it was
+sent as a numbered version, and people can reserve a file so nobody else saves over it.
+[docs/design/hub-sources.md](design/hub-sources.md#whats-built-versions-reservations-compare) has
+the whole picture. This is the part an admin sets up.
+
+**Retention.** By default the server keeps every version, up to 10,000 per file. An admin can
+change that in the admin console (Teams, Settings, Versions), with `PATCH /api/v1/admin/settings`,
+or by hand in `--state/directory.toml`:
+
+```toml
+[settings.versions]
+keep = 50           # newest versions kept per file; 0 keeps them all (up to 10,000)
+days = 365          # days a version is kept; 0 keeps it for good
+compare_seconds = 60
+```
+
+A version goes once it's past either limit. Pruning never lets go of:
+
+- a file's current version,
+- a version someone has open (the app says so in its presence heartbeat, so a version stays while
+  it's open and for 90 seconds after the app goes quiet), or
+- a version an insert reference pins: an assembly that inserted the file names the file's ETag
+  at that save as its revision, and that version stays as long as a design on the server names it.
+
+A save prunes its own file right away. Every file is pruned when an admin changes the setting, and
+again at most once an hour after that, on the next save. Each prune writes a `versions.prune` line
+to the audit log with the file, the version numbers that went, how many were held back, and the
+rule. Bytes no version names any more are deleted from `--state/versions/` once they're ten
+minutes old, so a save that's staging the same bytes never loses them.
+
+**Compare.** `POST /api/v1/versions/{path}:compare {a, b, tolerance?}` doesn't block: it starts a
+job on a thread of its own and answers `{"job", "state": "running", "progress", "elapsed",
+"limit"}`. `GET /api/v1/compare/{job}` says how far it got; once it's `done` the reply carries the
+`result`, given once, and the job is gone. `DELETE /api/v1/compare/{job}` cancels it. Only the
+person who started a job can see or cancel it. Two compares run at once; a third gets `503` with
+code `busy`. A compare that runs past `compare_seconds` (60 by default, 5 to 600) stops and answers
+`failed` with code `timeout` and a message that says so. A version saved without a preview answers
+code `no_preview`, naming the version and what to do about it. The app shows the progress with a
+Cancel button and opens the result in its own tab.
+
+**Release on save.** `PUT /api/v1/files/{path}?release=true` saves and lets go of your own
+reservation in one step. The app's File menu has **Release reservation when saving**, shown only
+while you hold the open file's reservation and off until you turn it on. After the save it sends
+`DELETE /api/v1/reservations/{path}?mine=true`, which only ever ends your own reservation, never
+breaks someone else's.
+
 ## The browser app with a server
 
 For browsing and desktop sign-in, see [Hub panel](hub.md).

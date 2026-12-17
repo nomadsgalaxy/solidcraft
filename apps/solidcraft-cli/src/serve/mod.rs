@@ -1027,12 +1027,14 @@ fn teams_answer(
                 }
                 let release = head.query.iter().any(|(k, v)| k == "release" && v == "true");
                 let saved = match (saved, staged.into_inner()) {
-                    (Ok(r), Some(s)) => match t.after_save(c, rel, &s, release) {
-                        Ok(Some(n)) => Ok(r.with("X-SolidCraft-Version", n.to_string())),
-                        Ok(None) => Ok(r),
-                        // Saved, but its version wasn't kept: say so rather than lose it quietly.
-                        Err(e) => Err(HttpError::new(500, format!("{rel}: saved, but its version was not kept: {}", e.message))),
-                    },
+                    (Ok(r), Some(s)) => {
+                        match t.after_save(env.root, c, rel, &s, r.headers.iter().find(|(k, _)| *k == "ETag").map(|(_, v)| v.clone()), release) {
+                            Ok(Some(n)) => Ok(r.with("X-SolidCraft-Version", n.to_string())),
+                            Ok(None) => Ok(r),
+                            // Saved, but its version wasn't kept: say so rather than lose it quietly.
+                            Err(e) => Err(HttpError::new(500, format!("{rel}: saved, but its version was not kept: {}", e.message))),
+                        }
+                    }
                     (saved, _) => saved,
                 };
                 if saved.is_ok() {

@@ -1,6 +1,6 @@
 //! A full-height Hub panel beside the workspace. Backend adapters supply its read model.
 pub(crate) mod compare;
-mod details;
+pub(crate) mod details;
 mod items;
 #[cfg(test)]
 mod mock;
@@ -78,6 +78,8 @@ pub struct HubState {
     rect: Option<Rect>,
     /// Two versions compared, open in a tab of their own.
     pub(crate) compare: Option<compare::CompareView>,
+    /// A compare the server is still working on.
+    pub(crate) comparing: Option<compare::Progress>,
 }
 
 /// What a Hub design carries while it is dragged to the open design.
@@ -263,6 +265,7 @@ pub fn command(app: &mut SolveApp, value: &serde_json::Value) {
                 app.hub.requests.push(Request::Browse { hub, node });
             }
         }
+        Request::ReleaseOnSave { on } => crate::teams::set_release_on_save(app, on),
         Request::Search { hub, query } => {
             app.hub.query = query.clone();
             app.hub.searching = !query.is_empty();

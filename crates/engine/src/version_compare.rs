@@ -80,6 +80,44 @@ const SIMILAR: f64 = 0.5;
 
 type Tri = [Vec3; 3];
 
+/// Watches a comparison under way: asked often whether to stop, and told how far it got (0 to 1).
+pub struct Watch<'a> {
+    pub stop: &'a dyn Fn() -> bool,
+    pub progress: &'a dyn Fn(f32),
+}
+
+impl Watch<'_> {
+    /// Never stops, reports nowhere.
+    pub fn none() -> Watch<'static> {
+        Watch { stop: &|| false, progress: &|_| {} }
+    }
+}
+
+/// Why two versions gave no comparison.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompareError {
+    /// That version was saved without a preview to compare.
+    NoPreview(Side),
+    /// Its watcher asked it to stop (cancelled, or out of time).
+    Stopped,
+    /// The meshes can't be compared.
+    Invalid(String),
+}
+
+impl std::fmt::Display for CompareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompareError::NoPreview(Side::A) => f.write_str("version A has no stored preview to compare"),
+            CompareError::NoPreview(Side::B) => f.write_str("version B has no stored preview to compare"),
+            CompareError::Stopped => f.write_str("the comparison was stopped"),
+            CompareError::Invalid(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Triangles classified between two questions to the watcher.
+const ASK_EVERY: usize = 4096;
+
 struct Body {
     name: String,
     tris: Vec<Tri>,
@@ -173,6 +211,9 @@ struct Classifier<'a> {
     /// Output triangles this side may still add by splitting.
     budget: &'a mut usize,
     limited: &'a mut bool,
+    stop: &'a dyn Fn() -> bool,
+    /// The watcher asked it to stop; what's classified so far is incomplete.
+    stopped: bool,
 }
 
 impl Classifier<'_> {
@@ -182,9 +223,15 @@ impl Classifier<'_> {
 
     fn run(&mut self, tris: &[Tri], same: &mut Vec<Tri>, changed: &mut Vec<Tri>) {
         let mut stack: Vec<(Tri, u8)> = Vec::new();
+        let mut steps = 0usize;
         for t in tris {
             stack.push((*t, 0));
             while let Some((t, depth)) = stack.pop() {
+                steps += 1;
+                if steps.is_multiple_of(ASK_EVERY) && (self.stop)() {
+                    self.stopped = true;
+                    return;
+                }
                 let [a, b, c] = t;
                 let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
                 let far = [a, b, c, ab, bc, ca, (a + b + c) / 3.0].map(|p| self.far(p));
@@ -285,13 +332,18 @@ fn piece(side: Side, body: &str, change: Change, tris: &[Tri]) -> Piece {
 /// Compares two versions' preview meshes. `tolerance`: None = 0.1% of the combined box diagonal,
 /// clamped to [0.001, 1.0] mm.
 pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) -> Result<VersionCompare, String> {
+    compare_watched(a, b, tolerance, &Watch::none()).map_err(|e| e.to_string())
+}
+
+/// [`compare_versions`], stopping when `watch` asks and telling it how far it got.
+pub fn compare_watched(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>, watch: &Watch) -> Result<VersionCompare, CompareError> {
     let mut limited = false;
-    let bodies_a = bodies(a, "A", &mut limited)?;
-    let bodies_b = bodies(b, "B", &mut limited)?;
+    let bodies_a = bodies(a, "A", &mut limited).map_err(CompareError::Invalid)?;
+    let bodies_b = bodies(b, "B", &mut limited).map_err(CompareError::Invalid)?;
 
     let tol = match tolerance {
         Some(t) if t.is_finite() && t > 0.0 => t,
-        Some(_) => return Err("the tolerance must be a positive number".into()),
+        Some(_) => return Err(CompareError::Invalid("the tolerance must be a positive number".into())),
         None => {
             let all = bodies_a.iter().chain(&bodies_b).fold(Aabb3::EMPTY, |acc, x| acc.union(&x.bbox));
             let d = if all.is_empty() { 0.0 } else { all.diagonal() * 0.001 };
@@ -317,6 +369,9 @@ pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) 
     } else if !left_a.is_empty() && !left_b.is_empty() {
         let mut scored: Vec<(f64, usize, usize)> = Vec::new();
         for (i, x) in left_a.iter().enumerate() {
+            if (watch.stop)() {
+                return Err(CompareError::Stopped);
+            }
             for (j, y) in left_b.iter().enumerate() {
                 let s = similarity(x, y);
                 if s >= SIMILAR {
@@ -353,11 +408,27 @@ pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) 
 
     let mut pieces = Vec::new();
     let mut rows = Vec::new();
+    let total = (input_a + input_b).max(1) as f32;
+    let mut done = 0usize;
+    (watch.progress)(0.0);
     for (x, y) in &pairs {
+        if (watch.stop)() {
+            return Err(CompareError::Stopped);
+        }
         let (tree_a, tree_b) = (tree(&x.tris), tree(&y.tris));
         let (mut same_a, mut changed_a, mut same_b, mut changed_b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        Classifier { other: &tree_b, tol, subdivide: sub_a, budget: &mut budget_a, limited: &mut limited }.run(&x.tris, &mut same_a, &mut changed_a);
-        Classifier { other: &tree_a, tol, subdivide: sub_b, budget: &mut budget_b, limited: &mut limited }.run(&y.tris, &mut same_b, &mut changed_b);
+        for (tris, other, subdivide, budget, same, changed) in [
+            (&x.tris, &tree_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
+            (&y.tris, &tree_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
+        ] {
+            let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, stop: watch.stop, stopped: false };
+            c.run(tris, same, changed);
+            if c.stopped {
+                return Err(CompareError::Stopped);
+            }
+        }
+        done += x.tris.len() + y.tris.len();
+        (watch.progress)(done as f32 / total);
         for (side, name, change, tris) in [
             (Side::A, &x.name, Change::Unchanged, &same_a),
             (Side::A, &x.name, Change::Changed, &changed_a),
@@ -392,9 +463,14 @@ pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) 
 
 /// Both versions' design file bytes → [`compare_versions`] of their stored previews.
 pub fn compare_design_bytes(a: &[u8], b: &[u8], tolerance: Option<f64>) -> Result<VersionCompare, String> {
-    let pa = crate::io::read_design_preview(a).ok_or("version A has no stored preview to compare")?;
-    let pb = crate::io::read_design_preview(b).ok_or("version B has no stored preview to compare")?;
-    compare_versions(&pa.meshes, &pb.meshes, tolerance)
+    compare_design_bytes_watched(a, b, tolerance, &Watch::none()).map_err(|e| e.to_string())
+}
+
+/// [`compare_design_bytes`] under a [`Watch`].
+pub fn compare_design_bytes_watched(a: &[u8], b: &[u8], tolerance: Option<f64>, watch: &Watch) -> Result<VersionCompare, CompareError> {
+    let pa = crate::io::read_design_preview(a).ok_or(CompareError::NoPreview(Side::A))?;
+    let pb = crate::io::read_design_preview(b).ok_or(CompareError::NoPreview(Side::B))?;
+    compare_watched(&pa.meshes, &pb.meshes, tolerance, watch)
 }
 
 #[cfg(test)]
@@ -565,6 +641,23 @@ mod tests {
         let r = compare_versions(&[empty], &[], None).unwrap();
         assert!(r.bodies.is_empty() && r.pieces.is_empty());
         assert!(compare_design_bytes(b"not a design", b"", None).is_err());
+    }
+
+    #[test]
+    fn version_compare_stops_when_asked_and_reports_progress() {
+        let a = [cube("Body 1", [0.0; 3], [10.0; 3])];
+        let b = [chamfered("Body 1")];
+        let stop = || true;
+        let watch = Watch { stop: &stop, progress: &|_| {} };
+        assert_eq!(compare_watched(&a, &b, None, &watch).err(), Some(CompareError::Stopped));
+        let seen = std::cell::RefCell::new(Vec::new());
+        let note = |f: f32| seen.borrow_mut().push(f);
+        let watch = Watch { stop: &|| false, progress: &note };
+        assert!(compare_watched(&a, &b, None, &watch).is_ok());
+        assert_eq!(seen.borrow().first(), Some(&0.0));
+        assert_eq!(seen.borrow().last(), Some(&1.0));
+        // A design with no stored preview names its side.
+        assert_eq!(compare_design_bytes_watched(b"not a design", b"", None, &Watch::none()).err(), Some(CompareError::NoPreview(Side::A)));
     }
 
     #[test]

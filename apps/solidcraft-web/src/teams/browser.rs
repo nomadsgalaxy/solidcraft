@@ -761,7 +761,14 @@ impl App {
                 if input.type_() == "checkbox" {
                     (input.checked().to_string(), "bool".into())
                 } else {
-                    (input.value(), if name == "expires" || name == "trash_days" { "number".into() } else { "text".into() })
+                    (
+                        input.value(),
+                        if matches!(name.as_str(), "expires" | "trash_days" | "versions.keep" | "versions.days" | "versions.compare_seconds") {
+                            "number".into()
+                        } else {
+                            "text".into()
+                        },
+                    )
                 }
             } else if let Some(select) = el.dyn_ref::<HtmlSelectElement>() {
                 (select.value(), "text".into())

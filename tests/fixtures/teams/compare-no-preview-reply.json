@@ -1,0 +1,14 @@
+{
+  "a": 4,
+  "b": 6,
+  "elapsed": 0,
+  "error": {
+    "code": "no_preview",
+    "message": "Version 6 was saved without a preview, so it can't be compared. Open that version, save it again from SolidCraft, and compare the new version."
+  },
+  "job": "cmp-6b233cd4-3",
+  "limit": 60,
+  "path": "teams/alpha/moved.solidcraft",
+  "progress": 0.0,
+  "state": "failed"
+}

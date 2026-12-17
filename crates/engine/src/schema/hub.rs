@@ -91,12 +91,20 @@ pub enum Request {
         hub: String,
         node: String,
     },
+    /// Stop the comparison under way.
+    CancelCompare {
+        hub: String,
+    },
+    /// Whether the next save of the open design also releases your reservation of it.
+    ReleaseOnSave {
+        on: bool,
+    },
 }
 
 impl Request {
     pub fn hub(&self) -> Option<&str> {
         match self {
-            Self::Toggle { .. } | Self::View { .. } | Self::Connect => None,
+            Self::Toggle { .. } | Self::View { .. } | Self::Connect | Self::ReleaseOnSave { .. } => None,
             Self::Choose { hub }
             | Self::Browse { hub, .. }
             | Self::Search { hub, .. }
@@ -113,7 +121,8 @@ impl Request {
             | Self::Promote { hub, .. }
             | Self::Compare { hub, .. }
             | Self::Reserve { hub, .. }
-            | Self::Release { hub, .. } => Some(hub),
+            | Self::Release { hub, .. }
+            | Self::CancelCompare { hub } => Some(hub),
         }
     }
 }

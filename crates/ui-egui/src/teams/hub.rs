@@ -25,12 +25,21 @@ struct Mutation {
     describe: Option<(Entry, &'static str)>,
     answer: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
 }
-/// Two versions being compared: what the view will be called, and the server's answer.
+/// Two versions being compared on the server: what the view will be called, the job once the
+/// server named it, and the answer being waited for (none between two polls).
 struct Comparing {
     hub: String,
     title: String,
-    answer: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+    source: Source,
+    job: Option<String>,
+    answer: Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
+    /// When to ask how far it got next (`ctx` time).
+    next: f64,
+    /// Cancel was pressed before the server named the job: cancel it as soon as it does.
+    cancelled: bool,
 }
+/// Seconds between two questions about a compare under way.
+const COMPARE_POLL_S: f64 = 0.25;
 #[derive(Default)]
 struct Scan {
     queue: VecDeque<(Source, LocationId)>,
@@ -60,6 +69,19 @@ pub struct Adapter {
     comparing: Option<Comparing>,
     scan: Option<Scan>,
     limited: bool,
+}
+/// One request to `source`'s server; `None` when this host can't send any.
+fn send(
+    app: &SolveApp,
+    source: &Source,
+    method: &'static str,
+    endpoint: String,
+    body: Option<serde_json::Value>,
+) -> Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>> {
+    let transport = app.services.team_http.as_ref()?;
+    let (sender, answer) = std::sync::mpsc::channel();
+    transport(crate::review_pins::server::Request { origin: source.origin.clone(), account: source.account.clone(), method, endpoint, body }, sender);
+    Some(answer)
 }
 fn identity(source: &Source) -> String {
     format!("solidcraft-server:{}", serde_json::to_string(&(&source.origin, &source.account.0)).unwrap_or_default())
@@ -573,25 +595,29 @@ impl Adapter {
                 if self.comparing.is_some() || binding.source.connection != Connection::Connected {
                     return;
                 }
-                let Some(transport) = &app.services.team_http else { return };
                 // Older first, so additions are what the newer one has.
                 let (a, b) = (a.min(b), a.max(b));
-                let (sender, answer) = std::sync::mpsc::channel();
-                transport(
-                    crate::review_pins::server::Request {
-                        origin: binding.source.origin.clone(),
-                        account: binding.source.account.clone(),
-                        method: "GET",
-                        endpoint: format!("/versions/{}:compare?a={a}&b={b}", provider::path(&entry.locator)),
-                        body: None,
-                    },
-                    sender,
-                );
+                let endpoint = format!("/versions/{}:compare", provider::path(&entry.locator));
+                let Some(answer) = send(app, &binding.source, "POST", endpoint, Some(json!({"a": a, "b": b}))) else { return };
                 let title = tr!("hub.compare_title", name = &entry.name, a = &a.to_string(), b = &b.to_string());
-                app.set_status(tr!("hub.comparing"), false);
-                self.comparing = Some(Comparing { hub, title, answer });
+                app.hub.comparing = Some(crate::hub::compare::Progress { title: title.clone(), fraction: 0.0, elapsed: 0, limit: 0 });
+                self.comparing = Some(Comparing { hub, title, source: binding.source, job: None, answer: Some(answer), next: 0.0, cancelled: false });
             }
-            Toggle { .. } | View { .. } | Connect => {}
+            CancelCompare { hub } => {
+                let Some(pending) = self.comparing.as_mut().filter(|pending| pending.hub == hub) else { return };
+                match pending.job.clone() {
+                    Some(job) => {
+                        let source = pending.source.clone();
+                        // Nothing to wait for: the job is gone whatever the server answers.
+                        drop(send(app, &source, "DELETE", format!("/compare/{}", provider::path(&job)), None));
+                        self.comparing = None;
+                        app.hub.comparing = None;
+                        app.set_status(tr!("hub.compare_cancelled"), false);
+                    }
+                    None => pending.cancelled = true,
+                }
+            }
+            Toggle { .. } | View { .. } | Connect | ReleaseOnSave { .. } => {}
         }
     }
     fn mutate(
@@ -656,10 +682,30 @@ impl Adapter {
             }
         }
     }
+    /// Follows the compare under way: asks how far it got every [`COMPARE_POLL_S`], shows that,
+    /// and opens the result once it's done, or says plainly why there's none.
     fn poll_compare(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
-        let Some(pending) = self.comparing.take() else { return };
-        let result = match pending.answer.try_recv() {
+        let Some(mut pending) = self.comparing.take() else { return };
+        let now = app.now;
+        let Some(answer) = pending.answer.take() else {
+            if now >= pending.next {
+                let Some(job) = pending.job.clone() else {
+                    app.hub.comparing = None;
+                    return;
+                };
+                pending.answer = send(app, &pending.source, "GET", format!("/compare/{}", provider::path(&job)), None);
+                if pending.answer.is_none() {
+                    app.hub.comparing = None;
+                    return;
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(COMPARE_POLL_S));
+            self.comparing = Some(pending);
+            return;
+        };
+        let result = match answer.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => {
+                pending.answer = Some(answer);
                 self.comparing = Some(pending);
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
@@ -668,13 +714,56 @@ impl Adapter {
             Ok(result) => result,
         };
         if self.active.as_deref() != Some(&pending.hub) {
+            app.hub.comparing = None;
             return;
         }
-        let opened = result
-            .and_then(|value| serde_json::from_value(value).map_err(|_| tr!("library.invalid_response").to_owned()))
-            .and_then(|result| crate::hub::compare::open(app, pending.title, result));
-        if let Err(error) = opened {
-            app.set_status(error, true);
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                app.hub.comparing = None;
+                return app.set_status(error, true);
+            }
+        };
+        match reply["state"].as_str() {
+            Some("running") => {
+                let job = reply["job"].as_str().map(str::to_owned);
+                if pending.cancelled
+                    && let Some(job) = &job
+                {
+                    drop(send(app, &pending.source, "DELETE", format!("/compare/{}", provider::path(job)), None));
+                    app.hub.comparing = None;
+                    return app.set_status(tr!("hub.compare_cancelled"), false);
+                }
+                pending.job = job.or(pending.job);
+                pending.next = now + COMPARE_POLL_S;
+                app.hub.comparing = Some(crate::hub::compare::Progress {
+                    title: pending.title.clone(),
+                    fraction: reply["progress"].as_f64().unwrap_or(0.0) as f32,
+                    elapsed: reply["elapsed"].as_u64().unwrap_or(0),
+                    limit: reply["limit"].as_u64().unwrap_or(0),
+                });
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(COMPARE_POLL_S));
+                self.comparing = Some(pending);
+            }
+            Some("done") => {
+                app.hub.comparing = None;
+                let opened = serde_json::from_value(reply["result"].clone())
+                    .map_err(|_| tr!("library.invalid_response").to_owned())
+                    .and_then(|result| crate::hub::compare::open(app, pending.title, result));
+                if let Err(error) = opened {
+                    app.set_status(error, true);
+                }
+            }
+            Some("cancelled") => {
+                app.hub.comparing = None;
+                app.set_status(tr!("hub.compare_cancelled"), false);
+            }
+            _ => {
+                app.hub.comparing = None;
+                // The server's own words: which version has no preview, or that it ran out of time.
+                let said = reply["error"]["message"].as_str().filter(|m| !m.is_empty()).map(str::to_owned);
+                app.set_status(said.unwrap_or_else(|| tr!("hub.compare_failed").to_owned()), true);
+            }
         }
     }
     fn listing(&mut self, app: &mut SolveApp) {
@@ -1237,6 +1326,9 @@ mod tests {
         let viewer = provider::detail(reply.clone()).unwrap();
         assert!(viewer.kept.version_can.list && !viewer.kept.version_can.open && !viewer.kept.version_can.reserve);
         reply["version_can"] = worker["version_can"].clone();
+        // A worker could write it, were it not reserved.
+        reply["can"]["edit"] = json!(true);
+        reply["can"]["download"] = json!(true);
         let bracket = reply["path"].as_str().unwrap().to_owned();
         let (mut app, mut adapter, ctx) = fixture();
         let hub = app.hub.hubs[0].id.clone();
@@ -1260,6 +1352,11 @@ mod tests {
         assert_eq!(node.versions.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["1", "2"], "oldest first");
         // A worker may open old versions, but not make one current or reserve while Ann holds it.
         assert!(node.abilities.open_version && !node.abilities.restore && !node.abilities.reserve && !node.abilities.break_reservation);
+        // Access says why it's read-only for now, rather than Writable.
+        assert_eq!(crate::hub::details::access(node), "Read-only for you: reserved by ANN");
+        let mut free = node.clone();
+        free.reservation = None;
+        assert_eq!(crate::hub::details::access(&free), "Writable");
         // Opening version 1 downloads that version, read-only, under its own name.
         adapter.action(&mut app, view::Request::OpenVersion { hub, node: bracket.clone(), version: "1".into(), document: None });
         let open = app.teams.provider.drain().into_iter().find_map(|request| match request.intent {
@@ -1269,6 +1366,107 @@ mod tests {
         let item = open.expect("an Open is queued");
         assert_eq!((item.version, item.can.edit, item.locator.as_str()), (Some(1), false, bracket.as_str()));
         assert_ne!(item.name, "bracket.solidcraft", "named as the old version");
+    }
+    /// The fixture's bracket on the card, as a worker sees it: two versions it may open.
+    fn bracket_with_versions(app: &mut SolveApp, adapter: &mut Adapter, ctx: &egui::Context) -> (String, String) {
+        let mut reply: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/item-reserved-reply.json")).unwrap();
+        let worker: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/versions-reply.json")).unwrap();
+        reply["version_can"] = worker["version_can"].clone();
+        let bracket = reply["path"].as_str().unwrap().to_owned();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(app, &hub, Some(project));
+        listing(
+            app,
+            ctx,
+            "one",
+            json!([{"id":bracket,"path":bracket,"name":"bracket.solidcraft","kind":"file","can":{"view":true,"download":true}}]),
+        );
+        adapter.tick(app, ctx);
+        adapter.action(app, view::Request::Details { hub: hub.clone(), node: bracket.clone() });
+        let request = app.teams.provider.drain().into_iter().find(|request| matches!(request.intent, Intent::Describe { .. })).unwrap();
+        let detail = provider::detail(reply).unwrap();
+        super::super::accept_response(app, ctx, provider::Response { ticket: request.ticket, result: Ok(provider::Payload::Detail(detail)) });
+        adapter.tick(app, ctx);
+        (hub, bracket)
+    }
+    #[test]
+    fn a_compare_runs_on_the_server_shows_how_far_it_got_and_can_be_cancelled() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        // What `solidcraft-cli serve` answers once a compare is done, and for a version with no
+        // preview (both pinned by the server's own test).
+        let mut done: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/compare-job-reply.json")).unwrap();
+        done["result"] = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/compare-reply.json")).unwrap();
+        let no_preview: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/teams/compare-no-preview-reply.json")).unwrap();
+        let mut running = done.clone();
+        running.as_object_mut().unwrap().remove("result");
+        running["state"] = json!("running");
+        running["progress"] = json!(0.4);
+        running["elapsed"] = json!(3);
+        let (mut app, mut adapter, ctx) = fixture();
+        let (hub, bracket) = bracket_with_versions(&mut app, &mut adapter, &ctx);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let replies = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+        let (captured, answers) = (sent.clone(), replies.clone());
+        app.services.team_http = Some(Box::new(move |request: crate::review_pins::server::Request, done| {
+            captured.borrow_mut().push((request.method, request.endpoint, request.body));
+            let _ = done.send(Ok(answers.borrow_mut().pop_front().unwrap_or_else(|| json!({}))));
+        }));
+        let compare = |app: &mut SolveApp, adapter: &mut Adapter| {
+            adapter.action(app, view::Request::Compare { hub: hub.clone(), node: bracket.clone(), from: "2".into(), to: "1".into() });
+        };
+
+        // Started, older first; while it runs the progress shows; once done the tab opens.
+        replies.borrow_mut().extend([running.clone(), done]);
+        compare(&mut app, &mut adapter);
+        assert_eq!(sent.borrow()[0], ("POST", format!("/versions/{bracket}:compare"), Some(json!({"a": 1, "b": 2}))));
+        adapter.tick(&mut app, &ctx);
+        let shown = app.hub.comparing.as_ref().expect("progress shows");
+        assert_eq!((shown.fraction, shown.elapsed, shown.limit), (0.4, 3, 60));
+        app.now += 1.0;
+        adapter.tick(&mut app, &ctx);
+        assert_eq!(sent.borrow()[1].1, format!("/compare/{}", running["job"].as_str().unwrap()));
+        adapter.tick(&mut app, &ctx);
+        assert!(app.hub.comparing.is_none());
+        assert!(app.hub.compare.is_some(), "{:?}", app.status);
+
+        // Cancel while it runs: the server is told, and the progress goes.
+        sent.borrow_mut().clear();
+        replies.borrow_mut().push_back(running.clone());
+        compare(&mut app, &mut adapter);
+        adapter.tick(&mut app, &ctx);
+        assert!(app.hub.comparing.is_some());
+        adapter.action(&mut app, view::Request::CancelCompare { hub: hub.clone() });
+        assert_eq!(sent.borrow().last().map(|s| (s.0, s.1.clone())), Some(("DELETE", format!("/compare/{}", running["job"].as_str().unwrap()))));
+        assert!(app.hub.comparing.is_none());
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Comparison cancelled"));
+
+        // A version saved with no preview: the server's own words, not a bare error code.
+        replies.borrow_mut().push_back(no_preview);
+        compare(&mut app, &mut adapter);
+        adapter.tick(&mut app, &ctx);
+        let (text, _, error) = app.status.clone().unwrap();
+        assert!(error && text.starts_with("Version 6 was saved without a preview"), "{text}");
+        assert!(app.hub.comparing.is_none());
+    }
+    #[test]
+    fn the_compare_tab_follows_a_theme_switch() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let _ = (&mut adapter, &ctx);
+        let result: solidcraft_engine::version_compare::VersionCompare =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/teams/compare-reply.json")).unwrap();
+        crate::hub::compare::open(&mut app, "bracket.solidcraft: versions 2 and 4".into(), result).unwrap();
+        // As if painted under another theme: the next frame paints it again in this one's colours.
+        if let Some(view) = app.hub.compare.as_mut() {
+            view.colours = [egui::Color32::BLACK; 3];
+        }
+        let uid = app.session.uid;
+        crate::hub::compare::follow_theme(&mut app);
+        let view = app.hub.compare.as_ref().unwrap();
+        let [removed, changed, added, ..] = solidcraft_theme::Tokens::get().library_highlights;
+        assert_eq!((view.colours, app.session.uid), ([removed, changed, added], uid), "same tab, new colours");
     }
     #[test]
     fn a_team_file_that_wont_open_is_named_as_the_team_has_it() {

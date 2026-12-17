@@ -319,6 +319,9 @@ pub struct Settings {
     pub default_others: Level,
     #[serde(default = "thirty")]
     pub trash_days: u32,
+    /// How many versions each file keeps and for how long, and how long a compare may run.
+    #[serde(default)]
+    pub versions: VersionSettings,
     /// The SHA-256 of the `access.toml` imported, to notice it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_access: Option<String>,
@@ -328,9 +331,66 @@ fn thirty() -> u32 {
     30
 }
 
+/// `[settings.versions]`: retention and the compare time limit (docs/server-edition.md,
+/// "Versions"). Pruning never lets go of a file's current version, one someone has open, or one an
+/// insert reference pins.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VersionSettings {
+    /// The newest versions each file keeps; 0 keeps them all (up to 10,000 a file).
+    #[serde(default)]
+    pub keep: u32,
+    /// Days a version is kept; 0 keeps it for good.
+    #[serde(default)]
+    pub days: u32,
+    /// Seconds a version compare may run before it's stopped.
+    #[serde(default = "sixty")]
+    pub compare_seconds: u32,
+}
+
+/// The largest `keep`: a file never keeps more than this many versions anyway.
+pub const MAX_KEEP: u32 = 10_000;
+/// The longest `days`, a hundred years.
+pub const MAX_DAYS: u32 = 36_500;
+/// The range `compare_seconds` may take.
+pub const COMPARE_SECONDS: std::ops::RangeInclusive<u32> = 5..=600;
+
+fn sixty() -> u32 {
+    60
+}
+
+impl Default for VersionSettings {
+    fn default() -> Self {
+        VersionSettings { keep: 0, days: 0, compare_seconds: sixty() }
+    }
+}
+
+impl VersionSettings {
+    /// Out-of-range values, said plainly.
+    pub fn check(&self) -> Result<(), String> {
+        if self.keep > MAX_KEEP {
+            return Err(format!("`versions.keep` is 0 (keep all) to {MAX_KEEP}"));
+        }
+        if self.days > MAX_DAYS {
+            return Err(format!("`versions.days` is 0 (keep for good) to {MAX_DAYS}"));
+        }
+        if !COMPARE_SECONDS.contains(&self.compare_seconds) {
+            return Err(format!("`versions.compare_seconds` is {} to {}", COMPARE_SECONDS.start(), COMPARE_SECONDS.end()));
+        }
+        Ok(())
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { signup: Signup::default(), group_roles: BTreeMap::new(), default_others: Level::None, trash_days: 30, imported_access: None }
+        Settings {
+            signup: Signup::default(),
+            group_roles: BTreeMap::new(),
+            default_others: Level::None,
+            trash_days: 30,
+            versions: VersionSettings::default(),
+            imported_access: None,
+        }
     }
 }
 
@@ -431,6 +491,7 @@ impl Directory {
         if self.users.len() > MAX_ENTRIES || self.teams.len() > MAX_ENTRIES || self.grants.len() > MAX_ENTRIES || self.groups.len() > MAX_ENTRIES {
             return Err(format!("at most {MAX_ENTRIES} users, teams, groups and grants"));
         }
+        self.settings.versions.check()?;
         let mut seen = BTreeMap::new();
         for (id, u) in &self.users {
             if access::user_id(id).as_deref() != Some(id.as_str()) {

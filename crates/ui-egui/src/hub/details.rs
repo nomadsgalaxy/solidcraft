@@ -146,19 +146,23 @@ fn metadata(ui: &mut Ui, node: &Node) -> Option<Act> {
             ui_kit::value_row(ui, tr!("hub.reserved_label"), &reserved);
         }
         act = reservation_buttons(ui, node);
-        ui_kit::value_row(
-            ui,
-            tr!("library.access"),
-            if node.abilities.edit {
-                tr!("library.writable")
-            } else if node.abilities.download {
-                tr!("library.read_only")
-            } else {
-                tr!("library.preview_only")
-            },
-        );
+        ui_kit::value_row(ui, tr!("library.access"), &access(node));
     });
     act
+}
+
+/// What this account may do with the item, said plainly: someone else's reservation makes a file
+/// it could write read-only for now.
+pub(crate) fn access(node: &Node) -> String {
+    match &node.reservation {
+        Some(r) if !r.mine && (node.abilities.edit || node.abilities.release || node.abilities.break_reservation) => {
+            let who = r.name.clone().unwrap_or_else(|| tr!("hub.someone").to_owned());
+            tr!("hub.access_reserved", name = &who)
+        }
+        _ if node.abilities.edit => tr!("library.writable").to_owned(),
+        _ if node.abilities.download => tr!("library.read_only").to_owned(),
+        _ => tr!("library.preview_only").to_owned(),
+    }
 }
 
 /// Reserve, Release, or, for someone allowed to end another person's reservation, a button that

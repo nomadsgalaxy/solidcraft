@@ -831,6 +831,7 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                     &format!("<p>{translated_0}</p>", translated_0 = escape(solidcraft_ui_egui::tr!("teams.only_admins_can_change_these_settings")));
                 out += &details(data);
             }
+            out += &version_settings(data, admin);
         }
         "admin/grants" => {
             out += &heading(
@@ -1645,6 +1646,29 @@ fn audit_table(data: &Value) -> String {
 }
 
 /// Field kinds come from our forms, not from names supplied by the server.
+/// The admin settings page's Versions form: retention and the compare time limit
+/// (`[settings.versions]` in the server's `directory.toml`).
+fn version_settings(data: &Value, admin: bool) -> String {
+    let v = &data["versions"];
+    let number = |k: &str| v[k].as_u64().map(|n| n.to_string()).unwrap_or_default();
+    if !admin {
+        return String::new();
+    }
+    let note = format!("<p class=\"note\">{}</p>", escape(solidcraft_ui_egui::tr!("teams.versions_settings_help")));
+    let fields = note
+        + field("versions.keep", solidcraft_ui_egui::tr!("teams.versions_keep"), &number("keep"), "number").as_str()
+        + field("versions.days", solidcraft_ui_egui::tr!("teams.versions_days"), &number("days"), "number").as_str()
+        + field("versions.compare_seconds", solidcraft_ui_egui::tr!("teams.compare_seconds"), &number("compare_seconds"), "number").as_str();
+    form(
+        solidcraft_ui_egui::tr!("teams.versions_settings"),
+        "PATCH",
+        "/admin/settings",
+        &fields,
+        solidcraft_ui_egui::tr!("teams.save_versions_settings"),
+        &data["version"],
+    )
+}
+
 pub fn form_value(fields: &[(String, String, String)]) -> Result<Value, String> {
     let mut out = json!({});
     let mut abilities = serde_json::Map::new();

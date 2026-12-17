@@ -13,13 +13,13 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("hub.action", "Hub Action", crate::checked!("hub.action", run))
         .contract(&CONTRACT).output(output_schema_for::<Request>).icon("folder")
         .noundo().read_only().doc_only()
-        .params("action: toggle|view|choose|browse|search|refresh|more|open|insert|details|create_folder|rename|delete|notifications|open_version|promote|compare|reserve|release; hub?: opaque hub id; node?: item id; at?: [x,y,z] mm for insert; parent?: folder id; name?: new name; query?: text; version?: a saved version (open_version: read-only; promote: make it current again); from?, to?: two versions to compare; reserve/release: keep others from saving over an item, or end that (someone else's needs the right to break it) → validated Hub intent; no dialog"),
+        .params("action: toggle|view|choose|browse|search|refresh|more|open|insert|details|create_folder|rename|delete|notifications|open_version|promote|compare|cancel_compare|reserve|release|release_on_save; hub?: opaque hub id; node?: item id; at?: [x,y,z] mm for insert; parent?: folder id; name?: new name; query?: text; version?: a saved version (open_version: read-only; promote: make it current again); from?, to?: two versions to compare; reserve/release: keep others from saving over an item, or end that (someone else's needs the right to break it); cancel_compare: stop the comparison under way; on?: release_on_save, whether the next save of the open design also releases your reservation of it → validated Hub intent; no dialog"),
 ];
 fn run(_: &mut Session, value: &Value) -> Result<Value> {
     let request: Request = serde_json::from_value(value.clone()).map_err(|e| bad("hub.action", e.to_string()))?;
     let bounded = |value: &str, max: usize| !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control);
     let hub = match &request {
-        Request::Toggle { .. } | Request::Connect => None,
+        Request::Toggle { .. } | Request::Connect | Request::ReleaseOnSave { .. } => None,
         Request::View { view } => {
             if !matches!(view.as_str(), "large" | "compact" | "grid" | "tree") {
                 return Err(bad("hub.action", "unknown view"));
@@ -36,7 +36,8 @@ fn run(_: &mut Session, value: &Value) -> Result<Value> {
         | Request::Delete { hub, .. }
         | Request::Notifications { hub }
         | Request::Reserve { hub, .. }
-        | Request::Release { hub, .. } => Some(hub),
+        | Request::Release { hub, .. }
+        | Request::CancelCompare { hub } => Some(hub),
         Request::OpenVersion { hub, version, .. } | Request::Promote { hub, version, .. } => {
             if !bounded(version, 64) {
                 return Err(bad("hub.action", "give a version, at most 64 characters"));
@@ -114,6 +115,8 @@ mod tests {
             json!({"action":"compare","hub":"example","node":"part","from":"2","to":"3"}),
             json!({"action":"reserve","hub":"example","node":"part"}),
             json!({"action":"release","hub":"example","node":"part"}),
+            json!({"action":"cancel_compare","hub":"example"}),
+            json!({"action":"release_on_save","on":true}),
         ] {
             assert!(run(&mut session, &value).is_ok());
         }
@@ -126,6 +129,7 @@ mod tests {
             json!({"action":"compare","hub":"example","node":"part","from":"3","to":"3"}),
             json!({"action":"promote","hub":"example","node":"part","version":""}),
             json!({"action":"reserve","hub":"example"}),
+            json!({"action":"release_on_save"}),
         ] {
             assert!(run(&mut session, &value).is_err());
         }

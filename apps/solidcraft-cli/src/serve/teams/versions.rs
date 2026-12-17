@@ -10,16 +10,18 @@
 //! lapses on its own once its holder can no longer write the file. Who may do what always comes
 //! from the resolver at the file, never from team membership alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::http::{Body, HttpError, Response};
-use super::directory::Directory;
+use super::directory::{Directory, MAX_KEEP};
 use super::resolve::ItemAction;
 use super::{Caller, Env, Teams, broken, line, need, now};
 
@@ -28,11 +30,18 @@ const BLOBS: &str = "versions";
 const MAX_FILE: u64 = 256 << 20;
 /// The most files with versions or a reservation.
 const MAX_PATHS: usize = 200_000;
-/// The most versions one file keeps; past it the oldest are let go (their bytes stay while another
-/// version shares them).
-// shortcut: no retention setting yet (open question 2 in hub-sources.md): a file keeps its last
-// MAX_PER_FILE versions and unreferenced bytes are never swept; add the admin setting and a sweep then.
-const MAX_PER_FILE: usize = 10_000;
+/// Seconds between retention sweeps of every file (a save prunes its own file each time).
+const SWEEP_EVERY: u64 = 3600;
+/// Kept bytes no version names are deleted only once they're this old (seconds): bytes a save is
+/// staging right now are younger.
+const UNUSED_AFTER: u64 = 600;
+/// Compares running at once, and kept at once (running or finished, not yet collected).
+const MAX_RUNNING: usize = 2;
+const MAX_JOBS: usize = 64;
+/// A finished compare nobody collects is let go after this long (seconds).
+const KEEP_DONE: u64 = 600;
+/// Past its time limit by this long, a compare that hasn't stopped is reported out of time anyway.
+const GRACE: u64 = 5;
 /// The most versions `GET /item` and `GET /versions` list, newest first.
 pub const MAX_LISTED: usize = 200;
 /// The largest version compared, in bytes.
@@ -56,6 +65,18 @@ pub struct Version {
     /// The version this one made current again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_from: Option<u64>,
+    /// The file's ETag right after this save: an insert reference made then names it as its
+    /// revision, and that pins this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+}
+
+/// Whether an insert reference's `revision` names version `v`: the file's ETag after that save, or
+/// the ETag `GET /files/{path}?version=N` answers.
+pub fn pins(revision: &str, v: &Version) -> bool {
+    let r = revision.trim_start_matches("W/").trim_matches('"');
+    v.etag.as_deref().is_some_and(|e| e.trim_matches('"') == r)
+        || r.strip_prefix(&format!("v{}-", v.n)).is_some_and(|h| !h.is_empty() && v.hash.starts_with(h))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -83,7 +104,31 @@ pub struct Versions {
     file: PathBuf,
     blobs: PathBuf,
     by_path: Mutex<BTreeMap<String, Record>>,
+    /// When every file was last pruned.
+    swept: AtomicU64,
+    compares: Mutex<BTreeMap<String, Arc<Job>>>,
+    running: Arc<AtomicUsize>,
+    serial: AtomicU64,
 }
+
+/// A compare under way, or finished and not yet collected.
+pub struct Job {
+    owner: String,
+    path: String,
+    a: u64,
+    b: u64,
+    started: Instant,
+    limit: u64,
+    cancel: AtomicBool,
+    /// How far it got, 0 to 1, as `f32` bits.
+    progress: AtomicU32,
+    /// What it came to, and when.
+    outcome: Mutex<Option<(Outcome, Instant)>>,
+}
+
+/// How a compare ended: its result, or a code (`no_preview`, `timeout`, `cancelled`, `failed`) and
+/// what to tell the person.
+type Outcome = Result<Value, (&'static str, String)>;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -122,7 +167,15 @@ impl Versions {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(format!("{}: {e}", file.display())),
         };
-        Ok(Versions { file, blobs, by_path: Mutex::new(by_path) })
+        Ok(Versions {
+            file,
+            blobs,
+            by_path: Mutex::new(by_path),
+            swept: AtomicU64::new(0),
+            compares: Mutex::new(BTreeMap::new()),
+            running: Arc::new(AtomicUsize::new(0)),
+            serial: AtomicU64::new(0),
+        })
     }
 
     fn save(&self, m: &BTreeMap<String, Record>) -> Result<(), HttpError> {
@@ -160,7 +213,10 @@ impl Versions {
     fn keep(&self, path: &Path) -> Result<Staged, HttpError> {
         let (hash, size) = digest(path)?;
         let blob = self.blobs.join(&hash);
-        if !blob.is_file() {
+        if blob.is_file() {
+            // Young again, so a sweep under way doesn't take bytes this save is about to name.
+            let _ = std::fs::File::options().write(true).open(&blob).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        } else {
             let tmp = self.blobs.join(format!(".{hash}.{}.tmp", std::process::id()));
             std::fs::copy(path, &tmp).and_then(|_| std::fs::rename(&tmp, &blob)).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
@@ -171,20 +227,73 @@ impl Versions {
     }
 
     /// A new version of `rel`, unless its bytes are the newest version's already (a save with no
-    /// change). Answers its number.
-    fn add(&self, rel: &str, s: &Staged, by: Option<&str>, time: u64, note: String, restored_from: Option<u64>) -> Result<Option<u64>, HttpError> {
+    /// change). Answers its number. Retention prunes past the cap afterwards
+    /// ([`Teams::retain_versions`]).
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &self,
+        rel: &str,
+        s: &Staged,
+        by: Option<&str>,
+        time: u64,
+        note: String,
+        restored_from: Option<u64>,
+        etag: Option<String>,
+    ) -> Result<Option<u64>, HttpError> {
         self.change(rel, |r| {
             if restored_from.is_none() && r.versions.last().is_some_and(|v| v.hash == s.hash) {
+                if let Some(v) = r.versions.last_mut()
+                    && etag.is_some()
+                {
+                    v.etag = etag;
+                }
                 return Ok(None);
             }
             let n = r.versions.last().map_or(1, |v| v.n.saturating_add(1));
-            r.versions.push(Version { n, hash: s.hash.clone(), size: s.size, by: by.map(str::to_string), time, note, restored_from });
-            if r.versions.len() > MAX_PER_FILE {
-                let extra = r.versions.len() - MAX_PER_FILE;
-                r.versions.drain(..extra);
-            }
+            r.versions.push(Version { n, hash: s.hash.clone(), size: s.size, by: by.map(str::to_string), time, note, restored_from, etag });
             Ok(Some(n))
         })
+    }
+
+    /// Lets go of `rel`'s versions `gone` picks, never its newest; `gone` is given each version's
+    /// place counted from the newest (0). Answers their numbers.
+    fn drop_versions(&self, rel: &str, gone: impl Fn(usize, &Version) -> bool) -> Result<Vec<u64>, HttpError> {
+        self.change(rel, |r| {
+            let newest = r.versions.len().saturating_sub(1);
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            r.versions.retain(|v| {
+                let from_newest = newest - i.min(newest);
+                i += 1;
+                let drop = from_newest > 0 && gone(from_newest, v);
+                if drop {
+                    out.push(v.n);
+                }
+                !drop
+            });
+            Ok(out)
+        })
+    }
+
+    /// The files with versions.
+    fn paths(&self) -> Vec<String> {
+        self.by_path.lock().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Deletes kept bytes no version names any more and that weren't kept just now.
+    fn sweep_bytes(&self) {
+        let Ok(m) = self.by_path.lock() else { return };
+        let named: BTreeSet<&str> = m.values().flat_map(|r| r.versions.iter().map(|v| v.hash.as_str())).collect();
+        let Ok(entries) = std::fs::read_dir(&self.blobs) else { return };
+        let old = |e: &std::fs::DirEntry| {
+            e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() >= UNUSED_AFTER)
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && !named.contains(name.as_str()) && old(&e) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 
     /// `rel`'s versions, oldest first.
@@ -228,6 +337,63 @@ impl Versions {
             }
         }
     }
+}
+
+/// The message for a compare stopped by the time limit.
+fn out_of_time(limit: u64) -> String {
+    format!(
+        "Comparing these versions took longer than the {limit} seconds this server allows. Try two versions closer together, or ask an admin to allow more time."
+    )
+}
+
+/// How a compare's thread ended, as the job tells it.
+fn finished(
+    job: &Job,
+    out: std::thread::Result<Result<solidcraft_engine::version_compare::VersionCompare, solidcraft_engine::version_compare::CompareError>>,
+) -> Outcome {
+    use solidcraft_engine::version_compare::{CompareError, Side};
+    match out {
+        Err(_) => Err(("failed", "These versions could not be compared.".into())),
+        Ok(Ok(result)) => serde_json::to_value(result).map_err(|e| ("failed", format!("The comparison could not be sent: {e}"))),
+        Ok(Err(CompareError::Stopped)) if job.cancel.load(Ordering::Relaxed) => Err(("cancelled", "The comparison was cancelled.".into())),
+        Ok(Err(CompareError::Stopped)) => Err(("timeout", out_of_time(job.limit))),
+        Ok(Err(CompareError::NoPreview(side))) => {
+            let n = if side == Side::A { job.a } else { job.b };
+            Err((
+                "no_preview",
+                format!(
+                    "Version {n} was saved without a preview, so it can't be compared. Open that version, save it again from SolidCraft, and compare the new version."
+                ),
+            ))
+        }
+        Ok(Err(CompareError::Invalid(e))) => Err(("failed", format!("These versions could not be compared: {e}"))),
+    }
+}
+
+/// A compare as `GET /compare/{job}` tells it.
+fn job_json(id: &str, job: &Job, outcome: Option<Outcome>) -> Value {
+    let mut out = json!({
+        "job": id,
+        "path": job.path,
+        "a": job.a,
+        "b": job.b,
+        "progress": f32::from_bits(job.progress.load(Ordering::Relaxed)),
+        "elapsed": job.started.elapsed().as_secs(),
+        "limit": job.limit,
+    });
+    match outcome {
+        None => out["state"] = json!("running"),
+        Some(Ok(result)) => {
+            out["state"] = json!("done");
+            out["progress"] = json!(1.0);
+            out["result"] = result;
+        }
+        Some(Err((code, message))) => {
+            out["state"] = json!(if code == "cancelled" { "cancelled" } else { "failed" });
+            out["error"] = json!({"code": code, "message": message});
+        }
+    }
+    out
 }
 
 impl Teams {
@@ -280,22 +446,96 @@ impl Teams {
             if self.versions.list(rel).last().is_none_or(|v| v.hash != found.hash) {
                 let owner = self.owners.lock().ok().and_then(|o| o.get(rel).cloned());
                 let time = std::fs::metadata(old).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-                self.versions.add(rel, &found, owner.as_deref(), time.map_or_else(now, |d| d.as_secs()), String::new(), None)?;
+                let etag = std::fs::metadata(old).ok().map(|m| super::super::files::etag(&m));
+                self.versions.add(rel, &found, owner.as_deref(), time.map_or_else(now, |d| d.as_secs()), String::new(), None, etag)?;
             }
         }
         self.versions.keep(tmp)
     }
 
-    /// After the save `before_save` staged: the version it made, and the caller's reservation let go
-    /// when they asked (`?release=true`). Answers the version's number (`None`: no change).
-    pub fn after_save(&self, c: &Caller, rel: &str, staged: &Staged, release: bool) -> Result<Option<u64>, HttpError> {
+    /// After the save `before_save` staged (the file's ETag now `etag`): the version it made,
+    /// retention applied, and the caller's reservation let go when they asked (`?release=true`).
+    /// Answers the version's number (`None`: no change).
+    pub fn after_save(
+        &self,
+        root: &Path,
+        c: &Caller,
+        rel: &str,
+        staged: &Staged,
+        etag: Option<String>,
+        release: bool,
+    ) -> Result<Option<u64>, HttpError> {
         let rel = rel.trim_matches('/');
-        let n = self.versions.add(rel, staged, Some(&c.id), now(), String::new(), None)?;
+        let n = self.versions.add(rel, staged, Some(&c.id), now(), String::new(), None, etag)?;
         if release && self.versions.reservation(rel).is_some_and(|r| r.by == c.id) {
             self.versions.set_reservation(rel, None)?;
             self.act(&c.id, "release", rel, None, Value::Null, Vec::new());
         }
+        // The save stands whatever retention does; a prune that fails is tried again next time.
+        let _ = self.retain_versions(root, rel, "retention");
+        self.sweep_versions(root, false);
         Ok(n)
+    }
+
+    /// Lets go of the versions of `rel` the retention settings no longer keep, except the current
+    /// one, any someone has open and any an insert reference pins. Each prune is audited. Answers
+    /// how many went.
+    pub(super) fn retain_versions(&self, root: &Path, rel: &str, actor: &str) -> Result<usize, HttpError> {
+        let rule = self.dir.lock().map_err(|_| broken())?.settings.versions.clone();
+        let t = now();
+        let keep = if rule.keep == 0 { MAX_KEEP } else { rule.keep.min(MAX_KEEP) } as usize;
+        let cutoff = (rule.days > 0).then(|| t.saturating_sub(u64::from(rule.days).saturating_mul(86_400)));
+        let past = |i: usize, v: &Version| i >= keep || cutoff.is_some_and(|c| v.time < c);
+        let all = self.versions.list(rel);
+        let newest = all.len().saturating_sub(1);
+        if !all.iter().enumerate().any(|(i, v)| newest - i > 0 && past(newest - i, v)) {
+            return Ok(0);
+        }
+        let open = self.presence.versions_open(rel, t);
+        let revisions = self.presence.pinned(root, rel)?;
+        let pinned = |v: &Version| revisions.iter().any(|r| pins(r, v));
+        let held = std::cell::Cell::new(0usize);
+        let gone = self.versions.drop_versions(rel, |i, v| {
+            let protected = open.contains(&v.n) || pinned(v);
+            if past(i, v) && protected {
+                held.set(held.get() + 1);
+            }
+            past(i, v) && !protected
+        })?;
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let mut l = line("versions.prune", rel);
+        if let Some(team) = Directory::team_of(rel) {
+            l.insert("team".into(), json!(team));
+        }
+        l.insert("actor".into(), json!(actor));
+        l.insert("via".into(), json!("retention"));
+        l.insert("before".into(), json!({"versions": gone}));
+        l.insert("after".into(), json!({"kept": self.versions.list(rel).len(), "held": held.get()}));
+        l.insert("rule".into(), json!({"keep": rule.keep, "days": rule.days}));
+        self.audit.append(l, t).map_err(|e| HttpError::new(500, e))?;
+        Ok(gone.len())
+    }
+
+    /// Prunes every file by the retention settings: now when `force`, else at most once every
+    /// [`SWEEP_EVERY`]. Then deletes the bytes no version names any more.
+    pub(super) fn sweep_versions(&self, root: &Path, force: bool) {
+        let t = now();
+        let last = self.versions.swept.load(Ordering::Relaxed);
+        if !force && t.saturating_sub(last) < SWEEP_EVERY {
+            return;
+        }
+        if self.versions.swept.compare_exchange(last, t, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let mut pruned = 0;
+        for rel in self.versions.paths() {
+            pruned += self.retain_versions(root, &rel, "retention").unwrap_or(0);
+        }
+        if pruned > 0 || force {
+            self.versions.sweep_bytes();
+        }
     }
 
     /// The file `rel` as `c` may see it (by the resolver, and present); anything else is 404.
@@ -429,7 +669,9 @@ impl Teams {
         };
         let r = env.store.put_file(&c.scope, &rel, &blob, Some(&hook))?;
         let Some(s) = staged.into_inner() else { return Err(HttpError::new(500, "the version was not kept")) };
-        let made = self.versions.add(&rel, &s, Some(&c.id), now(), note, Some(n))?;
+        let etag = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("ETag")).map(|(_, v)| v.clone());
+        let made = self.versions.add(&rel, &s, Some(&c.id), now(), note, Some(n), etag)?;
+        let _ = self.retain_versions(env.root, &rel, "retention");
         self.act(&c.id, "save", &rel, None, json!({"restored_from": n}), Vec::new());
         let mut out = match &r.body {
             Body::Bytes(b) => serde_json::from_slice(b).unwrap_or_else(|_| json!({})),
@@ -440,16 +682,18 @@ impl Teams {
         Ok(out)
     }
 
-    /// `GET /versions/{path}:compare?a=N&b=M[&tolerance=mm]`: what changed between two versions,
-    /// from the preview meshes stored in each (added, removed and changed surface per body).
+    /// `POST /versions/{path}:compare {a, b, tolerance?}`: starts comparing two versions, from the
+    /// preview meshes stored in each, on a thread of its own with the server's time limit. Answers
+    /// the job; `GET /compare/{job}` follows it and `DELETE /compare/{job}` cancels it.
     pub(super) fn version_compare(&self, env: &Env, c: &Caller, args: &Value) -> Result<Value, HttpError> {
         let rel = self.seen_file(env, c, need(args, "path")?)?;
-        {
+        let limit = {
             let d = self.dir.lock().map_err(|_| broken())?;
             if !self.may_item(&d, c, &rel, ItemAction::OpenVersion, now()) {
                 return Err(super::forbidden(format!("{rel}: comparing versions needs read access")));
             }
-        }
+            u64::from(d.settings.versions.compare_seconds)
+        };
         env.store.resolve(&c.scope, &rel, false, false)?;
         let number = |k: &str| -> Result<u64, HttpError> {
             let v = args.get(k);
@@ -474,12 +718,90 @@ impl Teams {
             std::fs::read(blob).map_err(|e| HttpError::new(500, format!("{rel}: version {n}: {e}")))
         };
         let (a, b) = (number("a")?, number("b")?);
-        let (a, b) = (read(a)?, read(b)?);
-        // Both files are untrusted: a panic in the geometry is an error, never a dead server.
-        let out = std::panic::catch_unwind(|| solidcraft_engine::version_compare::compare_design_bytes(&a, &b, tolerance))
-            .map_err(|_| HttpError::new(500, format!("{rel}: these versions could not be compared")))?
-            .map_err(|e| HttpError::new(422, format!("{rel}: {e}")))?;
-        serde_json::to_value(out).map_err(|e| HttpError::new(500, format!("{rel}: {e}")))
+        let (bytes_a, bytes_b) = (read(a)?, read(b)?);
+        let busy = || HttpError::new(503, "the server is comparing other versions right now; try again in a moment").with_code("busy");
+        let mut jobs = self.versions.compares.lock().map_err(|_| broken())?;
+        jobs.retain(|_, j| j.outcome.lock().ok().and_then(|o| o.as_ref().map(|(_, at)| at.elapsed().as_secs() < KEEP_DONE)).unwrap_or(true));
+        if self.versions.running.load(Ordering::Relaxed) >= MAX_RUNNING || jobs.len() >= MAX_JOBS {
+            return Err(busy());
+        }
+        let id = format!("cmp-{:x}-{:x}", now(), self.versions.serial.fetch_add(1, Ordering::Relaxed));
+        let job = Arc::new(Job {
+            owner: c.id.clone(),
+            path: rel.clone(),
+            a,
+            b,
+            started: Instant::now(),
+            limit,
+            cancel: AtomicBool::new(false),
+            progress: AtomicU32::new(0),
+            outcome: Mutex::new(None),
+        });
+        let (mine, running) = (job.clone(), self.versions.running.clone());
+        running.fetch_add(1, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new().name("solidcraft-compare".into()).spawn(move || {
+            let job = mine;
+            let deadline = job.started + Duration::from_secs(job.limit);
+            let stop = || job.cancel.load(Ordering::Relaxed) || Instant::now() >= deadline;
+            let progress = |f: f32| job.progress.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            let watch = solidcraft_engine::version_compare::Watch { stop: &stop, progress: &progress };
+            // Both files are untrusted: a panic in the geometry is an error, never a dead server.
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                solidcraft_engine::version_compare::compare_design_bytes_watched(&bytes_a, &bytes_b, tolerance, &watch)
+            }));
+            let outcome = finished(&job, out);
+            if let Ok(mut o) = job.outcome.lock()
+                && o.is_none()
+            {
+                *o = Some((outcome, Instant::now()));
+            }
+            running.fetch_sub(1, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            self.versions.running.fetch_sub(1, Ordering::Relaxed);
+            return Err(busy());
+        }
+        jobs.insert(id.clone(), job.clone());
+        drop(jobs);
+        Ok(job_json(&id, &job, None))
+    }
+
+    /// The caller's compare `id`; anyone else's is no such job.
+    fn job(&self, c: &Caller, id: &str) -> Result<Arc<Job>, HttpError> {
+        let jobs = self.versions.compares.lock().map_err(|_| broken())?;
+        jobs.get(id).filter(|j| j.owner == c.id).cloned().ok_or_else(|| super::missing("compare", id))
+    }
+
+    /// `GET /compare/{job}`: how far it got; once it's done, its result (or why there's none),
+    /// given once.
+    pub(super) fn compare_status(&self, c: &Caller, id: &str) -> Result<Value, HttpError> {
+        let job = self.job(c, id)?;
+        // Past its limit and still not stopped (stuck between two checks): out of time anyway.
+        if job.started.elapsed().as_secs() >= job.limit + GRACE {
+            job.cancel.store(true, Ordering::Relaxed);
+            if let Ok(mut o) = job.outcome.lock()
+                && o.is_none()
+            {
+                *o = Some((Err(("timeout", out_of_time(job.limit))), Instant::now()));
+            }
+        }
+        let outcome = job.outcome.lock().map_err(|_| broken())?.as_ref().map(|(o, _)| o.clone());
+        if outcome.is_some()
+            && let Ok(mut jobs) = self.versions.compares.lock()
+        {
+            jobs.remove(id);
+        }
+        Ok(job_json(id, &job, outcome))
+    }
+
+    /// `DELETE /compare/{job}`: stops it; its thread ends at its next check.
+    pub(super) fn compare_cancel(&self, c: &Caller, id: &str) -> Result<Value, HttpError> {
+        let job = self.job(c, id)?;
+        job.cancel.store(true, Ordering::Relaxed);
+        if let Ok(mut jobs) = self.versions.compares.lock() {
+            jobs.remove(id);
+        }
+        Ok(json!({"job": id, "state": "cancelled", "path": job.path, "a": job.a, "b": job.b}))
     }
 
     /// `POST /reservations/{path}`: the caller reserves the file (again, when it's theirs).
@@ -501,11 +823,12 @@ impl Teams {
         Ok(out)
     }
 
-    /// `DELETE /reservations/{path}`: its holder releases it; anyone else with `reservations.break`
-    /// there (or an admin) breaks it, which is audited and tells the holder. Nothing reserved: done.
-    pub(super) fn release(&self, env: &Env, c: &Caller, path: &str) -> Result<Value, HttpError> {
+    /// `DELETE /reservations/{path}[?mine=true]`: its holder releases it; anyone else with
+    /// `reservations.break` there (or an admin) breaks it, which is audited and tells the holder.
+    /// Nothing reserved, or `only_mine` and someone else's: nothing changes.
+    pub(super) fn release(&self, env: &Env, c: &Caller, path: &str, only_mine: bool) -> Result<Value, HttpError> {
         let rel = self.seen_file(env, c, path)?;
-        let Some(r) = self.versions.reservation(&rel) else {
+        let Some(r) = self.versions.reservation(&rel).filter(|r| !only_mine || r.by == c.id) else {
             let mut out = self.item_versions(c, &rel)?;
             out["path"] = json!(rel);
             return Ok(out);
@@ -551,13 +874,13 @@ mod tests {
         let a = root.join("a.bin");
         std::fs::write(&a, b"one").unwrap();
         let s = v.keep(&a).unwrap();
-        assert_eq!(v.add("teams/t/x.solidcraft", &s, Some("ann"), 10, String::new(), None).unwrap(), Some(1));
-        assert_eq!(v.add("teams/t/x.solidcraft", &s, Some("ann"), 11, String::new(), None).unwrap(), None, "same bytes: no new version");
+        assert_eq!(v.add("teams/t/x.solidcraft", &s, Some("ann"), 10, String::new(), None, None).unwrap(), Some(1));
+        assert_eq!(v.add("teams/t/x.solidcraft", &s, Some("ann"), 11, String::new(), None, None).unwrap(), None, "same bytes: no new version");
         std::fs::write(&a, b"two").unwrap();
         let s2 = v.keep(&a).unwrap();
-        assert_eq!(v.add("teams/t/x.solidcraft", &s2, Some("bob"), 12, String::new(), None).unwrap(), Some(2));
+        assert_eq!(v.add("teams/t/x.solidcraft", &s2, Some("bob"), 12, String::new(), None, Some("\"3-1\"".into())).unwrap(), Some(2));
         // Making version 1 current again is a new version with the same bytes as 1.
-        assert_eq!(v.add("teams/t/x.solidcraft", &s, Some("bob"), 13, "back".into(), Some(1)).unwrap(), Some(3));
+        assert_eq!(v.add("teams/t/x.solidcraft", &s, Some("bob"), 13, "back".into(), Some(1), None).unwrap(), Some(3));
         let list = v.list("teams/t/x.solidcraft");
         assert_eq!(list.iter().map(|x| x.n).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(list.first().map(|x| &x.hash), list.last().map(|x| &x.hash));
@@ -569,6 +892,14 @@ mod tests {
         assert_eq!(again.list("teams/u/x.solidcraft").len(), 3);
         let (found, blob) = again.find("teams/u/x.solidcraft", 2).unwrap();
         assert_eq!((found.by.as_deref(), std::fs::read(blob).unwrap()), (Some("bob"), b"two".to_vec()));
+        // An insert reference pins a version by the file's ETag after that save, or by the ETag an
+        // old version is downloaded with.
+        assert!(pins("\"3-1\"", &found) && pins("W/\"3-1\"", &found));
+        assert!(pins(&format!("\"v2-{}\"", &found.hash[..16]), &found));
+        assert!(!pins("\"v2-\"", &found) && !pins("\"3-2\"", &found) && !pins(&format!("\"v1-{}\"", &found.hash[..16]), &found));
+        // Dropping never takes the newest; the rest go as picked.
+        assert_eq!(again.drop_versions("teams/u/x.solidcraft", |_, _| true).unwrap(), [1, 2]);
+        assert_eq!(again.list("teams/u/x.solidcraft").iter().map(|x| x.n).collect::<Vec<_>>(), [3]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

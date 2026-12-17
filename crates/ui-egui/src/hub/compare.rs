@@ -34,6 +34,24 @@ pub(crate) struct CompareView {
     /// When it was opened or switched (`SolveApp::now`): the view is framed again for a second
     /// after, while the new tab's layout settles.
     pub since: f64,
+    /// The theme's colours the meshes were painted with: a theme switch paints them again.
+    pub colours: [Color32; 3],
+}
+
+/// A compare the server is working on, shown with how far it got and a way to stop it.
+pub(crate) struct Progress {
+    pub title: String,
+    /// 0 to 1.
+    pub fraction: f32,
+    /// Seconds it has run, and the most the server allows.
+    pub elapsed: u64,
+    pub limit: u64,
+}
+
+/// The theme colours a comparison is painted with: removed, changed, added.
+fn palette() -> [Color32; 3] {
+    let [removed, changed, added, ..] = Tokens::get().library_highlights;
+    [removed, changed, added]
 }
 
 /// The colour a piece is painted, or `None` for the design's own neutral grey.
@@ -105,24 +123,59 @@ pub(crate) fn open(app: &mut SolveApp, title: String, result: VersionCompare) ->
         return Err(tr!("library.unavailable").into());
     }
     app.home.open = false;
-    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout, framed: None, since: app.now });
+    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout, framed: None, since: app.now, colours: palette() });
     Ok(())
 }
 
-/// The other layout, in the same tab.
-fn switch(app: &mut SolveApp, layout: Layout) {
-    let Some(view) = app.hub.compare.as_mut().filter(|view| view.uid == app.session.uid && view.layout != layout) else { return };
+/// The comparison painted again in the same tab: in `layout`, and in the theme's colours now. A
+/// new layout is framed again; a new theme keeps the camera where the person left it.
+fn repaint(app: &mut SolveApp, layout: Layout) {
+    let Some(view) = app.hub.compare.as_mut().filter(|view| view.uid == app.session.uid) else { return };
     match session(meshes(&view.result, layout), &view.title) {
         Ok(mut session) => {
             // The same tab: it keeps its place among the open designs.
             session.uid = app.session.uid;
             session.document_id = app.session.document_id.clone();
             app.session = session;
-            view.layout = layout;
-            view.framed = None;
-            view.since = app.now;
+            if view.layout != layout {
+                view.layout = layout;
+                view.framed = None;
+                view.since = app.now;
+            }
+            view.colours = palette();
         }
         Err(error) => app.set_status(error, true),
+    }
+}
+
+/// A theme switch paints the comparison in its tab again, in the new theme's colours.
+pub(crate) fn follow_theme(app: &mut SolveApp) {
+    if let Some(view) = app.hub.compare.as_ref().filter(|view| view.uid == app.session.uid && view.colours != palette()) {
+        let layout = view.layout;
+        repaint(app, layout);
+    }
+}
+
+/// While the server compares: the title, how far it got, and Cancel.
+pub(crate) fn show_progress(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(progress) = &app.hub.comparing else { return };
+    let t = Tokens::get();
+    let (title, fraction) = (progress.title.clone(), progress.fraction);
+    let status = tr!("hub.compare_progress", elapsed = &progress.elapsed.to_string(), limit = &progress.limit.to_string());
+    let mut cancel = false;
+    Container::new(ctx, Surface::Popup)
+        .area(egui::Id::unique("sc_hub_compare_progress"))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-t.space_16, -t.space_16 - t.control_height * 2.0))
+        .show(ctx, |ui| {
+            Container::show_backing(ui, Container::popup_frame(ui.style()), |ui| {
+                ui.set_width(420.0);
+                crate::scenario::publish_rect("hub:compare_progress", ui.max_rect());
+                ui.label(egui::RichText::new(tr!("hub.comparing")).strong());
+                cancel = ui_kit::progress_action(ui, "hub:compare_progress", &title, &status, fraction, tr!("ui.cancel")).clicked();
+            });
+        });
+    if cancel && let Some(hub) = app.hub.identity() {
+        let _ = app.run("hub.action", serde_json::json!({"action": "cancel_compare", "hub": hub}));
     }
 }
 
@@ -132,14 +185,13 @@ const SETTLE_S: f64 = 1.0;
 
 /// The legend over the comparison's tab: what each colour means, the layout, and what changed.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_progress(app, ctx);
+    follow_theme(app);
     // Framed on its bodies as they are meshed: framing at open would frame an empty view.
     let bounds = crate::viewport::view_bounds(app);
     if !bounds.is_empty()
-        && let Some(view) = app
-            .hub
-            .compare
-            .as_mut()
-            .filter(|view| view.uid == app.session.uid && (view.framed != Some(bounds) || app.now - view.since < SETTLE_S))
+        && let Some(view) =
+            app.hub.compare.as_mut().filter(|view| view.uid == app.session.uid && (view.framed != Some(bounds) || app.now - view.since < SETTLE_S))
     {
         view.framed = Some(bounds);
         // The new tab's camera may still be gliding from the last one; that would undo the fit.
@@ -219,7 +271,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             });
         });
-    if let Some(layout) = picked {
-        switch(app, layout);
+    if let Some(layout) = picked.filter(|picked| *picked != layout) {
+        repaint(app, layout);
     }
 }

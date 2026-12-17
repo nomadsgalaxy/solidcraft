@@ -841,6 +841,13 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(Item::sep());
     rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
+    // Only while this account holds the open team design's reservation; off until turned on.
+    if crate::teams::holds_reservation(app) {
+        let mut release = row("release_on_save", tr!(app, "hub.release_on_save"), "", "lock", shown);
+        release.checked = Some(app.teams.release_on_save.contains(&app.session.uid));
+        release.tip = Some(tr!(app, "hub.release_on_save_tip").into());
+        rows.push(release);
+    }
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
@@ -1043,6 +1050,12 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "drawing.set" => FileAction::Command("drawing.set").run(app),
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
+        "release_on_save" => {
+            let on = !app.teams.release_on_save.contains(&app.session.uid);
+            if let Err(error) = app.run("hub.action", serde_json::json!({"action": "release_on_save", "on": on})) {
+                app.set_status(error, true);
+            }
+        }
         "save_as" => FileAction::SaveAs.run(app),
         "package" => crate::dialogs_package::open(app),
         "save_all" => FileAction::SaveAll.run(app),

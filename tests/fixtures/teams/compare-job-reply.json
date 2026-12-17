@@ -1,0 +1,10 @@
+{
+  "a": 2,
+  "b": 4,
+  "elapsed": 0,
+  "job": "cmp-6b233cd4-1",
+  "limit": 60,
+  "path": "teams/alpha/moved.solidcraft",
+  "progress": 1.0,
+  "state": "done"
+}

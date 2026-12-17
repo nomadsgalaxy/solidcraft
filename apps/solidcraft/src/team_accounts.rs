@@ -1261,7 +1261,10 @@ fn review_request(
             || (request.method == "POST" && request.endpoint.starts_with("/files/") && request.endpoint.ends_with(":move"))
             || (request.method == "POST" && request.endpoint == "/presence")
             || (request.method == "GET" && request.endpoint.starts_with("/versions/"))
-            || (request.method == "POST" && request.endpoint.starts_with("/versions/") && request.endpoint.ends_with(":promote"))
+            || (request.method == "POST"
+                && request.endpoint.starts_with("/versions/")
+                && (request.endpoint.ends_with(":promote") || request.endpoint.ends_with(":compare")))
+            || (matches!(request.method, "GET" | "DELETE") && request.endpoint.starts_with("/compare/"))
             || (matches!(request.method, "POST" | "DELETE") && request.endpoint.starts_with("/reservations/"))
             || matches!(request.endpoint.as_str(), "/attention" | "/me/recent" | "/notifications" | "/notifications:read"))
     {
@@ -1304,14 +1307,17 @@ fn review_request(
     if response.status() == 423 {
         return Err(solidcraft_ui_egui::tr!("hub.reserved_refused").into());
     }
+    if response.status() == 503 && request.endpoint.ends_with(":compare") {
+        return Err(solidcraft_ui_egui::tr!("hub.compare_busy").into());
+    }
     if !response.status().is_success() {
         return Err(refused.into());
     }
     if response.status() == 204 {
         return Ok(serde_json::Value::Null);
     }
-    // A comparison carries both versions' meshes.
-    let limit = if request.endpoint.ends_with(":compare") || request.endpoint.contains(":compare?") { 96 << 20 } else { 8 << 20 };
+    // A finished compare carries both versions' meshes.
+    let limit = if request.method == "GET" && request.endpoint.starts_with("/compare/") { 96 << 20 } else { 8 << 20 };
     let bytes = response.body_mut().with_config().limit(limit).read_to_vec().map_err(|_| unreadable)?;
     serde_json::from_slice(&bytes).map_err(|_| invalid.into())
 }

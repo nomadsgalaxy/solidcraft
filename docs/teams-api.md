@@ -240,7 +240,7 @@ take their own `admin` role (409); a user-manager can't give or take `admin` or 
 
 | Call | Does | Who |
 |---|---|---|
-| `GET /admin/settings` / `PATCH /admin/settings` | `{signup: {auto_accept_domains, mode: approve\|closed}, group_roles: {group: role}, default_others, trash_days, version}` | admin (GET: user-manager too) |
+| `GET /admin/settings` / `PATCH /admin/settings` | `{signup: {auto_accept_domains, mode: approve\|closed}, group_roles: {group: role}, default_others, trash_days, versions: {keep, days, compare_seconds}, version}`. A partial `versions` changes only what it names; see docs/server-edition.md, "Versions, retention and compare" | admin (GET: user-manager too) |
 | `GET /admin/grants` / `PUT /admin/grants` | GET: `{grants: [{path, who: [subject, ...], can}], version}`. PUT: `{grants: [...]}`. Subjects are user ids, `group:<name>` or `*`, as in `access.toml` | admin |
 | `GET /admin/audit?actor=&target=&action=&since=` | audit lines, newest last | admin, auditor |
 | `GET /admin/audit/verify` | `{"ok": true, "lines": n}` or `{"ok": false, "broken_at": seq}` | admin, auditor |
@@ -319,7 +319,8 @@ audit line, `via: "import"`. After that, `directory.toml` is the source, and a c
 is only logged as a warning at start.
 
 Defaults written on import: no auto-accept domains; mode
-`approve`; `default_others = "none"`; `trash_days = 30`.
+`approve`; `default_others = "none"`; `trash_days = 30`; `[settings.versions]` keeps every version
+(`keep = 0`, `days = 0`) and gives a compare 60 seconds.
 
 ## Decided for phase 1
 

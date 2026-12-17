@@ -206,6 +206,8 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("versions.list", Gate::Path(Ability::FilesView), false),
     ("versions.promote", Gate::Path(Ability::FilesWrite), false),
     ("versions.compare", Gate::Path(Ability::FilesRead), false),
+    ("compare.status", Gate::Any, false),
+    ("compare.cancel", Gate::Any, false),
     ("reservations.reserve", Gate::Path(Ability::FilesWrite), false),
     ("reservations.release", Gate::Any, false),
 ];
@@ -505,8 +507,13 @@ impl Teams {
             "versions.list" => ok(self.versions_list(env, c, need(args, "path")?)?),
             "versions.promote" => ok(self.version_promote(env, c, args)?),
             "versions.compare" => ok(self.version_compare(env, c, args)?),
+            "compare.status" => ok(self.compare_status(c, need(args, "id")?)?),
+            "compare.cancel" => ok(self.compare_cancel(c, need(args, "id")?)?),
             "reservations.reserve" => ok(self.reserve(env, c, need(args, "path")?)?),
-            "reservations.release" => ok(self.release(env, c, need(args, "path")?)?),
+            "reservations.release" => {
+                let only_mine = matches!(args.get("mine"), Some(Value::Bool(true))) || arg(args, "mine") == Some("true");
+                ok(self.release(env, c, need(args, "path")?, only_mine)?)
+            }
             "attention" => ok(self.attention(c)?),
             "item" => {
                 let path = need(args, "path")?;
@@ -568,7 +575,14 @@ impl Teams {
                 v["version"] = json!(d.version);
                 ok(v)
             }
-            "settings.update" => ok(self.settings_update(c, args, if_match)?),
+            "settings.update" => {
+                let v = self.settings_update(c, args, if_match)?;
+                // New retention applies now, not at the next save.
+                if args.get("versions").is_some() {
+                    self.sweep_versions(env.root, true);
+                }
+                ok(v)
+            }
             "grants.get" => {
                 self.need_admin(c)?;
                 let d = self.dir.lock().map_err(|_| broken())?;
@@ -1747,6 +1761,22 @@ impl Teams {
                 }
                 d.settings.trash_days = n as u32;
             }
+            if let Some(v) = args.get("versions") {
+                // Retention lets versions go: the resolver says who may set it (an active admin).
+                if !c.token && !d.may(directory::TEAMS, &c.id, &c.groups, now(), resolve::ItemAction::PruneVersions) {
+                    return Err(forbidden("only an admin may change version retention"));
+                }
+                // A partial object changes only what it names.
+                let mut merged = serde_json::to_value(&d.settings.versions).unwrap_or_default();
+                if let (Some(to), Some(from)) = (merged.as_object_mut(), v.as_object()) {
+                    for (k, x) in from {
+                        to.insert(k.clone(), x.clone());
+                    }
+                }
+                let versions: directory::VersionSettings = parse(&merged, "versions")?;
+                versions.check().map_err(bad)?;
+                d.settings.versions = versions;
+            }
             let mut l = line("settings.update", "settings");
             l.insert("before".into(), before);
             l.insert("after".into(), serde_json::to_value(&d.settings).unwrap_or_default());
@@ -1920,21 +1950,26 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
         ("DELETE", ["me", "recent"]) => "recent.clear",
         ("POST", ["presence"]) => "presence.mark",
         ("GET", ["versions", ..]) => {
+            set("path", rest.strip_prefix("versions/")?);
+            "versions.list"
+        }
+        ("POST", ["versions", ..]) => {
             let path = rest.strip_prefix("versions/")?;
-            match path.strip_suffix(":compare") {
-                Some(path) => {
+            match (path.strip_suffix(":promote"), path.strip_suffix(":compare")) {
+                (Some(path), _) => {
+                    set("path", path);
+                    "versions.promote"
+                }
+                (_, Some(path)) => {
                     set("path", path);
                     "versions.compare"
                 }
-                None => {
-                    set("path", path);
-                    "versions.list"
-                }
+                _ => return None,
             }
         }
-        ("POST", ["versions", ..]) => {
-            set("path", rest.strip_prefix("versions/")?.strip_suffix(":promote")?);
-            "versions.promote"
+        (m @ ("GET" | "DELETE"), ["compare", id]) => {
+            set("id", id);
+            if m == "GET" { "compare.status" } else { "compare.cancel" }
         }
         (m @ ("POST" | "DELETE"), ["reservations", ..]) => {
             set("path", rest.strip_prefix("reservations/")?);
@@ -2157,12 +2192,18 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("attention", "attention", "Your unread notifications, counted by library source."),
     ("versions_list", "versions.list", "A file's saved versions, newest first, and its reservation {path}."),
     ("versions_promote", "versions.promote", "Make an old version current again, as a new version {path, version, note?}."),
-    ("versions_compare", "versions.compare", "What changed between two versions of a design, body by body {path, a, b, tolerance?}."),
+    (
+        "versions_compare",
+        "versions.compare",
+        "Start comparing two versions of a design, body by body {path, a, b, tolerance?}; answers a job to follow with compare_status.",
+    ),
+    ("compare_status", "compare.status", "How far a compare got {id}; once it's done, what changed (or why it couldn't be compared), given once."),
+    ("compare_cancel", "compare.cancel", "Cancel a compare {id}."),
     ("reservations_reserve", "reservations.reserve", "Reserve a file so nobody else saves over it {path}."),
     (
         "reservations_release",
         "reservations.release",
-        "Release your reservation of a file {path}; on someone else's, breaks it (needs reservations.break, audited).",
+        "Release your reservation of a file {path, mine?}; on someone else's, breaks it (needs reservations.break, audited) unless mine is true.",
     ),
 ];
 
@@ -2244,7 +2285,9 @@ mod tests {
             ("POST", "me/recent"),
             ("DELETE", "me/recent"),
             ("GET", "versions/teams/t/a b/c.sc"),
-            ("GET", "versions/teams/t/a.sc:compare"),
+            ("POST", "versions/teams/t/a.sc:compare"),
+            ("GET", "compare/cmp-1"),
+            ("DELETE", "compare/cmp-1"),
             ("POST", "versions/teams/t/a.sc:promote"),
             ("POST", "reservations/teams/t/a.sc"),
             ("DELETE", "reservations/teams/t/a.sc"),
@@ -2299,6 +2342,8 @@ mod tests {
                 "presence.mark",
                 "attention",
                 "versions.list",
+                "compare.status",
+                "compare.cancel",
                 "reservations.release",
             ],
             "what a Viewer may run changed: decide it here"

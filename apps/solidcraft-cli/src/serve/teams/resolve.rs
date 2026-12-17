@@ -97,9 +97,7 @@ pub enum ItemAction {
     OpenVersion,
     /// A new save of an old version's bytes.
     RestoreVersion,
-    /// Retention: admins only.
-    // shortcut: there's no retention setting yet (versions are kept forever); drop the allow with it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Retention (`[settings.versions]`): admins only.
     PruneVersions,
     Reserve,
     /// Break someone else's reservation.
