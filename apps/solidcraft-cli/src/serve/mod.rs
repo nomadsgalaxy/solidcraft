@@ -584,9 +584,8 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             .with_code("app_blocked")
             .with_details(json!({"app": app})));
     }
-    if let Some(needed) = needed_scope(method, path)
-        && !grant.allows(needed)
-    {
+    let needed = needed_scope(method, path);
+    if !grant.allows(needed) {
         return Err(HttpError::new(403, format!("this token can't do that: it needs the `{needed}` scope; sign in again asking for it"))
             .with_code("insufficient_scope")
             .with_details(json!({"needed": needed, "granted": grant.scopes})));
@@ -746,16 +745,16 @@ fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) 
     }
 }
 
-/// The scope a call needs from an app's token (`None`: any token may try it). Reading is `read`,
+/// The scope a call needs from an app's token. Reading is `read`,
 /// and so is the presence heartbeat; reserving and releasing is `reserve`; any other change is
 /// `write`. `admin` reaches the admin tools through `Caller::admin_tools`.
-fn needed_scope(method: &str, path: &str) -> Option<&'static str> {
+fn needed_scope(method: &str, path: &str) -> &'static str {
     let rest = path.strip_prefix("/api/v1/");
     match method {
-        _ if rest.is_some_and(|r| r == "reservations" || r.starts_with("reservations/")) => Some("reserve"),
-        "POST" if rest == Some("presence") => Some("read"),
-        "GET" | "HEAD" => Some("read"),
-        _ => Some("write"),
+        _ if rest.is_some_and(|r| r == "reservations" || r.starts_with("reservations/")) => "reserve",
+        "POST" if rest == Some("presence") => "read",
+        "GET" | "HEAD" => "read",
+        _ => "write",
     }
 }
 
@@ -1519,4 +1518,36 @@ fn teams_mcp(
         }
         out
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn pages_walk_several_lists_as_one_and_end_with_null() {
+        let v = json!({"folders": [1, 2], "files": [3, 4, 5], "other": true});
+        assert_eq!(page_of(v.clone(), &["folders", "files"], &[]).unwrap(), v, "no limit: the whole answer, unchanged");
+        let first = page_of(v.clone(), &["folders", "files"], &q(&[("limit", "3")])).unwrap();
+        assert_eq!(first, json!({"folders": [1, 2], "files": [3], "other": true, "next_cursor": "o3"}));
+        let last = page_of(v.clone(), &["folders", "files"], &q(&[("limit", "3"), ("cursor", "o3")])).unwrap();
+        assert_eq!(last, json!({"folders": [], "files": [4, 5], "other": true, "next_cursor": null}));
+        assert_eq!(page_of(v.clone(), &["files"], &q(&[("limit", "0")])).unwrap_err().status, 400);
+        assert_eq!(page_of(v.clone(), &["files"], &q(&[("limit", "201")])).unwrap_err().status, 400);
+        assert_eq!(page_of(v, &["files"], &q(&[("limit", "1"), ("cursor", "nope")])).unwrap_err().code, Some("stale_cursor"));
+    }
+
+    #[test]
+    fn each_call_needs_the_scope_it_says() {
+        assert_eq!(needed_scope("GET", "/api/v1/files/a.solidcraft"), "read");
+        assert_eq!(needed_scope("POST", "/api/v1/presence"), "read");
+        assert_eq!(needed_scope("POST", "/api/v1/reservations/a.solidcraft"), "reserve");
+        assert_eq!(needed_scope("DELETE", "/api/v1/reservations/a.solidcraft"), "reserve");
+        assert_eq!(needed_scope("PUT", "/api/v1/files/a.solidcraft"), "write");
+        assert_eq!(needed_scope("POST", "/mcp"), "write");
+    }
 }
