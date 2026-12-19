@@ -8,7 +8,10 @@
 #![cfg_attr(not(feature = "teams"), allow(dead_code))]
 
 mod access;
+#[cfg(test)]
+mod api_spec_tests;
 mod auth;
+mod docs;
 mod files;
 mod http;
 mod mcp;
@@ -509,6 +512,10 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             _ => Err(HttpError::new(405, "GET only")),
         };
     }
+    // What a plugin reads before it signs in (docs/writing-a-plugin.md).
+    if let Some(r) = public_api(config, head) {
+        return r;
+    }
     // A share link's holder: anonymous, before any sign-in (docs/teams-api.md, "`/s/`").
     #[cfg(feature = "teams")]
     if let (Some(t), Some(rest)) = (&config.teams, path.strip_prefix("/s/"))
@@ -564,6 +571,26 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     {
         return Err(HttpError::new(409, "you're signed in as someone else now; reload to continue as them").with_code("account_changed"));
     }
+    // An app's token does only what its scopes and its app's standing allow; the permissions
+    // resolver still decides everything it does (docs/writing-a-plugin.md, "Scopes").
+    let grant = match (&config.people, auth::bearer(head).ok().flatten()) {
+        (Some(p), Some(b)) if who.source == Source::Device => p.tokens.grant(b).unwrap_or_default(),
+        _ => auth::Grant::default(),
+    };
+    if let Some(app) = &grant.client
+        && !app_standing(config, app).0
+    {
+        return Err(HttpError::new(403, "this server's admins have blocked the app this token was made for")
+            .with_code("app_blocked")
+            .with_details(json!({"app": app})));
+    }
+    if let Some(needed) = needed_scope(method, path)
+        && !grant.allows(needed)
+    {
+        return Err(HttpError::new(403, format!("this token can't do that: it needs the `{needed}` scope; sign in again asking for it"))
+            .with_code("insufficient_scope")
+            .with_details(json!({"needed": needed, "granted": grant.scopes})));
+    }
     let (scope, mcp_scope, reach) = scopes(config, &who);
     let session = head.header("mcp-session-id");
     #[cfg(feature = "teams")]
@@ -582,7 +609,8 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             token: who.source == Source::Token,
             admin_tools: match who.source {
                 Source::Pat => bearer.is_some_and(|b| config.people.as_ref().is_some_and(|p| p.tokens.has_admin_tools(b))),
-                Source::Device => false,
+                // An outside app's device token with the `admin` scope: as far as its person's role allows.
+                Source::Device => grant.scopes.as_ref().is_some_and(|s| s.iter().any(|x| x == "admin")),
                 Source::Proxy | Source::Token => true,
             },
             reach: reach.clone(),
@@ -651,17 +679,17 @@ fn answer(
                 "extensions": files::EXTENSIONS,
                 "auth": if config.people.is_some() { "proxy" } else { "token" },
                 "teams": config.teams_on(),
-                "api": 3,
+                "api": API_VERSION,
                 "capabilities": capabilities(config),
                 "user": {"id": who.id, "email": who.email, "name": display_name(config, &who.id), "source": who.source.name(), "admin": reach.admin, "home": reach.home, "write": reach.write, "read": reach.read, "view": reach.view},
             }),
         )),
-        ("GET" | "HEAD", "/api/v1/files") => Ok(config.store.list(scope)),
+        ("GET" | "HEAD", "/api/v1/files") => paged(Ok(config.store.list(scope)), &["files"], &head.query),
         (_, p) if p == "/api/v1/tokens" || p.starts_with("/api/v1/tokens/") => tokens(config, who, head, stream),
         (_, p) if p == "/api/v1/folder" || p.starts_with("/api/v1/folder/") => {
             let rel = p.strip_prefix("/api/v1/folder").unwrap_or("").trim_start_matches('/');
             match method {
-                "GET" | "HEAD" => config.store.folder(scope, rel),
+                "GET" | "HEAD" => paged(config.store.folder(scope, rel), &["folders", "files"], &head.query),
                 "PUT" => config.store.make_folder(scope, rel),
                 _ => Err(HttpError::new(405, "GET to list, PUT to make a folder")),
             }
@@ -691,7 +719,7 @@ fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) 
     }
     let rest = head.path.strip_prefix("/api/v1/tokens").unwrap_or("").trim_start_matches('/');
     match (head.method.as_str(), rest) {
-        ("GET", "") => Ok(Response::json(200, &people.tokens.list(&who.id))),
+        ("GET", "") => paged(Ok(Response::json(200, &people.tokens.list(&who.id))), &["tokens"], &head.query),
         ("POST", "") => {
             let body = head.read_body(stream, MAX_SMALL_BODY)?;
             let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| HttpError::new(400, format!("the body is not JSON: {e}")))?;
@@ -717,6 +745,142 @@ fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) 
         _ => Err(HttpError::new(405, "GET to list, POST {\"name\"} to make one, DELETE /api/v1/tokens/{id} to revoke one")),
     }
 }
+
+/// The scope a call needs from an app's token (`None`: any token may try it). Reading is `read`,
+/// and so is the presence heartbeat; reserving and releasing is `reserve`; any other change is
+/// `write`. `admin` reaches the admin tools through `Caller::admin_tools`.
+fn needed_scope(method: &str, path: &str) -> Option<&'static str> {
+    let rest = path.strip_prefix("/api/v1/");
+    match method {
+        _ if rest.is_some_and(|r| r == "reservations" || r.starts_with("reservations/")) => Some("reserve"),
+        "POST" if rest == Some("presence") => Some("read"),
+        "GET" | "HEAD" => Some("read"),
+        _ => Some("write"),
+    }
+}
+
+/// Whether the app `client` may sign in and use its tokens, and the name an admin gave it.
+fn app_standing(config: &Config, client: &str) -> (bool, Option<String>) {
+    #[cfg(feature = "teams")]
+    if let Some(t) = &config.teams {
+        return t.app(client);
+    }
+    let _ = (config, client);
+    (true, None)
+}
+
+/// The calls a plugin makes before it signs in: what the server supports, the API's description
+/// and the plugin guide. `None`: not one of them.
+fn public_api(config: &Config, head: &Head) -> Option<Result<Response, HttpError>> {
+    let path = head.path.as_str();
+    if !matches!(path, "/api/v1/capabilities" | "/api/v1/openapi.json" | "/api/docs" | "/api/docs/") {
+        return None;
+    }
+    if head.method != "GET" && head.method != "HEAD" {
+        return Some(Err(HttpError::new(405, "GET only")));
+    }
+    Some(Ok(match path {
+        "/api/v1/capabilities" => Response::json(200, &public_capabilities(config, head)),
+        "/api/v1/openapi.json" => Response::new(200, "application/json", OPENAPI.as_bytes().to_vec()).with("Cache-Control", "no-cache"),
+        _ => docs::page(),
+    }))
+}
+
+/// The API's description, checked into the repo and tested against the routes (`api_spec_tests`).
+pub const OPENAPI: &str = include_str!("../../../../docs/api/openapi.json");
+
+/// `GET /api/v1/capabilities`, before sign-in: the API's version, how to sign in and what this
+/// server supports (docs/writing-a-plugin.md, "What a server supports").
+fn public_capabilities(config: &Config, head: &Head) -> serde_json::Value {
+    let auth = match (&config.people, issuer(head)) {
+        (Some(_), Some(i)) => {
+            #[cfg(feature = "teams")]
+            let apps = config.teams.as_ref().map_or("any", |t| t.app_policy());
+            #[cfg(not(feature = "teams"))]
+            let apps = "any";
+            json!({
+                "methods": ["oauth_pkce", "device_code", "personal_token"],
+                "issuer": i,
+                "authorization_endpoint": format!("{i}/oauth/authorize"),
+                "token_endpoint": format!("{i}/oauth/token"),
+                "device_authorization_endpoint": format!("{i}/oauth/device_authorization"),
+                "revocation_endpoint": format!("{i}/oauth/revoke"),
+                "scopes": oauth::SCOPES,
+                "apps": apps,
+            })
+        }
+        (Some(_), None) => json!({"methods": ["oauth_pkce", "device_code", "personal_token"], "scopes": oauth::SCOPES}),
+        (None, _) => json!({"methods": ["server_token"]}),
+    };
+    let mut features = capabilities(config);
+    if let Some(f) = features.as_object_mut() {
+        f.insert("pagination".into(), json!({"max_limit": MAX_PAGE}));
+        f.insert("etags".into(), json!(true));
+        f.insert("note_on_save".into(), json!(config.teams_on()));
+        f.insert("presence".into(), json!(config.teams_on()));
+        f.insert("where_used".into(), json!(config.teams_on()));
+    }
+    json!({
+        "api": API_VERSION,
+        "versions": ["v1"],
+        "server": {"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()},
+        "auth": auth,
+        "features": features,
+        "deprecations": [],
+    })
+}
+
+/// The most rows one page of a list holds (`?limit=`).
+const MAX_PAGE: usize = 200;
+
+/// One page of the rows under `keys` (in that order, as one list) when the call asked for one
+/// with `?limit=N[&cursor=C]`; the answer gains `next_cursor` (`null` on the last page). Without
+/// `limit` the answer is whole, as before pages.
+fn page_of(mut v: serde_json::Value, keys: &[&str], query: &[(String, String)]) -> Result<serde_json::Value, HttpError> {
+    let Some((_, limit)) = query.iter().find(|(k, _)| k == "limit") else { return Ok(v) };
+    let limit = limit.parse::<usize>().ok().filter(|n| (1..=MAX_PAGE).contains(n)).ok_or_else(|| HttpError::new(400, format!("`limit` is 1 to {MAX_PAGE}")))?;
+    // shortcut: an offset cursor, so a row added or removed between two pages shifts the next one; keyset cursors if plugins page busy folders.
+    let start = match query.iter().find(|(k, _)| k == "cursor").map(|(_, c)| c.as_str()).filter(|c| !c.is_empty()) {
+        None => 0,
+        Some(c) => c
+            .strip_prefix('o')
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or_else(|| HttpError::new(400, "that `cursor` isn't one of this list's; start again without one").with_code("stale_cursor"))?,
+    };
+    let end = start.saturating_add(limit);
+    let mut seen = 0usize;
+    for key in keys {
+        if let Some(rows) = v.get_mut(*key).and_then(serde_json::Value::as_array_mut) {
+            let all = std::mem::take(rows);
+            for row in all {
+                if (start..end).contains(&seen) {
+                    rows.push(row);
+                }
+                seen += 1;
+            }
+        }
+    }
+    v["next_cursor"] = if seen > end { json!(format!("o{end}")) } else { serde_json::Value::Null };
+    Ok(v)
+}
+
+/// A JSON answer turned into one page of it (see [`page_of`]); other answers as they are.
+fn paged(r: Result<Response, HttpError>, keys: &[&str], query: &[(String, String)]) -> Result<Response, HttpError> {
+    let r = r?;
+    let http::Body::Bytes(bytes) = &r.body else { return Ok(r) };
+    if r.status != 200 || !query.iter().any(|(k, _)| k == "limit") {
+        return Ok(r);
+    }
+    let v = serde_json::from_slice::<serde_json::Value>(bytes).map_err(|e| HttpError::new(500, e.to_string()))?;
+    let mut out = Response::json(200, &page_of(v, keys, query)?);
+    for (name, value) in r.headers.into_iter().filter(|(n, _)| *n != "Content-Type" && *n != "Cache-Control") {
+        out = out.with(name, value);
+    }
+    Ok(out)
+}
+
+/// `info.api` and `capabilities.api`: 4 from plugins on (docs/writing-a-plugin.md).
+const API_VERSION: u32 = 4;
 
 /// What this server supports, for clients that adapt (docs/teams-api.md, "What the server supports").
 fn capabilities(config: &Config) -> serde_json::Value {
@@ -767,7 +931,88 @@ fn device_audit(config: &Config, people: &People, action: &str, user: &str, devi
 fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Response {
     let (method, path) = (head.method.as_str(), head.path.as_str());
     let client = client_address(head, peer, &people.proxy.trusted);
+    // A blocked app, or under `listed` one an admin hasn't listed, can't start a sign-in.
+    let refused_app = |client: &str| (client != oauth::CLIENT_ID && !app_standing(config, client).0);
     match (method, path) {
+        ("POST", "/oauth/device_authorization") => {
+            if people.oauth.blocked(&client) {
+                return oauth::error(429, "slow_down", "too many refused sign-ins from this address; wait ten minutes");
+            }
+            let Some(form) = head.read_body(stream, oauth::MAX_FORM).ok().and_then(|b| oauth::form(&b)) else {
+                return oauth::error(400, "invalid_request", "the body is an application/x-www-form-urlencoded form of at most 4 KB");
+            };
+            let one = |n: &str| {
+                let mut found = form.iter().filter(|(k, _)| k == n).map(|(_, v)| v.as_str());
+                let first = found.next();
+                if found.next().is_some() { Err(()) } else { Ok(first) }
+            };
+            let (Ok(Some(app)), Ok(scope), Ok(name)) = (one("client_id"), one("scope"), one("device_name")) else {
+                return oauth::error(400, "invalid_request", "send client_id once, and scope and device_name at most once");
+            };
+            if app == oauth::CLIENT_ID || !oauth::client_ok(app) {
+                return oauth::error(400, "invalid_client", "`client_id` is an outside app's id: 3 to 64 of a-z, 0-9, dot, dash and underscore");
+            }
+            if refused_app(app) {
+                return oauth::error(400, "unauthorized_client", "this server's admins haven't allowed this app");
+            }
+            let scopes = match oauth::scopes_for(app, scope) {
+                Ok(s) => s,
+                Err(m) => return oauth::error(400, "invalid_scope", &m),
+            };
+            let name = match name.map(str::trim) {
+                Some(n) if n.is_empty() || n.chars().count() > 64 || n.chars().any(char::is_control) => {
+                    return oauth::error(400, "invalid_request", "`device_name` is 1 to 64 characters");
+                }
+                Some(n) => n.to_string(),
+                None => app.to_string(),
+            };
+            let Some(i) = issuer(head) else { return oauth::error(400, "invalid_request", "a bad Host header") };
+            match people.oauth.start_device(app, scopes, name) {
+                Ok((device_code, user_code)) => Response::json(
+                    200,
+                    &json!({
+                        "device_code": device_code,
+                        "user_code": user_code,
+                        "verification_uri": format!("{i}/oauth/device"),
+                        "verification_uri_complete": format!("{i}/oauth/device?user_code={user_code}"),
+                        "expires_in": 600,
+                        "interval": 5,
+                    }),
+                )
+                .with("Pragma", "no-cache"),
+                Err(e) => oauth::error(e.status, if e.status == 429 { "slow_down" } else { "temporarily_unavailable" }, &e.message),
+            }
+        }
+        ("GET", "/oauth/device") => {
+            let who = match identify(config, head, peer, false) {
+                Ok(who) if who.source == Source::Proxy => who,
+                Ok(_) => return oauth::refusal(&HttpError::new(403, "open this page in your browser, signed in to this server")),
+                Err(e) => {
+                    std::thread::sleep(REFUSAL_WAIT);
+                    return oauth::refusal(&e);
+                }
+            };
+            let typed = head.query.iter().find(|(k, _)| k == "user_code").map(|(_, v)| v.as_str());
+            let Some(typed) = typed.filter(|t| !t.trim().is_empty()) else { return oauth::device_entry_page(200, "") };
+            // Guessing codes costs the guesser: the same limit as refused token calls.
+            let key = format!("device-code:{}", who.id);
+            if people.oauth.blocked(&key) {
+                return oauth::refusal(&HttpError::new(429, "too many wrong codes; wait ten minutes").with_code("rate_limited"));
+            }
+            let name = display_name(config, &who.id);
+            let app_name = |app: &str| app_standing(config, app).1;
+            match people.oauth.device_approval_page(&who, name.as_deref(), typed, &app_name) {
+                Ok(page) => page,
+                Err(e) if e.code == Some("bad_code") => {
+                    people.oauth.refused(&key);
+                    std::thread::sleep(REFUSAL_WAIT);
+                    oauth::device_entry_page(400, &format!("<p>{}</p>", oauth::esc(&e.message)))
+                }
+                Err(e) => oauth::refusal(&e),
+            }
+        }
+        (_, "/oauth/device") => Response::error(&HttpError::new(405, "GET only")),
+        (_, "/oauth/device_authorization") => Response::error(&HttpError::new(405, "POST only")),
         ("GET" | "HEAD", "/.well-known/oauth-authorization-server") => match issuer(head) {
             Some(i) => Response::json(200, &oauth::metadata(&i)),
             None => Response::error(&HttpError::new(400, "a bad Host header")),
@@ -783,7 +1028,14 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
             };
             if method == "GET" {
                 return match oauth::ask(&head.query) {
-                    Ok(ask) => people.oauth.approval_page(&who, display_name(config, &who.id).as_deref(), ask).unwrap_or_else(|e| oauth::refusal(&e)),
+                    Ok(ask) if refused_app(&ask.client) => oauth::see_other(&oauth::back_to_app(
+                        &ask.redirect,
+                        &[("error", "unauthorized_client"), ("error_description", "this server's admins haven't allowed this app"), ("state", &ask.state)],
+                    )),
+                    Ok(ask) => {
+                        let app_name = app_standing(config, &ask.client).1;
+                        people.oauth.approval_page(&who, display_name(config, &who.id).as_deref(), ask, app_name.as_deref()).unwrap_or_else(|e| oauth::refusal(&e))
+                    }
                     Err(oauth::AskError::Page(m)) => oauth::refusal(&HttpError::new(400, m)),
                     Err(oauth::AskError::Redirect { redirect, state, error, description }) => {
                         oauth::see_other(&oauth::back_to_app(&redirect, &[("error", error), ("error_description", &description), ("state", &state)]))
@@ -806,13 +1058,16 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
                 _ => return oauth::refusal(&HttpError::new(400, "choose Allow or Deny")),
             };
             match people.oauth.decide(&who, field("request"), allow) {
-                Ok(to) => oauth::see_other(&to),
+                Ok(oauth::Decided::Redirect(to)) => oauth::see_other(&to),
+                Ok(oauth::Decided::Device(true)) => oauth::page(200, "Signed in", "<p>Done. Go back to the app: it's signed in now.</p>"),
+                Ok(oauth::Decided::Device(false)) => oauth::page(200, "Not signed in", "<p>You said no, so the app isn't signed in.</p>"),
                 Err(e) => oauth::refusal(&e),
             }
         }
         ("POST", "/oauth/token") => {
             let answer = oauth_token(config, people, head, &client, stream);
-            if answer.status >= 400 {
+            let waiting = answer.headers.iter().any(|(n, _)| *n == "X-SolidCraft-Waiting");
+            if answer.status >= 400 && !waiting {
                 people.oauth.refused(&client);
                 std::thread::sleep(REFUSAL_WAIT);
             }
@@ -857,47 +1112,54 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
         let _ = user;
         true
     };
+    let app_ok = |app: &str| app == oauth::CLIENT_ID || app_standing(config, app).0;
+    // A new device for an approved sign-in: its tokens, or the error to answer.
+    let make = |user: &str, groups: &[String], device: &str, app: &str, scopes: Option<Vec<String>>| -> Result<auth::Issued, Response> {
+        if !active(user) {
+            return Err(oauth::error(400, "invalid_grant", "this account can't sign in"));
+        }
+        if !app_ok(app) {
+            return Err(oauth::error(400, "unauthorized_client", "this server's admins haven't allowed this app"));
+        }
+        let who = Identity { id: user.to_string(), email: None, source: Source::Device, groups: groups.to_vec() };
+        let d = people.tokens.create_device(&who, device, app, scopes).map_err(|e| oauth::error(if e.status == 409 { 400 } else { e.status }, "invalid_request", &e.message))?;
+        device_audit(config, people, "device.create", &d.user, &d.id, "web");
+        Ok(d)
+    };
     match grant {
         Some("authorization_code") => match people.oauth.redeem(&form) {
-            Ok(r) => {
-                if !active(&r.user) {
-                    return oauth::error(400, "invalid_grant", "this account can't sign in");
-                }
-                let who = Identity { id: r.user.clone(), email: None, source: Source::Device, groups: r.groups.clone() };
-                match people.tokens.create_device(&who, &r.device) {
-                    Ok(d) => {
-                        device_audit(config, people, "device.create", &d.user, &d.id, "web");
-                        // The code was replayed while this device was being made: it never works.
-                        if !people.oauth.made(r.code(), &d.id) {
-                            if people.tokens.revoke_any(&d.id).is_ok() {
-                                device_audit(config, people, "device.revoke", &d.user, &d.id, "app");
-                            }
-                            return oauth::error(400, "invalid_grant", "that code was used twice; sign in again");
+            Ok(r) => match make(&r.user, &r.groups, &r.device, &r.client, r.scopes.clone()) {
+                Ok(d) => {
+                    // The code was replayed while this device was being made: it never works.
+                    if !people.oauth.made(r.code(), &d.id) {
+                        if people.tokens.revoke_any(&d.id).is_ok() {
+                            device_audit(config, people, "device.revoke", &d.user, &d.id, "app");
                         }
-                        Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, r.nonce.as_deref())).with("Pragma", "no-cache")
+                        return oauth::error(400, "invalid_grant", "that code was used twice; sign in again");
                     }
-                    Err(e) => oauth::error(if e.status == 409 { 400 } else { e.status }, "invalid_request", &e.message),
+                    Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, r.nonce.as_deref(), d.scopes.as_deref())).with("Pragma", "no-cache")
                 }
-            }
+                Err(answer) => answer,
+            },
             Err(oauth::Redeem::Replayed(user, device)) => {
                 if !device.is_empty() && people.tokens.revoke_any(&device).is_ok() {
                     device_audit(config, people, "device.revoke", &user, &device, "app");
                 }
                 oauth::error(400, "invalid_grant", "that code was used already; its device is signed out")
             }
-            Err(oauth::Redeem::Client) => oauth::error(401, "invalid_client", "this server knows only the client `solidcraft-native`"),
+            Err(oauth::Redeem::Client) => oauth::error(401, "invalid_client", "`client_id` is the app's id: 3 to 64 of a-z, 0-9, dot, dash and underscore"),
             Err(oauth::Redeem::Request) => oauth::error(400, "invalid_request", "send code, redirect_uri, client_id and code_verifier once each"),
             Err(oauth::Redeem::Grant) => oauth::error(400, "invalid_grant", "the code is unknown, expired or doesn't match"),
         },
         Some("refresh_token") => {
-            match one("client_id") {
-                Ok(Some(oauth::CLIENT_ID)) => {}
-                Ok(_) => return oauth::error(401, "invalid_client", "this server knows only the client `solidcraft-native`"),
+            let app = match one("client_id") {
+                Ok(Some(app)) if app == oauth::CLIENT_ID || oauth::client_ok(app) => app,
+                Ok(_) => return oauth::error(401, "invalid_client", "`client_id` is the app's id: 3 to 64 of a-z, 0-9, dot, dash and underscore"),
                 Err(()) => return oauth::error(400, "invalid_request", "`client_id` was given more than once"),
-            }
+            };
             let Ok(Some(refresh)) = one("refresh_token") else { return oauth::error(400, "invalid_request", "send refresh_token once") };
-            match people.tokens.refresh(refresh, active) {
-                Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None)).with("Pragma", "no-cache"),
+            match people.tokens.refresh(refresh, app, |user, app| active(user) && app_ok(app)) {
+                Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref())).with("Pragma", "no-cache"),
                 Err(auth::Refused::Reused(user, id)) => {
                     device_audit(config, people, "device.revoke", &user, &id, "app");
                     oauth::error(400, "invalid_grant", "that refresh token was used already; this device is signed out")
@@ -905,7 +1167,27 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
                 Err(auth::Refused::Unknown) => oauth::error(400, "invalid_grant", "the refresh token is unknown or its device ended"),
             }
         }
-        Some(_) => oauth::error(400, "unsupported_grant_type", "`grant_type` is authorization_code or refresh_token"),
+        Some(oauth::DEVICE_GRANT) => {
+            let (Ok(Some(app)), Ok(Some(code))) = (one("client_id"), one("device_code")) else {
+                return oauth::error(400, "invalid_request", "send client_id and device_code once each");
+            };
+            match people.oauth.poll_device(code, app) {
+                Ok(g) => match make(&g.user, &g.groups, &g.device, &g.client, g.scopes) {
+                    Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref())).with("Pragma", "no-cache"),
+                    Err(answer) => answer,
+                },
+                Err(word @ ("authorization_pending" | "slow_down")) => {
+                    // Waiting isn't a refusal: it doesn't count towards the address's limit.
+                    return oauth::error(400, word, if word == "slow_down" { "ask less often: wait 5 seconds more between asks" } else { "the person hasn't answered yet" })
+                        .with("X-SolidCraft-Waiting", "1");
+                }
+                Err("access_denied") => oauth::error(400, "access_denied", "the person said no"),
+                Err("expired_token") => oauth::error(400, "expired_token", "the code expired; start again"),
+                Err("invalid_client") => oauth::error(401, "invalid_client", "that device code is another app's"),
+                Err(_) => oauth::error(400, "invalid_grant", "the device code is unknown or was used already"),
+            }
+        }
+        Some(_) => oauth::error(400, "unsupported_grant_type", "`grant_type` is authorization_code, refresh_token or urn:ietf:params:oauth:grant-type:device_code"),
         None => oauth::error(400, "invalid_request", "`grant_type` is required"),
     }
 }
@@ -977,6 +1259,11 @@ fn teams_answer(
             if let Some(folders) = v.get_mut("folders").and_then(serde_json::Value::as_array_mut) {
                 folders.retain(|e| e["path"].as_str().is_none_or(|p| !teams::dead_end(&c.reach, p)));
             }
+            // One page (`?limit=`), after what the caller can't see is gone.
+            let mut v = match page_of(v, &["folders", "files"], &head.query) {
+                Ok(v) => v,
+                Err(e) => return Response::error(&e),
+            };
             if !with_can {
                 return Response::json(r.status, &v);
             }
@@ -1013,6 +1300,11 @@ fn teams_answer(
                 return Some(deleted);
             }
             "PUT" => {
+                // `?note=`: the version this save makes carries it, checked before anything is written.
+                let note = match teams::check_note(head.query.iter().find(|(k, _)| k == "note").map_or("", |(_, v)| v.as_str())) {
+                    Ok(n) => n,
+                    Err(e) => return Some(Err(e)),
+                };
                 let new = config.store.resolve(&c.scope, rel, true, true).map(|p| !p.exists()).unwrap_or(false);
                 // Every save here is one someone asked for (autosave stays on their computer), so
                 // each keeps a version; a file someone else has reserved is refused under the lock.
@@ -1028,7 +1320,7 @@ fn teams_answer(
                 let release = head.query.iter().any(|(k, v)| k == "release" && v == "true");
                 let saved = match (saved, staged.into_inner()) {
                     (Ok(r), Some(s)) => {
-                        match t.after_save(env.root, c, rel, &s, r.headers.iter().find(|(k, _)| *k == "ETag").map(|(_, v)| v.clone()), release) {
+                        match t.after_save(env.root, c, rel, &s, r.headers.iter().find(|(k, _)| *k == "ETag").map(|(_, v)| v.clone()), release, note) {
                             Ok(Some(n)) => Ok(r.with("X-SolidCraft-Version", n.to_string())),
                             Ok(None) => Ok(r),
                             // Saved, but its version wasn't kept: say so rather than lose it quietly.
@@ -1060,10 +1352,45 @@ fn teams_answer(
         }
     };
     let (op, mut args) = teams::route(method, rest, &head.query, body)?;
-    if let Some(v) = head.header("if-match").and_then(|v| v.trim_matches('"').parse::<u64>().ok()) {
+    let if_match = head.header("if-match");
+    if let Some(v) = if_match.and_then(|v| v.trim_matches('"').parse::<u64>().ok()) {
         args["_if_match"] = json!(v);
     }
+    // The file a path call is about: a write there may carry the ETag the client read (412 if the
+    // file moved on), and a read answers the ETag it has now.
+    let file_etag = || {
+        let rel = args.get("path").or_else(|| args.get("from")).and_then(serde_json::Value::as_str)?;
+        let p = config.store.resolve(&c.reach.list_scope(config.store.root(), &c.scope), rel, false, false).ok()?;
+        std::fs::metadata(p).ok().filter(std::fs::Metadata::is_file)
+    };
+    if matches!(op, "reservations.reserve" | "reservations.release" | "versions.promote" | "files.move" | "owners.set")
+        && let Some(want) = if_match.filter(|v| v.trim_matches('"').parse::<u64>().is_err())
+        && let Err(e) = files::if_match(want, file_etag().as_ref())
+    {
+        return Some(Err(e));
+    }
     let answer = t.call(&env, c, op, &args).map(|(status, v)| if status == 204 { Response::empty(204) } else { Response::json(status, &v) });
+    let answer = match op {
+        "versions.list" => paged(answer, &["versions"], &head.query),
+        "users.list" => paged(answer, &["users"], &head.query),
+        "notifications" => paged(answer, &["notifications"], &head.query),
+        _ => answer,
+    };
+    if matches!(op, "versions.list" | "item")
+        && let Some(meta) = file_etag()
+    {
+        let tag = files::etag(&meta);
+        return Some(answer.map(|r| {
+            let http::Body::Bytes(bytes) = &r.body else { return r };
+            match serde_json::from_slice::<serde_json::Value>(bytes) {
+                Ok(mut v) if r.status == 200 && v.is_object() => {
+                    v["etag"] = json!(tag);
+                    Response::json(200, &v).with("ETag", tag)
+                }
+                _ => r.with("ETag", tag),
+            }
+        }));
+    }
     if !matches!(op, "library" | "attention") {
         return Some(answer);
     }

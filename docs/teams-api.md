@@ -684,6 +684,10 @@ token is bound to one person anyway, but the header is checked the same way.
 
 ## Desktop sign-in (OAuth 2.0 for a native app)
 
+Outside apps sign in the same way, with their own app id and the scopes they need instead of
+`solidcraft-native` and `files`, and can use the device flow when they can't open a browser.
+[Writing a plugin](writing-a-plugin.md) covers that side.
+
 The desktop app signs in the way RFC 8252 describes: it opens the system browser at the server,
 the person signs in there as they do for the web app, approves this device, and the browser
 hands a one-use code to a listener the app runs on `127.0.0.1` (or `[::1]`). The app trades the

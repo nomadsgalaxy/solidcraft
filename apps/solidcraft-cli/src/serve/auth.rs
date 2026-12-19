@@ -171,6 +171,29 @@ struct Pat {
     /// A desktop app's device (`digest` is then its current access token's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<Device>,
+    /// The app that signed a device in: `solidcraft-native` or an outside app's id (`None`: a
+    /// device made before outside apps, which is the desktop app's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client: Option<String>,
+    /// What its tokens may do (docs/writing-a-plugin.md, "Scopes"); `None`: all its person may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scopes: Option<Vec<String>>,
+}
+
+/// What a token was granted besides its person: the app and the scopes it may use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grant {
+    /// The app that made it (`None`: a personal access token, or a device from before outside apps).
+    pub client: Option<String>,
+    /// `None`: everything its person may.
+    pub scopes: Option<Vec<String>>,
+}
+
+impl Grant {
+    /// Whether the grant covers `scope`.
+    pub fn allows(&self, scope: &str) -> bool {
+        self.scopes.as_ref().is_none_or(|s| s.iter().any(|x| x == scope))
+    }
 }
 
 /// What a device keeps besides a token's fields: its refresh token and when it signed in.
@@ -202,6 +225,12 @@ pub struct Issued {
     pub user: String,
     pub access: String,
     pub refresh: String,
+    /// The scopes it carries (`None`: everything its person may).
+    pub scopes: Option<Vec<String>>,
+}
+
+fn pat_scopes(list: &[Pat], id: &str) -> Option<Vec<String>> {
+    list.iter().find(|p| p.id == id).and_then(|p| p.scopes.clone())
 }
 
 /// Why a refresh token was refused.
@@ -291,8 +320,22 @@ impl Tokens {
         Some(who)
     }
 
-    /// A new device for `who` (signed in at the browser just now), named `name`.
-    pub fn create_device(&self, who: &Identity, name: &str) -> Result<Issued, HttpError> {
+    /// What `token` was granted, while it lasts (the same lookup as [`Tokens::find`]).
+    pub fn grant(&self, token: &str) -> Option<Grant> {
+        let given = digest(token);
+        let list = self.list.lock().ok()?;
+        let mut found = None;
+        for p in list.iter() {
+            if unhex(&p.digest).is_some_and(|d| same(&d, &given)) {
+                found = Some(Grant { client: p.client.clone(), scopes: p.scopes.clone() });
+            }
+        }
+        found
+    }
+
+    /// A new device for `who` (signed in at the browser just now), named `name`, for the app
+    /// `client` with `scopes` (`None`: everything its person may).
+    pub fn create_device(&self, who: &Identity, name: &str, client: &str, scopes: Option<Vec<String>>) -> Result<Issued, HttpError> {
         let random = || solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers for a token"));
         let (access, refresh) = (format!("scdev_{}", random()?), format!("scdrt_{}", random()?));
         let id = random()?.chars().take(12).collect::<String>();
@@ -308,6 +351,8 @@ impl Tokens {
             admin_tools: false,
             last_used: None,
             device: Some(Device { access_expires: t + ACCESS_SECS, refresh: hex(&digest(&refresh)), previous: None, signed_in: t }),
+            client: Some(client.to_string()),
+            scopes,
         };
         let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
         list.retain(|p| p.expires > t);
@@ -322,12 +367,13 @@ impl Tokens {
         }
         list.push(pat);
         self.save(&list)?;
-        Ok(Issued { id, user: who.id.clone(), access, refresh })
+        Ok(Issued { id, user: who.id.clone(), access, refresh, scopes: pat_scopes(&list, &id) })
     }
 
     /// New tokens for the device whose refresh token is `refresh`; the old ones stop working.
-    /// `active` says whether its person may still sign in.
-    pub fn refresh(&self, refresh: &str, active: impl Fn(&str) -> bool) -> Result<Issued, Refused> {
+    /// `client` must be the app that signed it in; `active` says whether its person may still
+    /// sign in and its app is still allowed.
+    pub fn refresh(&self, refresh: &str, client: &str, active: impl Fn(&str, &str) -> bool) -> Result<Issued, Refused> {
         let given = digest(refresh);
         let mut list = self.list.lock().map_err(|_| Refused::Unknown)?;
         let t = now();
@@ -349,7 +395,12 @@ impl Tokens {
         let i = current.ok_or(Refused::Unknown)?;
         let p = list.get_mut(i).ok_or(Refused::Unknown)?;
         let signed_in = p.device.as_ref().map_or(0, |d| d.signed_in);
-        if p.expires <= t || !active(&p.user) {
+        let app = p.client.clone().unwrap_or_else(|| super::oauth::CLIENT_ID.to_string());
+        if app != client {
+            // Another app holding this one's refresh token: not a refresh this server gives.
+            return Err(Refused::Unknown);
+        }
+        if p.expires <= t || !active(&p.user, &app) {
             list.remove(i);
             let _ = self.save(&list);
             return Err(Refused::Unknown);
@@ -360,7 +411,7 @@ impl Tokens {
         p.expires = (t + DEVICE_IDLE_SECS).min(signed_in + DEVICE_MAX_SECS);
         p.last_used = Some(t);
         p.device = Some(Device { access_expires: t + ACCESS_SECS, refresh: hex(&digest(&new_refresh)), previous: Some(hex(&given)), signed_in });
-        let issued = Issued { id: p.id.clone(), user: p.user.clone(), access, refresh: new_refresh };
+        let issued = Issued { id: p.id.clone(), user: p.user.clone(), access, refresh: new_refresh, scopes: p.scopes.clone() };
         self.save(&list).map_err(|_| Refused::Unknown)?;
         Ok(issued)
     }
@@ -411,7 +462,10 @@ impl Tokens {
         let list = self.list.lock().map(|l| {
             l.iter()
                 .filter(|p| p.user == user)
-                .map(|p| json!({"id": p.id, "kind": p.kind(), "name": p.name, "created": p.created, "expires": p.expires, "last_used": p.last_used, "admin_tools": p.admin_tools}))
+                .map(|p| {
+                    json!({"id": p.id, "kind": p.kind(), "name": p.name, "created": p.created, "expires": p.expires, "last_used": p.last_used,
+                           "admin_tools": p.admin_tools, "app": p.client, "scopes": p.scopes})
+                })
                 .collect::<Vec<_>>()
         });
         json!({"tokens": list.unwrap_or_default()})
@@ -440,6 +494,8 @@ impl Tokens {
             admin_tools,
             last_used: None,
             device: None,
+            client: None,
+            scopes: None,
         };
         let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
         if list.iter().filter(|p| p.user == user && p.device.is_none()).count() >= MAX_TOKENS_PER_USER {

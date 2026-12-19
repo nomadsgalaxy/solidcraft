@@ -365,18 +365,26 @@ pub fn describe(rel: &str, meta: &std::fs::Metadata) -> Value {
 /// `If-Match` and `If-None-Match: *` against the file as it is now (`None`: there is none).
 fn precondition(head: &Head, current: Option<&std::fs::Metadata>) -> Result<(), HttpError> {
     if let Some(want) = head.header("if-match") {
-        let ok = match current {
-            Some(meta) => want == "*" || want.split(',').any(|t| t.trim() == etag(meta)),
-            None => false,
-        };
-        if !ok {
-            return Err(HttpError::new(412, "the file changed since you read it (or is gone); read it again or save under another name"));
-        }
+        if_match(want, current)?;
     }
     if head.header("if-none-match").is_some_and(|v| v.trim() == "*") && current.is_some() {
-        return Err(HttpError::new(412, "a file of that name already exists"));
+        return Err(HttpError::new(412, "a file of that name already exists").with_details(json!({"etag": current.map(etag)})));
     }
     Ok(())
+}
+
+/// `If-Match: want` against the file as it is now; a 412 says the ETag it has now (`null`: gone).
+pub fn if_match(want: &str, current: Option<&std::fs::Metadata>) -> Result<(), HttpError> {
+    let ok = match current {
+        Some(meta) => want == "*" || want.split(',').any(|t| t.trim() == etag(meta)),
+        None => false,
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(HttpError::new(412, "the file changed since you read it (or is gone); read it again or save under another name")
+        .with_code("stale")
+        .with_details(json!({"etag": current.map(etag)})))
 }
 
 /// A new hidden file next to `name` for an upload, made with `create_new` (never someone else's).

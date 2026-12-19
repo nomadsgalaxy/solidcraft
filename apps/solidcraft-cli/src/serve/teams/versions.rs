@@ -51,6 +51,15 @@ const MAX_RESULT: usize = 64 << 20;
 /// The longest note on a version, in characters.
 const MAX_NOTE: usize = 500;
 
+/// A version's note, trimmed, or why it can't be one.
+pub fn check_note(note: &str) -> Result<String, HttpError> {
+    let note = note.trim();
+    if note.chars().count() > MAX_NOTE || note.chars().any(char::is_control) {
+        return Err(super::bad(format!("a note is at most {MAX_NOTE} characters, without control characters")));
+    }
+    Ok(note.to_string())
+}
+
 /// One kept state of a file.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Version {
@@ -452,13 +461,13 @@ impl Teams {
         let t = now();
         match self.standing(&d, rel, t) {
             Some(r) if r.by != c.id => {
-                let who = if self.sees_person(&d, c, &r.by, rel, t) {
-                    d.users.get(&r.by).and_then(|u| u.name.clone()).unwrap_or_else(|| r.by.clone())
-                } else {
-                    "someone you can't see".to_string()
-                };
+                let seen = self.sees_person(&d, c, &r.by, rel, t);
+                let name = d.users.get(&r.by).and_then(|u| u.name.clone());
+                let who = if seen { name.clone().unwrap_or_else(|| r.by.clone()) } else { "someone you can't see".to_string() };
+                let held_by = if seen { json!({"id": r.by, "name": name}) } else { Value::Null };
                 Err(HttpError::new(423, format!("{rel}: reserved by {who} since {}; ask them (or a manager) to release it, or save a copy", r.since))
-                    .with_code("reserved"))
+                    .with_code("reserved")
+                    .with_details(json!({"path": rel, "held_by": held_by, "since": r.since})))
             }
             _ => Ok(()),
         }
@@ -492,9 +501,10 @@ impl Teams {
         staged: &Staged,
         etag: Option<String>,
         release: bool,
+        note: String,
     ) -> Result<Option<u64>, HttpError> {
         let rel = rel.trim_matches('/');
-        let n = self.versions.add(rel, staged, Some(&c.id), now(), String::new(), None, etag)?;
+        let n = self.versions.add(rel, staged, Some(&c.id), now(), note, None, etag)?;
         if release && self.versions.reservation(rel).is_some_and(|r| r.by == c.id) {
             self.versions.set_reservation(rel, None)?;
             self.act(&c.id, "release", rel, None, Value::Null, Vec::new());
@@ -679,10 +689,7 @@ impl Teams {
     pub(super) fn version_promote(&self, env: &Env, c: &Caller, args: &Value) -> Result<Value, HttpError> {
         let rel = self.seen_file(env, c, need(args, "path")?)?;
         let n = args.get("version").and_then(Value::as_u64).ok_or_else(|| super::bad("`version` is a version number"))?;
-        let note = args.get("note").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        if note.chars().count() > MAX_NOTE || note.chars().any(char::is_control) {
-            return Err(super::bad(format!("a note is at most {MAX_NOTE} characters, without control characters")));
-        }
+        let note = check_note(args.get("note").and_then(Value::as_str).unwrap_or(""))?;
         {
             let d = self.dir.lock().map_err(|_| broken())?;
             if !self.may_item(&d, c, &rel, ItemAction::RestoreVersion, now()) {

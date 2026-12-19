@@ -17,15 +17,44 @@ pub struct HttpError {
     pub message: String,
     /// A word a client acts on (`pending`, `disabled`, `origin`…), sent as `code`.
     pub code: Option<&'static str>,
+    /// What a client needs to act on it (who holds a reservation, the file's ETag now…), sent as `details`.
+    pub details: Option<serde_json::Value>,
 }
 
 impl HttpError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        HttpError { status, message: message.into(), code: None }
+        HttpError { status, message: message.into(), code: None, details: None }
     }
     pub fn with_code(mut self, code: &'static str) -> Self {
         self.code = Some(code);
         self
+    }
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+}
+
+/// The `code` an error without one of its own gets, so every error a client sees carries one
+/// (docs/writing-a-plugin.md, "Errors").
+pub fn default_code(status: u16) -> &'static str {
+    match status {
+        400 => "bad_request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        408 => "timeout",
+        409 => "conflict",
+        411 => "length_required",
+        412 => "stale",
+        413 | 431 => "too_large",
+        415 => "unsupported_media_type",
+        423 => "reserved",
+        429 => "rate_limited",
+        503 => "unavailable",
+        505 => "http_version",
+        _ => "internal",
     }
 }
 
@@ -227,17 +256,10 @@ impl Response {
         Response { status, headers: Vec::new(), body: Body::Bytes(Vec::new()) }
     }
     pub fn error(e: &HttpError) -> Self {
-        let code = e.code.or(match e.status {
-            400 => Some("bad_request"),
-            403 => Some("forbidden"),
-            409 => Some("conflict"),
-            412 => Some("stale"),
-            _ => None,
-        });
-        let body = match code {
-            Some(c) => serde_json::json!({"error": e.message, "code": c}),
-            None => serde_json::json!({"error": e.message}),
-        };
+        let mut body = serde_json::json!({"error": e.message, "code": e.code.unwrap_or(default_code(e.status))});
+        if let Some(d) = &e.details {
+            body["details"] = d.clone();
+        }
         let mut r = Response::json(e.status, &body);
         if e.status == 401 {
             r = r.with("WWW-Authenticate", "Bearer");
@@ -292,11 +314,15 @@ fn reason(status: u16) -> &'static str {
         409 => "Conflict",
         411 => "Length Required",
         412 => "Precondition Failed",
+        423 => "Locked",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         505 => "HTTP Version Not Supported",
         _ => "",
     }

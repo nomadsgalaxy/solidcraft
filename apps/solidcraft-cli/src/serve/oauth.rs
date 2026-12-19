@@ -5,6 +5,11 @@
 //! The app trades the code for a device token at `/oauth/token`, proving with PKCE (RFC 7636,
 //! S256 only) that it started the request. There's no client secret. Codes and pending approvals
 //! live in memory only; devices are kept with the personal tokens (`auth::Tokens`).
+//!
+//! Outside apps (plugins, docs/writing-a-plugin.md) sign in the same way with their own app id
+//! and the scopes they need, or, when they can't open a browser, with the device authorization
+//! grant (RFC 8628): the person types a short code at `/oauth/device`. Scopes only ever take away
+//! from what the person may do; the permissions resolver still decides every call.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,10 +20,19 @@ use sha2::{Digest, Sha256};
 use super::auth::{Identity, digest, same};
 use super::http::{HttpError, Response, percent_decode};
 
-/// The one client: installed SolidCraft. Public, so it has no secret.
+/// Installed SolidCraft. Public, so it has no secret; outside apps are public clients too.
 pub const CLIENT_ID: &str = "solidcraft-native";
-/// The one scope.
-const SCOPE: &str = "files";
+/// The desktop app's scope from before scopes: everything its person may.
+const FILES_SCOPE: &str = "files";
+/// The scopes a token can carry, in the order they're listed.
+pub const SCOPES: &[&str] = &["read", "write", "reserve", "admin"];
+/// The device authorization grant (RFC 8628 §3.4).
+pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// How long a device code lasts, and how often its app may ask (seconds).
+const DEVICE_SECS: u64 = 600;
+const DEVICE_INTERVAL: u64 = 5;
+/// A user code's letters: no vowels, so a code never spells a word (RFC 8628 §6.1).
+const USER_CODE_LETTERS: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
 /// How long an approval page and a code last.
 const CODE_SECS: u64 = 120;
 /// Approvals and codes kept at once, server-wide and per person.
@@ -44,6 +58,56 @@ pub struct Ask {
     challenge: String,
     nonce: Option<String>,
     pub device: String,
+    /// The app asking: [`CLIENT_ID`] or an outside app's id.
+    pub client: String,
+    /// The scopes it asked for (`None`: everything, the desktop app's `files`).
+    pub scopes: Option<Vec<String>>,
+}
+
+/// Whether `id` can be an outside app's id: 3 to 64 of `a-z 0-9 . _ -`, starting with a letter
+/// or digit (a reverse domain name such as `org.example.cad-sync` is the convention).
+pub fn client_ok(id: &str) -> bool {
+    (3..=64).contains(&id.len())
+        && id.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
+}
+
+/// The scopes `client` gets for `asked` (space-separated). `None`: everything its person may, which
+/// only the desktop app gets (asking nothing or `files`). An outside app asking nothing gets `read`.
+pub fn scopes_for(client: &str, asked: Option<&str>) -> Result<Option<Vec<String>>, String> {
+    let words: Vec<&str> = asked.unwrap_or("").split(' ').filter(|w| !w.is_empty()).collect();
+    if client == CLIENT_ID && words.iter().all(|w| *w == FILES_SCOPE) {
+        return Ok(None);
+    }
+    if words.is_empty() {
+        return Ok(Some(vec!["read".to_string()]));
+    }
+    // Writing, reserving and admin all read first.
+    let mut out = vec!["read"];
+    for w in words {
+        match w {
+            FILES_SCOPE => out.extend(["write", "reserve"]),
+            w if SCOPES.contains(&w) => out.push(w),
+            w => return Err(format!("`{}` isn't a scope; the scopes are {}", w.chars().take(32).collect::<String>(), SCOPES.join(", "))),
+        }
+    }
+    Ok(Some(SCOPES.iter().filter(|s| out.contains(s)).map(|s| s.to_string()).collect()))
+}
+
+/// The `scope` a token answer names.
+pub fn scope_text(scopes: Option<&[String]>) -> String {
+    scopes.map_or_else(|| FILES_SCOPE.to_string(), |s| s.join(" "))
+}
+
+/// What each scope lets an app do, in the person's words.
+fn scope_words(scope: &str) -> &'static str {
+    match scope {
+        "read" => "see your files, their versions and who has them open",
+        "write" => "save new versions, and move, delete and comment on files",
+        "reserve" => "reserve files and release them",
+        "admin" => "change users, teams and settings, as far as your own role allows",
+        _ => "",
+    }
 }
 
 /// Why an authorize request is refused.
@@ -61,6 +125,50 @@ struct Pending {
     groups: Vec<String>,
     ask: Ask,
     expires: u64,
+    /// A device-flow approval: its user code (the answer goes there, not to a redirect).
+    user_code: Option<String>,
+}
+
+/// A device authorization (RFC 8628) waiting for its person, or answered.
+struct DeviceAuth {
+    /// The device code's SHA-256.
+    code: [u8; 32],
+    /// Eight letters of [`USER_CODE_LETTERS`], without the dash.
+    user_code: String,
+    client: String,
+    scopes: Option<Vec<String>>,
+    device: String,
+    expires: u64,
+    /// When the app may ask next, and how long it waits between asks.
+    next_poll: u64,
+    interval: u64,
+    state: DeviceState,
+}
+
+enum DeviceState {
+    Waiting,
+    Approved { user: String, groups: Vec<String> },
+    Denied,
+    /// Its tokens were handed out.
+    Done,
+}
+
+/// Where an approval's answer goes.
+#[derive(Debug, PartialEq)]
+pub enum Decided {
+    /// Back to the app's loopback listener.
+    Redirect(String),
+    /// A device-flow approval: the page says so, allowed or not.
+    Device(bool),
+}
+
+/// A device authorization the person approved, handed to the app once.
+pub struct DeviceGrant {
+    pub user: String,
+    pub groups: Vec<String>,
+    pub device: String,
+    pub client: String,
+    pub scopes: Option<Vec<String>>,
 }
 
 struct Code {
@@ -81,6 +189,7 @@ pub struct OAuth {
     pending: Mutex<Vec<Pending>>,
     codes: Mutex<Vec<Code>>,
     refusals: Mutex<HashMap<String, (u64, u32)>>,
+    devices: Mutex<Vec<DeviceAuth>>,
 }
 
 /// An OAuth error answer (RFC 6749 §5.2).
@@ -176,10 +285,10 @@ pub fn form(body: &[u8]) -> Option<Vec<(String, String)>> {
 /// The `/oauth/authorize` query, checked (docs/teams-api.md, "1. `GET /oauth/authorize`").
 pub fn ask(q: &[(String, String)]) -> Result<Ask, AskError> {
     let page = |m: String| AskError::Page(m);
-    match single(q, "client_id").map_err(page)? {
-        Some(CLIENT_ID) => {}
-        _ => return Err(page(format!("this server knows only the client `{CLIENT_ID}`"))),
-    }
+    let client = match single(q, "client_id").map_err(page)? {
+        Some(c) if c == CLIENT_ID || client_ok(c) => c.to_string(),
+        _ => return Err(page("`client_id` is the app's id: 3 to 64 of a-z, 0-9, dot, dash and underscore".into())),
+    };
     let redirect = single(q, "redirect_uri").map_err(page)?.unwrap_or("");
     if !loopback_redirect(redirect) {
         return Err(page("the app's address must be http://127.0.0.1:<port>/<path> or http://[::1]:<port>/<path>".into()));
@@ -204,24 +313,34 @@ pub fn ask(q: &[(String, String)]) -> Result<Ask, AskError> {
     if nonce.is_some_and(|n| !visible_ascii(n, 1, 256)) {
         return Err(back("invalid_request", "`nonce` is up to 256 visible ASCII characters".into()));
     }
-    if get("scope")?.is_some_and(|s| s.split(' ').any(|s| s != SCOPE)) {
-        return Err(back("invalid_scope", format!("the only scope is `{SCOPE}`")));
-    }
-    let device = get("device_name")?.map(str::trim).unwrap_or(DEFAULT_DEVICE);
-    if device.is_empty() || device.chars().count() > 64 || device.chars().any(char::is_control) {
-        return Err(back("invalid_request", "`device_name` is 1 to 64 characters".into()));
-    }
+    let scopes = scopes_for(&client, get("scope")?).map_err(|m| back("invalid_scope", m))?;
+    let device = device_name(get("device_name")?, &client).map_err(|m| back("invalid_request", m))?;
     Ok(Ask {
         redirect: redirect.to_string(),
         state: state.to_string(),
         challenge: challenge.to_string(),
         nonce: nonce.map(str::to_string),
-        device: device.to_string(),
+        device,
+        client,
+        scopes,
     })
 }
 
+/// The device's name as asked, or a default naming the app.
+fn device_name(asked: Option<&str>, client: &str) -> Result<String, String> {
+    let device = match asked.map(str::trim) {
+        Some(d) => d.to_string(),
+        None if client == CLIENT_ID => DEFAULT_DEVICE.to_string(),
+        None => client.to_string(),
+    };
+    if device.is_empty() || device.chars().count() > 64 || device.chars().any(char::is_control) {
+        return Err("`device_name` is 1 to 64 characters".into());
+    }
+    Ok(device)
+}
+
 /// Text made safe inside HTML.
-fn esc(s: &str) -> String {
+pub fn esc(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '&' => "&amp;".to_string(),
@@ -269,13 +388,36 @@ pub fn see_other(to: &str) -> Response {
     Response::empty(303).with("Location", to).with("Cache-Control", "no-store").with("Referrer-Policy", "no-referrer")
 }
 
+/// A user code as typed: letters only, upper case.
+fn normal_user_code(typed: &str) -> String {
+    typed.chars().filter(char::is_ascii_alphabetic).take(16).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// A user code as shown: `BCDF-GHJK`.
+fn show_user_code(letters: &str) -> String {
+    let (a, b) = letters.split_at(letters.len().min(4));
+    format!("{a}-{b}")
+}
+
+/// The page where a person types a device's user code (`GET /oauth/device`), with `note` above it.
+pub fn device_entry_page(status: u16, note: &str) -> Response {
+    let body = format!(
+        "{note}<p>Type the code the app is showing you.</p>\
+         <form method=\"get\" action=\"/oauth/device\"><label>Code <input name=\"user_code\" autocomplete=\"off\" \
+         autocapitalize=\"characters\" spellcheck=\"false\" maxlength=\"16\" required autofocus></label> \
+         <button type=\"submit\">Continue</button></form>"
+    );
+    page(status, "Sign in an app", &body)
+}
+
 fn port_of(redirect: &str) -> &str {
     redirect.split(']').next_back().and_then(|r| r.rsplit_once(':')).map_or("", |(_, p)| p.split('/').next().unwrap_or(""))
 }
 
 impl OAuth {
-    /// Note `ask` for `who` and answer the page that asks them to approve it.
-    pub fn approval_page(&self, who: &Identity, name: Option<&str>, ask: Ask) -> Result<Response, HttpError> {
+    /// Note `ask` for `who` and answer the page that asks them to approve it. `app_name` is the
+    /// name an admin gave the app (`None`: they haven't reviewed it).
+    pub fn approval_page(&self, who: &Identity, name: Option<&str>, ask: Ask, app_name: Option<&str>) -> Result<Response, HttpError> {
         if !loopback_redirect(&ask.redirect) {
             return Err(HttpError::new(400, "the app's address must be a loopback redirect"));
         }
@@ -287,6 +429,47 @@ impl OAuth {
             .ok_or_else(|| HttpError::new(400, "the app's address must be a loopback redirect"))?;
         // Chromium checks the form's redirect too. Allow only this validated listener's origin.
         let form_action = format!("'self' http://{authority}");
+        let from = format!("It answered from this computer, port {}. Allow it only if you just started signing in from it.", esc(port_of(&ask.redirect)));
+        self.consent(who, name, ask, app_name, None, &from, &form_action)
+    }
+
+    /// The approval page for a device authorization whose user code `user_code` the person typed.
+    pub fn device_approval_page(&self, who: &Identity, name: Option<&str>, user_code: &str, app_name: &dyn Fn(&str) -> Option<String>) -> Result<Response, HttpError> {
+        let t = now();
+        let wanted = normal_user_code(user_code);
+        let ask = {
+            let mut devices = self.devices.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
+            devices.retain(|d| d.expires + DEVICE_SECS > t);
+            let d = devices
+                .iter()
+                .find(|d| d.expires > t && matches!(d.state, DeviceState::Waiting) && same(&digest(&d.user_code), &digest(&wanted)))
+                .ok_or_else(|| HttpError::new(400, "that code isn't right, or it expired; check it on the other device").with_code("bad_code"))?;
+            Ask {
+                redirect: String::new(),
+                state: String::new(),
+                challenge: String::new(),
+                nonce: None,
+                device: d.device.clone(),
+                client: d.client.clone(),
+                scopes: d.scopes.clone(),
+            }
+        };
+        let app = app_name(&ask.client);
+        let from = format!("It's signing in on another device that showed the code <strong>{}</strong>. Allow it only if you see that code there.", esc(&show_user_code(&wanted)));
+        self.consent(who, name, ask, app.as_deref(), Some(wanted), &from, "'self'")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consent(
+        &self,
+        who: &Identity,
+        name: Option<&str>,
+        ask: Ask,
+        app_name: Option<&str>,
+        user_code: Option<String>,
+        from: &str,
+        form_action: &str,
+    ) -> Result<Response, HttpError> {
         let id = solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers"))?;
         let t = now();
         let mut pending = self.pending.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
@@ -298,25 +481,36 @@ impl OAuth {
             Some(n) => format!("{} ({})", esc(n), esc(&who.id)),
             None => esc(&who.id),
         };
+        let (app, what, reviewed) = if ask.client == CLIENT_ID {
+            ("SolidCraft".to_string(), "your files, teams and comments, as you".to_string(), String::new())
+        } else {
+            let app = match app_name {
+                Some(n) => format!("{} (<code>{}</code>)", esc(n), esc(&ask.client)),
+                None => format!("The app <code>{}</code>", esc(&ask.client)),
+            };
+            let can: Vec<String> = ask.scopes.iter().flatten().map(|s| format!("<li>{}</li>", scope_words(s))).collect();
+            let what = format!("to do this as you, and only what you may do yourself:</p><ul>{}</ul><p>", can.join(""));
+            let reviewed = if app_name.is_none() { "<p>Your server's admins haven't reviewed this app.</p>" } else { "" };
+            (app, what, reviewed.to_string())
+        };
         let body = format!(
-            "<p>SolidCraft on <strong>{device}</strong> wants to use your account <strong>{account}</strong> on this server: \
-             your files, teams and comments, as you.</p>\
-             <p>It answered from this computer, port {port}. Allow it only if you just started signing in from SolidCraft.</p>\
+            "<p>{app} on <strong>{device}</strong> wants to use your account <strong>{account}</strong> on this server: {what}</p>\
+             {reviewed}<p>{from}</p>\
              <form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"request\" value=\"{id}\">\
              <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>\
              <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form>\
-             <p>You can sign this device out later under your tokens.</p>",
+             <p>You can sign this device out later under Tokens and devices.</p>",
             device = esc(&ask.device),
-            port = esc(port_of(&ask.redirect)),
         );
-        pending.push(Pending { id, user: who.id.clone(), groups: who.groups.clone(), ask, expires: t + CODE_SECS });
-        Ok(page_with_form_action(200, "Sign in SolidCraft", &body, &form_action))
+        pending.push(Pending { id, user: who.id.clone(), groups: who.groups.clone(), ask, expires: t + CODE_SECS, user_code });
+        Ok(page_with_form_action(200, "Sign in an app", &body, form_action))
     }
 
-    /// The approval page's answer: where the browser goes back to the app.
-    pub fn decide(&self, who: &Identity, request: &str, allow: bool) -> Result<String, HttpError> {
+    /// The approval page's answer: where the browser goes back to the app, or, for a device
+    /// authorization, that it was answered.
+    pub fn decide(&self, who: &Identity, request: &str, allow: bool) -> Result<Decided, HttpError> {
         let t = now();
-        let gone = || HttpError::new(400, "this sign-in expired or was already answered; start again from SolidCraft").with_code("bad_request");
+        let gone = || HttpError::new(400, "this sign-in expired or was already answered; start again from the app").with_code("bad_request");
         let p = {
             let mut pending = self.pending.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
             pending.retain(|p| p.expires > t);
@@ -324,8 +518,14 @@ impl OAuth {
             let i = pending.iter().position(|p| same(&digest(&p.id), &digest(request)) && p.user == who.id).ok_or_else(gone)?;
             pending.remove(i)
         };
+        if let Some(code) = &p.user_code {
+            let mut devices = self.devices.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
+            let d = devices.iter_mut().find(|d| d.expires > t && matches!(d.state, DeviceState::Waiting) && d.user_code == *code).ok_or_else(gone)?;
+            d.state = if allow { DeviceState::Approved { user: p.user, groups: p.groups } } else { DeviceState::Denied };
+            return Ok(Decided::Device(allow));
+        }
         if !allow {
-            return Ok(back_to_app(&p.ask.redirect, &[("error", "access_denied"), ("state", &p.ask.state)]));
+            return Ok(Decided::Redirect(back_to_app(&p.ask.redirect, &[("error", "access_denied"), ("state", &p.ask.state)])));
         }
         let code = solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers"))?;
         let mut codes = self.codes.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
@@ -335,7 +535,76 @@ impl OAuth {
         }
         let to = back_to_app(&p.ask.redirect, &[("code", &code), ("state", &p.ask.state)]);
         codes.push(Code { digest: digest(&code), user: p.user, groups: p.groups, ask: p.ask, expires: t + CODE_SECS, used: None, replayed: false });
-        Ok(to)
+        Ok(Decided::Redirect(to))
+    }
+
+    /// `POST /oauth/device_authorization`: a new device authorization for `client` with `scopes`.
+    /// Answers the device code (for the app) and the user code (for the person).
+    pub fn start_device(&self, client: &str, scopes: Option<Vec<String>>, device: String) -> Result<(String, String), HttpError> {
+        let random = || solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers"));
+        let device_code = random()?;
+        // shortcut: a byte modulo 20 favours the first 16 letters a little; fine for a code that lasts ten minutes.
+        let letters: String = random()?
+            .as_bytes()
+            .chunks(2)
+            .filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())
+            .filter_map(|b| USER_CODE_LETTERS.get(usize::from(b) % USER_CODE_LETTERS.len()).map(|&c| char::from(c)))
+            .take(8)
+            .collect();
+        let t = now();
+        let mut devices = self.devices.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
+        devices.retain(|d| d.expires + DEVICE_SECS > t);
+        if devices.len() >= MAX_PENDING {
+            return Err(HttpError::new(429, "too many sign-ins at once; try again in a few minutes").with_code("rate_limited"));
+        }
+        // Two waiting codes alike would let one person's approval reach the other's app.
+        if devices.iter().any(|d| d.user_code == letters && d.expires > t) {
+            return Err(HttpError::new(503, "try again").with_code("unavailable"));
+        }
+        devices.push(DeviceAuth {
+            code: digest(&device_code),
+            user_code: letters.clone(),
+            client: client.to_string(),
+            scopes,
+            device,
+            expires: t + DEVICE_SECS,
+            next_poll: t,
+            interval: DEVICE_INTERVAL,
+            state: DeviceState::Waiting,
+        });
+        Ok((device_code, show_user_code(&letters)))
+    }
+
+    /// The app's poll with its device code: the approval once, or the RFC 8628 §3.5 error word.
+    pub fn poll_device(&self, device_code: &str, client: &str) -> Result<DeviceGrant, &'static str> {
+        let t = now();
+        let mut devices = self.devices.lock().map_err(|_| "invalid_grant")?;
+        let given = digest(device_code);
+        let i = devices.iter().position(|d| same(&d.code, &given)).ok_or("invalid_grant")?;
+        let d = devices.get_mut(i).ok_or("invalid_grant")?;
+        if d.client != client {
+            return Err("invalid_client");
+        }
+        if t >= d.expires {
+            return Err("expired_token");
+        }
+        if t < d.next_poll {
+            d.interval += 5;
+            d.next_poll = t + d.interval;
+            return Err("slow_down");
+        }
+        d.next_poll = t + d.interval;
+        match std::mem::replace(&mut d.state, DeviceState::Done) {
+            DeviceState::Waiting => {
+                d.state = DeviceState::Waiting;
+                Err("authorization_pending")
+            }
+            DeviceState::Denied => Err("access_denied"),
+            DeviceState::Done => Err("invalid_grant"),
+            DeviceState::Approved { user, groups } => {
+                Ok(DeviceGrant { user, groups, device: d.device.clone(), client: d.client.clone(), scopes: d.scopes.clone() })
+            }
+        }
     }
 
     /// Whether `client` has had too many refusals lately.
@@ -364,7 +633,7 @@ impl OAuth {
     pub fn redeem(&self, form: &[(String, String)]) -> Result<Redeemed, Redeem> {
         let get = |n: &str| single(form, n).map_err(|_| Redeem::Request).map(|v| v.unwrap_or(""));
         let (code, redirect, client, verifier) = (get("code")?, get("redirect_uri")?, get("client_id")?, get("code_verifier")?);
-        if client != CLIENT_ID {
+        if client != CLIENT_ID && !client_ok(client) {
             return Err(Redeem::Client);
         }
         if code.is_empty() || redirect.is_empty() || !verifier_shaped(verifier) {
@@ -375,6 +644,10 @@ impl OAuth {
         codes.retain(|c| c.expires > t);
         let given = digest(code);
         let c = codes.iter_mut().find(|c| same(&c.digest, &given)).ok_or(Redeem::Grant)?;
+        // A code is the app's that asked for it.
+        if c.ask.client != client {
+            return Err(Redeem::Grant);
+        }
         if let Some(device) = &c.used {
             // Its device may not be made yet: then `made` revokes it as it's made.
             c.replayed = true;
@@ -385,7 +658,15 @@ impl OAuth {
             return Err(Redeem::Grant);
         }
         c.used = Some(String::new());
-        Ok(Redeemed { user: c.user.clone(), groups: c.groups.clone(), device: c.ask.device.clone(), nonce: c.ask.nonce.clone(), code: given })
+        Ok(Redeemed {
+            user: c.user.clone(),
+            groups: c.groups.clone(),
+            device: c.ask.device.clone(),
+            nonce: c.ask.nonce.clone(),
+            client: c.ask.client.clone(),
+            scopes: c.ask.scopes.clone(),
+            code: given,
+        })
     }
 
     /// Note which device code `code` made, so a later replay can revoke it. `false`: the code
@@ -408,6 +689,8 @@ pub struct Redeemed {
     pub groups: Vec<String>,
     pub device: String,
     pub nonce: Option<String>,
+    pub client: String,
+    pub scopes: Option<Vec<String>>,
     code: [u8; 32],
 }
 
@@ -434,24 +717,25 @@ pub fn metadata(issuer: &str) -> Value {
         "authorization_endpoint": format!("{issuer}/oauth/authorize"),
         "token_endpoint": format!("{issuer}/oauth/token"),
         "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "device_authorization_endpoint": format!("{issuer}/oauth/device_authorization"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": [SCOPE],
+        "scopes_supported": ["read", "write", "reserve", "admin", FILES_SCOPE],
         "client_id": CLIENT_ID,
     })
 }
 
 /// The tokens answer.
-pub fn issued(access: &str, refresh: &str, device: &str, user: &str, nonce: Option<&str>) -> Value {
+pub fn issued(access: &str, refresh: &str, device: &str, user: &str, nonce: Option<&str>, scopes: Option<&[String]>) -> Value {
     let mut v = json!({
         "access_token": access,
         "token_type": "Bearer",
         "expires_in": super::auth::ACCESS_SECS,
         "refresh_token": refresh,
-        "scope": SCOPE,
+        "scope": scope_text(scopes),
         "device_id": device,
         "user": user,
     });
@@ -511,7 +795,7 @@ mod tests {
                 ("code_challenge_method", "S256"),
             ]))
             .unwrap();
-            let response = OAuth::default().approval_page(&who, None, request).unwrap();
+            let response = OAuth::default().approval_page(&who, None, request, None).unwrap();
             let policies: Vec<_> =
                 response.headers.iter().filter(|(name, _)| *name == "Content-Security-Policy").map(|(_, value)| value.as_str()).collect();
             assert_eq!(policies, vec![format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {origin}; frame-ancestors 'none'")]);
@@ -567,12 +851,14 @@ mod tests {
             challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             nonce: None,
             device: "laptop".into(),
+            client: CLIENT_ID.into(),
+            scopes: None,
         };
-        o.approval_page(&who, None, a).unwrap();
+        o.approval_page(&who, None, a, None).unwrap();
         let id = o.pending.lock().unwrap()[0].id.clone();
         let bob = Identity { id: "bob".into(), ..who.clone() };
         assert!(o.decide(&bob, &id, true).is_err(), "someone else can't answer it");
-        let to = o.decide(&who, &id, true).unwrap();
+        let Decided::Redirect(to) = o.decide(&who, &id, true).unwrap() else { panic!("a redirect") };
         assert!(o.decide(&who, &id, true).is_err(), "answered once");
         let code = to.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
         let form = |redirect: &str, verifier: &str| {
@@ -597,7 +883,7 @@ mod tests {
     fn a_replay_while_the_device_is_being_made_revokes_it() {
         let o = OAuth::default();
         let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string();
-        let ask = Ask { redirect: "http://127.0.0.1:5000/cb".into(), state: "0123456789abcdef".into(), challenge, nonce: None, device: "d".into() };
+        let ask = Ask { redirect: "http://127.0.0.1:5000/cb".into(), state: "0123456789abcdef".into(), challenge, nonce: None, device: "d".into(), client: CLIENT_ID.into(), scopes: None };
         let code = "c0de";
         o.codes.lock().unwrap().push(Code {
             digest: digest(code),
@@ -617,6 +903,76 @@ mod tests {
         let first = o.redeem(&form).unwrap();
         assert_eq!(o.redeem(&form).err(), Some(Redeem::Replayed("ann".into(), String::new())));
         assert!(!o.made(first.code(), "dev1"), "the first exchange's device must be revoked");
+    }
+
+    #[test]
+    fn scopes_only_take_away_and_the_desktop_keeps_everything() {
+        assert_eq!(scopes_for(CLIENT_ID, None), Ok(None));
+        assert_eq!(scopes_for(CLIENT_ID, Some("files")), Ok(None));
+        let v = |s: &[&str]| Ok(Some(s.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
+        assert_eq!(scopes_for("org.example.cad-sync", None), v(&["read"]));
+        assert_eq!(scopes_for("org.example.cad-sync", Some("reserve write")), v(&["read", "write", "reserve"]));
+        assert_eq!(scopes_for("org.example.cad-sync", Some("files admin")), v(&["read", "write", "reserve", "admin"]));
+        assert!(scopes_for("org.example.cad-sync", Some("read everything")).is_err());
+        for good in ["org.example.cad-sync", "abc", "a_b.c-d"] {
+            assert!(client_ok(good), "{good}");
+        }
+        for bad in ["ab", "Org.example", "-abc", "a b", "a/b", &"a".repeat(65)] {
+            assert!(!client_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_device_code_works_once_after_its_person_approves() {
+        let o = OAuth::default();
+        let who = Identity { id: "ann".into(), email: None, source: super::super::auth::Source::Proxy, groups: vec![] };
+        let app = "org.example.cad-sync";
+        let (device_code, user_code) = o.start_device(app, Some(vec!["read".into()]), "shop pc".into()).unwrap();
+        assert_eq!(user_code.len(), 9);
+        assert!(user_code.chars().all(|c| c == '-' || USER_CODE_LETTERS.contains(&(c as u8))));
+        assert_eq!(o.poll_device(&device_code, app).err(), Some("authorization_pending"));
+        assert_eq!(o.poll_device(&device_code, app).err(), Some("slow_down"), "asked again at once");
+        assert_eq!(o.poll_device(&device_code, "org.example.other").err(), Some("invalid_client"));
+        assert!(o.device_approval_page(&who, None, "BBBB-BBBB", &|_| None).is_err() || user_code == "BBBB-BBBB");
+        // Typed in lower case and without the dash, it's still the code.
+        o.device_approval_page(&who, None, &user_code.replace('-', "").to_lowercase(), &|_| None).unwrap();
+        let id = o.pending.lock().unwrap()[0].id.clone();
+        assert_eq!(o.decide(&who, &id, true).unwrap(), Decided::Device(true));
+        o.devices.lock().unwrap()[0].next_poll = 0;
+        let g = o.poll_device(&device_code, app).unwrap();
+        assert_eq!((g.user.as_str(), g.client.as_str(), g.scopes), ("ann", app, Some(vec!["read".to_string()])));
+        o.devices.lock().unwrap()[0].next_poll = 0;
+        assert_eq!(o.poll_device(&device_code, app).err(), Some("invalid_grant"), "handed out once");
+    }
+
+    #[test]
+    fn a_code_belongs_to_the_app_that_asked() {
+        let o = OAuth::default();
+        let who = Identity { id: "ann".into(), email: None, source: super::super::auth::Source::Proxy, groups: vec![] };
+        let a = Ask {
+            redirect: "http://127.0.0.1:5000/cb".into(),
+            state: "0123456789abcdef".into(),
+            challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+            nonce: None,
+            device: "laptop".into(),
+            client: "org.example.cad-sync".into(),
+            scopes: Some(vec!["read".into()]),
+        };
+        o.approval_page(&who, None, a, None).unwrap();
+        let id = o.pending.lock().unwrap()[0].id.clone();
+        let Decided::Redirect(to) = o.decide(&who, &id, true).unwrap() else { panic!("a redirect") };
+        let code = to.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        let form = |client: &str| {
+            q(&[
+                ("code", &code),
+                ("redirect_uri", "http://127.0.0.1:5000/cb"),
+                ("client_id", client),
+                ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            ])
+        };
+        assert_eq!(o.redeem(&form(CLIENT_ID)).err(), Some(Redeem::Grant));
+        let r = o.redeem(&form("org.example.cad-sync")).unwrap();
+        assert_eq!(r.scopes, Some(vec!["read".to_string()]));
     }
 
     #[test]

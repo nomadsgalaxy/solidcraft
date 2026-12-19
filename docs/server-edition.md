@@ -219,6 +219,11 @@ a client sends. Grants are read at start, so restart `serve` after changing them
 
 ## HTTP API
 
+Outside apps, such as an add-in for another CAD program, use this same API and sign in the way the
+desktop app does, with their own app id and only the scopes they need.
+[Writing a plugin](writing-a-plugin.md) walks through it, and every server shows that guide at
+`/api/docs`.
+
 All under `/api/v1/`, JSON unless the call moves a file's bytes. Paths are relative to the
 folder, `/`-separated, percent-encoded in the URL. Hidden files and folders (`.git`, `.env`, any
 name starting with a dot) are never listed, read or written; links are not listed.

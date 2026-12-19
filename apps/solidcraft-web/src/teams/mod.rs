@@ -210,6 +210,8 @@ fn select(name: &str, label: &str, value: &str, choices: &[&str]) -> String {
                     policy_label(c)
                 } else if name == "can" {
                     permission_label(c)
+                } else if name == "apps.policy" {
+                    if *c == "listed" { solidcraft_ui_egui::tr!("teams.outside_apps_listed_only") } else { solidcraft_ui_egui::tr!("teams.outside_apps_any") }
                 } else {
                     role_label(c)
                 })
@@ -687,7 +689,10 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                 &[
                     solidcraft_ui_egui::tr!("teams.name"),
                     solidcraft_ui_egui::tr!("teams.kind"),
+                    solidcraft_ui_egui::tr!("teams.token_app"),
+                    solidcraft_ui_egui::tr!("teams.token_can"),
                     solidcraft_ui_egui::tr!("teams.created"),
+                    solidcraft_ui_egui::tr!("teams.token_last_used"),
                     solidcraft_ui_egui::tr!("teams.expires"),
                     solidcraft_ui_egui::tr!("teams.actions"),
                 ],
@@ -702,7 +707,10 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                             } else {
                                 solidcraft_ui_egui::tr!("teams.token_kind_pat")
                             }),
+                            token_app(t),
+                            escape(&token_can(t)),
                             escape(&when(&t["created"])),
+                            escape(&when(&t["last_used"])),
                             escape(&when(&t["expires"])),
                             action(
                                 solidcraft_ui_egui::tr!("teams.revoke"),
@@ -832,6 +840,7 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                 out += &details(data);
             }
             out += &version_settings(data, admin);
+            out += &app_settings(data, admin);
         }
         "admin/grants" => {
             out += &heading(
@@ -1648,6 +1657,46 @@ fn audit_table(data: &Value) -> String {
 /// Field kinds come from our forms, not from names supplied by the server.
 /// The admin settings page's Versions form: retention and the compare time limit
 /// (`[settings.versions]` in the server's `directory.toml`).
+/// The app a token was made for: the desktop app by name, an outside app by its id.
+fn token_app(t: &Value) -> String {
+    match t["app"].as_str() {
+        Some("solidcraft-native") => escape(solidcraft_ui_egui::tr!("teams.token_app_desktop")),
+        Some(app) => format!("<code>{}</code>", escape(app)),
+        None => escape(solidcraft_ui_egui::tr!("teams.none")),
+    }
+}
+
+/// What a token may do: its scopes, or everything its person may.
+fn token_can(t: &Value) -> String {
+    match t["scopes"].as_array() {
+        Some(scopes) => list_text(&Value::Array(scopes.clone())),
+        None => solidcraft_ui_egui::tr!("teams.token_can_everything").into(),
+    }
+}
+
+/// `apps`: which outside apps (plugins) may sign in.
+fn app_settings(data: &Value, admin: bool) -> String {
+    if !admin {
+        return String::new();
+    }
+    let apps = &data["apps"];
+    let note = format!("<p class=\"note\">{}</p>", escape(solidcraft_ui_egui::tr!("teams.outside_apps_help")));
+    let listed = serde_json::to_string_pretty(apps.get("listed").unwrap_or(&json!([]))).unwrap_or_else(|_| "[]".into());
+    let policy = apps["policy"].as_str().unwrap_or("any");
+    let fields = note
+        + select("apps.policy", solidcraft_ui_egui::tr!("teams.outside_apps_policy"), policy, &["any", "listed"]).as_str()
+        + field("apps.listed", solidcraft_ui_egui::tr!("teams.outside_apps_listed"), &listed, "json").as_str()
+        + field("apps.blocked", solidcraft_ui_egui::tr!("teams.outside_apps_blocked"), &list_text(&apps["blocked"]), "list").as_str();
+    form(
+        solidcraft_ui_egui::tr!("teams.outside_apps"),
+        "PATCH",
+        "/admin/settings",
+        &fields,
+        solidcraft_ui_egui::tr!("teams.save_outside_apps"),
+        &data["version"],
+    )
+}
+
 fn version_settings(data: &Value, admin: bool) -> String {
     let v = &data["versions"];
     let number = |k: &str| v[k].as_u64().map(|n| n.to_string()).unwrap_or_default();

@@ -325,6 +325,71 @@ pub struct Settings {
     /// The SHA-256 of the `access.toml` imported, to notice it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_access: Option<String>,
+    /// Which outside apps may sign in (docs/writing-a-plugin.md, "What admins control").
+    #[serde(default)]
+    pub apps: AppPolicy,
+}
+
+/// `apps`: outside apps (plugins) people may sign in. The desktop app is always allowed.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppPolicy {
+    /// `any` app a person approves themselves, or only the `listed` ones.
+    #[serde(default)]
+    pub policy: AppMode,
+    /// Apps an admin has reviewed, with the name people see for them.
+    #[serde(default)]
+    pub listed: Vec<ListedApp>,
+    /// Apps that may not sign in; their tokens stop working.
+    #[serde(default)]
+    pub blocked: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    #[default]
+    Any,
+    Listed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ListedApp {
+    pub id: String,
+    pub name: String,
+}
+
+/// The most apps an admin may list or block.
+pub const MAX_APPS: usize = 200;
+
+impl AppPolicy {
+    /// Whether `client` may sign in and use its tokens.
+    pub fn allows(&self, client: &str) -> bool {
+        client == super::super::oauth::CLIENT_ID
+            || (!self.blocked.iter().any(|b| b == client) && (self.policy == AppMode::Any || self.listed.iter().any(|a| a.id == client)))
+    }
+
+    /// The name an admin gave `client`, if they listed it.
+    pub fn name(&self, client: &str) -> Option<String> {
+        self.listed.iter().find(|a| a.id == client).map(|a| a.name.clone())
+    }
+
+    /// Ids that are app ids, names of 1 to 64 characters, and no more than [`MAX_APPS`] of each.
+    pub fn check(&self) -> Result<(), String> {
+        if self.listed.len() > MAX_APPS || self.blocked.len() > MAX_APPS {
+            return Err(format!("list or block at most {MAX_APPS} apps"));
+        }
+        for id in self.listed.iter().map(|a| &a.id).chain(&self.blocked) {
+            if !super::super::oauth::client_ok(id) || id == super::super::oauth::CLIENT_ID {
+                return Err(format!("`{}` isn't an outside app's id", id.chars().take(64).collect::<String>()));
+            }
+        }
+        if self.listed.iter().any(|a| a.name.trim().is_empty() || a.name.chars().count() > 64 || a.name.chars().any(char::is_control)) {
+            return Err("an app's name is 1 to 64 characters".into());
+        }
+        Ok(())
+    }
 }
 
 fn thirty() -> u32 {
@@ -390,6 +455,7 @@ impl Default for Settings {
             trash_days: 30,
             versions: VersionSettings::default(),
             imported_access: None,
+            apps: AppPolicy::default(),
         }
     }
 }

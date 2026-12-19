@@ -17,6 +17,7 @@ mod public;
 pub mod resolve;
 pub mod trash;
 mod versions;
+pub use versions::check_note;
 
 pub use collab::dead_end;
 
@@ -350,6 +351,20 @@ impl Teams {
 
     pub fn reach(&self, id: &str, groups: &[String]) -> Reach {
         self.dir.lock().map(|d| d.reach(id, groups, now())).unwrap_or_default()
+    }
+
+    /// Whether the outside app `client` may sign in and use its tokens, and the name an admin
+    /// gave it (docs/writing-a-plugin.md, "What admins control").
+    pub fn app(&self, client: &str) -> (bool, Option<String>) {
+        self.dir.lock().map(|d| (d.settings.apps.allows(client), d.settings.apps.name(client))).unwrap_or((false, None))
+    }
+
+    /// `apps.policy`: `any` or `listed`.
+    pub fn app_policy(&self) -> &'static str {
+        match self.dir.lock().map(|d| d.settings.apps.policy) {
+            Ok(directory::AppMode::Listed) | Err(_) => "listed",
+            Ok(directory::AppMode::Any) => "any",
+        }
     }
 
     /// The display name of `id`.
@@ -1776,6 +1791,11 @@ impl Teams {
                 let versions: directory::VersionSettings = parse(&merged, "versions")?;
                 versions.check().map_err(bad)?;
                 d.settings.versions = versions;
+            }
+            if let Some(v) = args.get("apps") {
+                let apps: directory::AppPolicy = parse(v, "apps")?;
+                apps.check().map_err(bad)?;
+                d.settings.apps = apps;
             }
             let mut l = line("settings.update", "settings");
             l.insert("before".into(), before);
