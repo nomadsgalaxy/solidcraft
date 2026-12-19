@@ -1208,8 +1208,8 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
                 },
                 Err(word @ ("authorization_pending" | "slow_down")) => {
                     // Waiting isn't a refusal: it doesn't count towards the address's limit.
-                    return oauth::error(400, word, if word == "slow_down" { "ask less often: wait 5 seconds more between asks" } else { "the person hasn't answered yet" })
-                        .with("X-SolidCraft-Waiting", "1");
+                    oauth::error(400, word, if word == "slow_down" { "ask less often: wait 5 seconds more between asks" } else { "the person hasn't answered yet" })
+                        .with("X-SolidCraft-Waiting", "1")
                 }
                 Err("access_denied") => oauth::error(400, "access_denied", "the person said no"),
                 Err("expired_token") => oauth::error(400, "expired_token", "the code expired; start again"),
