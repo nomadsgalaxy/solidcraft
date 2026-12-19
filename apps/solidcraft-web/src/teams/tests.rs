@@ -87,7 +87,14 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
             "approvals",
             json!([{"id":"s1","team":"fixtures","path":"teams/fixtures/Mounting plate.sc","to":"user:bob","can":"view","by":"carol","state":"pending","time":1796688000}]),
         ),
-        ("tokens", json!({"tokens":[{"id":"demo","name":"Workshop agent","created":1796688000,"expires":1804464000}]})),
+        (
+            "tokens",
+            json!({"tokens":[
+                {"id":"demo","kind":"pat","name":"Workshop agent","created":1796688000,"expires":1804464000,"last_used":1796690000,"app":null,"scopes":null},
+                {"id":"dev1","kind":"device","name":"Workshop PC","created":1796688000,"expires":1799280000,"last_used":1796691000,"app":"solidcraft-native","scopes":null},
+                {"id":"dev2","kind":"device","name":"Shop laptop","created":1796689000,"expires":1799281000,"last_used":1796692000,"app":"org.example.cad-sync","scopes":["read","write","reserve"]}
+            ]}),
+        ),
         ("trash", json!([{"id":"d1","path":"teams/fixtures/Old bracket.sc","by":"carol","time":1796688000}])),
         (
             "admin/users",
@@ -96,7 +103,7 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
         ("admin/user", json!({"id":"bob","name":"Bob","emails":["bob@example.org"],"state":"pending","roles":[],"version":7})),
         (
             "admin/settings",
-            json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"group_roles":{},"trash_days":30,"versions":{"keep":0,"days":0,"compare_seconds":60},"version":7}),
+            json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"group_roles":{},"trash_days":30,"versions":{"keep":0,"days":0,"compare_seconds":60},"apps":{"policy":"any","listed":[{"id":"org.example.cad-sync","name":"CAD sync"}],"blocked":[]},"version":7}),
         ),
         ("admin/grants", json!([{"path":"shared","who":"user:alice","can":"read"}])),
         ("admin/storage", json!({"teams":{"fixtures":24080},"users":{"alice":12300},"trash":4096})),
@@ -127,6 +134,10 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
         };
         let html = render(&page, &me(), &data, &team);
         assert!(html.contains("id=\"page-title\""), "{area}");
+        if area == "tokens" {
+            // An outside app's token says which app made it and what it may do.
+            assert!(html.contains("<code>org.example.cad-sync</code>") && html.contains("read, write, reserve"), "{html}");
+        }
         assert!(html.contains("Skip to content"), "{area}");
         if let Ok(dir) = std::env::var("SOLIDCRAFT_TEAMS_REVIEW_DIR") {
             let dir = std::path::Path::new(&dir);
