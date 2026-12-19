@@ -1,7 +1,9 @@
 # Hub sources: one Hub panel, several kinds of backend
 
 Status: partly built. Our server's versions, reservations and version compare are in (see
-[What's built](#whats-built-versions-reservations-compare)); Git and the other backends are still a plan.
+[What's built](#whats-built-versions-reservations-compare)). Git is being built behind the team
+server first ([Git behind the team server](#git-behind-the-team-server)); the desktop-only Git hub
+and the other backends are still a plan.
 
 The Hub panel (upstream issue #30104) is a full-height panel at the window's left for browsing the
 folders and designs a team shares. Its first real backend is our self-hosted SolidCraft server
@@ -17,9 +19,11 @@ The short version:
 - Every backend declares what it can do. The panel greys out the rest, the way it already handles
   what our server doesn't do yet.
 - After the panel, our server gets versions and file reservations first. Git comes after that.
-- One Git repository is one project. A version is a commit and Save is a local commit. Nothing is
-  pushed until the person presses Synchronize, the way code editing works. A conflict is a real
-  state with a chooser, never a silent overwrite.
+- One Git repository is one project. Nothing is pushed until the person presses Sync, the way code
+  editing works. A conflict is a real state with a chooser, never a silent overwrite.
+- For teams, Git sits **behind** the team server: Teams stays the file manager and the only place
+  permissions are set, and a linked project keeps its history in a repository on the team's Git host.
+  People who use Git directly (or a tool built on it) keep working on the same repository.
 - Designs stay ordinary `.solidcraft` files, and people can keep any other files next to them.
   Opening the clone in a file manager shows the same files the panel shows.
 - Two versions are compared in a side-by-side 3D viewer that highlights what moved by surface
@@ -309,6 +313,110 @@ Two lighter pieces sit next to versions and reservations. Both are built on the 
   project, or someone with only a share, is counted rather than named (and sees others only as a
   count too). Everything else is counted: "Used in 2 designs you can't see", "Opened by someone you
   can't see". Saying you have a file open needs View at the file, so a hidden file is still a 404.
+
+### Git behind the team server
+
+This is the first Git we're building, because it's what a team with its own Git host needs: the
+designs already live in repositories (one per project, organisations per department), people
+already use plain Git and small tools on top of it, and we want the Hub to be where people work
+without making them learn a second file manager. The desktop-only Git hub further down is still the
+plan for someone working alone with their own repositories; it comes later and reuses the same
+rules.
+
+**Teams stays the file manager.** People browse, open, save, reserve, version, compare and share in
+the Hub exactly as they do on an unlinked project. The resolver (permissions.md) stays the only
+permission path: whether you may see, save, reserve or sync a file is decided by Teams, never by
+the Git host. Git is where a linked project's history and storage live, and how the outside world
+sees it.
+
+#### What links to what
+
+| Teams | Git host |
+|---|---|
+| Server config | one or more Git hosts (Forgejo or Gitea), named in `serve --git FILE` by the operator. The file holds the base URL, the service account and the files its token and webhook secret are read from, never the secrets themselves. |
+| Team | may be linked to an organisation (`PUT /api/v1/teams/{team}/git`). That's a default for its projects' repositories and what import works from; it grants nothing. |
+| Project | may be linked to one repository (`PUT /api/v1/teams/{team}/projects/{project}/git`) on one branch, the repository's default unless set |
+| Project folder | the repository's working tree, on the server. The Git metadata lives in the server's state folder (`--state/git/`), so nothing extra appears in the project or in the repository. |
+| Server version | a commit, once synced. The version keeps its commit id. |
+| A commit from Git | a new server version of each file it changed, after a pull |
+
+Linking clones the repository into an empty project, or adopts an empty repository for a project
+that already has files (the first sync pushes them). A project with files can't be linked to a
+repository that also has files: there's no way to tell which side is right, so the answer says to
+import the repository as a new project instead.
+
+#### Sync is explicit
+
+Nothing is pushed when someone saves. Saves are server versions as today. **Sync** (on the project,
+for anyone who may save in it) does, in order:
+
+1. Fetch the branch.
+2. Bring in what changed on the Git side since the last sync, one server version per commit that
+   touched a file, by the commit's author (matched to a Teams user by email when there is one).
+3. Turn every server version saved since the last sync into a commit, oldest first, with the
+   person who saved it as the author and the person syncing as the committer. Files changed
+   without a version (a move, a delete) go in one last commit by the person syncing.
+4. Push, never forced. If someone pushed in the meantime, go back to 1 (three times at most).
+
+**Pull** is the first two steps only. It runs on demand, on a timer (`pull_minutes`, ten by default)
+and when the host's webhook says the branch moved, so changes made with plain Git or another tool
+show up in the Hub as new versions without anyone pressing anything.
+
+Pushes go out as the person syncing when the server has their own token for that host (their OAuth
+sign-in to the host will store it; until that lands they can paste one), and as the service account
+otherwise. Either way the commit's author is the person who saved.
+
+#### When both sides changed a file
+
+A `.solidcraft` file is binary, so the server never merges it. If a file changed on both sides
+since the last sync, the server keeps both and marks the file **Conflict**: the Hub shows both
+versions, the geometric compare works between them, and the person picks:
+
+- **Keep mine**: the server's file goes out at the next sync, on top of theirs. Theirs stays in Git's
+  history.
+- **Take theirs**: theirs becomes the newest server version. Mine stays in the server's history.
+- **Keep both**: theirs is saved next to mine as `<name> (conflict, <author>, <date>).<ext>`, and
+  both go out at the next sync.
+
+Until it's resolved, the file is left out of every sync in both directions.
+
+**Reservations stay a server thing.** A pull never overwrites a file someone holds: the incoming
+change is kept and shown on the file as waiting, the same chooser as a conflict. When the
+reservation is released and the file hasn't changed, the next pull takes theirs on its own.
+
+#### Rules for the repository
+
+The rules for touching someone's repository (below) all apply. On top of them, because other
+people and tools use these repositories directly:
+
+- No files the users didn't save, no renames, no layout changes, no rewritten history, no force
+  push. Commits change only the files people changed.
+- **LFS** when the repository's `.gitattributes` says so, through the server's `git lfs`. If a file
+  should be in LFS and the server has no `git lfs`, that file isn't synced and the reason is shown;
+  it's never committed as a plain blob.
+- Symbolic links and submodules are left alone and listed as skipped.
+- Tools that keep their own files next to designs (a preview picture per design, for instance) get
+  an adapter in the host's config (`previews`): the Hub shows that picture for a file with no preview
+  of its own, and a sync that sends a design refreshes its picture in the same commit, but only when
+  the tool already keeps one for that design.
+
+#### Importing a host
+
+An admin can bring a whole host in: **Import from Git** lists the host's organisations and their
+repositories as the teams and projects they'd become, marks which already exist or are linked, and
+creates only what the admin ticks. It's a preview first, and nothing is ever deleted on either
+side: an existing team is linked, not replaced, and a project that already has files is skipped.
+Members and roles aren't imported. Teams permissions are set in Teams.
+
+#### What's in the API
+
+`GET /api/v1/git/hosts`, `PUT|DELETE /api/v1/git/hosts/{host}/token`,
+`GET /api/v1/git/hosts/{host}/repos?team=&org=`, the two link calls above,
+`GET /api/v1/git/status/{project}?fetch=1`, `POST /api/v1/git/sync/{project}`,
+`POST /api/v1/git/pull/{project}`, `POST /api/v1/git/resolve/{file}`,
+`GET /api/v1/files/{file}?version=theirs`, `POST /api/v1/versions/{file}:compare` with
+`b: "theirs"`, `GET|POST /api/v1/admin/git/import` and `GET /api/v1/admin/git/import/{job}`, and
+the webhook at `POST /api/v1/git/hook/{host}`. They're in [teams-api.md](../teams-api.md).
 
 ### Git repository as a project
 
@@ -656,6 +764,7 @@ half-done shows up enabled.
 | 1 | **Server versions.** Keep every saved version; History and open-an-old-version in the panel. | 0 |
 | 2 | **Server reservations.** Reserve and Release, enforced when a save is published. | 1 |
 | 3 | **Version compare.** The side-by-side 3D viewer, first on the desktop, then in the browser. | 1 |
+| 4a | **Git behind the team server.** Link teams to organisations and projects to repositories, explicit Sync, pulls on a timer and by webhook, conflicts and held files with the chooser and compare, import a host. See [Git behind the team server](#git-behind-the-team-server). | 1, 2, 3, `git` on the server |
 | 4 | **Git, read-only, desktop.** Add an existing checkout. List the branch, show versions from `git log`, open an old version read-only, show sync state against the upstream. No network writes. | 0, `git` installed |
 | 5 | **Git, write, desktop.** Save is a local commit of that file; Synchronize is fetch, rebase, push; conflicts get the chooser and conflict copies. SSH and HTTPS through the person's own setup. Clone from a URL. | 4 |
 | 6 | **Hosted Git hubs.** GitHub and Gitea or Forgejo with a pasted token; a host account lists repositories as projects. | 5 |
