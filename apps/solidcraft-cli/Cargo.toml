@@ -78,6 +78,10 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+# `serve --git`: the Git host's API (organisations, repositories, pull requests, LFS locks); already
+# in the tree through the engine's update check.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # The Windows launcher (src/bundle_stub.rs) leaves Ctrl+C to the app through a safe API (already in
 # the tree through the app).

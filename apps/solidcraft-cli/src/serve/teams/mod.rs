@@ -10,6 +10,7 @@ pub mod audit;
 mod collab;
 pub mod comments;
 pub mod directory;
+pub mod git;
 mod library;
 pub mod links;
 mod presence;
@@ -81,6 +82,7 @@ pub struct Teams {
     recent: library::Recent,
     presence: presence::Presence,
     versions: versions::Versions,
+    git: git::Git,
 }
 
 fn bad(msg: impl Into<String>) -> HttpError {
@@ -210,6 +212,18 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("compare.cancel", Gate::Any, false),
     ("reservations.reserve", Gate::Path(Ability::FilesWrite), false),
     ("reservations.release", Gate::Any, false),
+    ("git.hosts", Gate::Any, false),
+    ("git.token.set", Gate::Any, false),
+    ("git.token.clear", Gate::Any, false),
+    ("git.repos", Gate::Team(Ability::ProjectsManage), false),
+    ("teams.git", Gate::Team(Ability::SettingsManage), true),
+    ("projects.git", Gate::Team(Ability::ProjectsManage), true),
+    ("git.status", Gate::Path(Ability::FilesView), false),
+    ("git.pull", Gate::Path(Ability::FilesView), false),
+    ("git.sync", Gate::Path(Ability::FilesWrite), false),
+    ("git.resolve", Gate::Path(Ability::FilesWrite), false),
+    ("git.import.preview", Gate::Global, true),
+    ("git.import.apply", Gate::Global, true),
 ];
 
 impl Teams {
@@ -265,6 +279,7 @@ impl Teams {
             recent: library::Recent::open(state),
             presence: presence::Presence::default(),
             versions: versions::Versions::open(state)?,
+            git: git::Git::open(state),
         })
     }
 
@@ -515,6 +530,21 @@ impl Teams {
                 ok(self.release(env, c, need(args, "path")?, only_mine)?)
             }
             "attention" => ok(self.attention(c)?),
+            "git.hosts" => ok(self.git_hosts(c)?),
+            "git.token.set" => ok(self.git_token_set(c, args)?),
+            "git.token.clear" => self.git_token_clear(c, need(args, "host")?).map(|()| (204, Value::Null)),
+            "git.repos" => ok(self.git_repos(c, args)?),
+            "teams.git" => ok(self.team_git_link(c, args)?),
+            "projects.git" => ok(self.project_git_link(env, c, args)?),
+            "git.status" => {
+                let fetch = matches!(args.get("fetch"), Some(Value::Bool(true))) || matches!(arg(args, "fetch"), Some("1" | "true"));
+                ok(self.git_status(env, c, need(args, "path")?, fetch)?)
+            }
+            "git.pull" => ok(self.git_pull(env, c, need(args, "path")?)?),
+            "git.sync" => ok(self.git_sync(env, c, need(args, "path")?, args)?),
+            "git.resolve" => ok(self.git_resolve(env, c, need(args, "path")?, args)?),
+            "git.import.preview" => ok(self.git_import_preview(env, c, args)?),
+            "git.import.apply" => ok(self.git_import_apply(env, c, args)?),
             "item" => {
                 let path = need(args, "path")?;
                 let mut item = self.item(env, c, path)?;
@@ -703,7 +733,7 @@ impl Teams {
             "id": tid, "name": t.name, "others": enum_name(&t.others), "share_policy": enum_name(&t.share_policy),
             "default_role": enum_name(&t.default_role), "abilities": abilities, "link_group": t.link_group,
             "link_role": t.link_role.map(|r| enum_name(&r)), "members": t.members.iter().map(|(u, r)| (u.clone(), enum_name(r))).collect::<BTreeMap<_, _>>(),
-            "projects": t.projects, "role": role.map(|r| enum_name(&r)), "effective_abilities": can, "version": d.version,
+            "projects": t.projects, "role": role.map(|r| enum_name(&r)), "effective_abilities": can, "version": d.version, "git": t.git,
         })
     }
 
@@ -916,7 +946,7 @@ impl Teams {
                 return Err(conflict(format!("project `{pid}` exists")));
             }
             std::fs::create_dir_all(&folder).map_err(|e| HttpError::new(500, format!("could not make the project's folder: {e}")))?;
-            t.projects.insert(pid.clone(), directory::Project { name, private, members: BTreeMap::new() });
+            t.projects.insert(pid.clone(), directory::Project { name, private, members: BTreeMap::new(), git: None });
             let mut l = line("project.create", &format!("{tid}/{pid}"));
             l.insert("team".into(), json!(tid));
             l.insert("after".into(), json!({"private": private}));
@@ -1899,6 +1929,48 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
     let parts: Vec<&str> = rest.split('/').collect();
     let mut set = |k: &str, v: &str| args[k] = json!(v);
     let op = match (method, parts.as_slice()) {
+        ("GET", ["git", "hosts"]) => "git.hosts",
+        (m, ["git", "hosts", h, "token"]) => {
+            set("host", h);
+            match m {
+                "PUT" => "git.token.set",
+                "DELETE" => "git.token.clear",
+                _ => return None,
+            }
+        }
+        ("GET", ["git", "hosts", h, "repos"]) => {
+            set("host", h);
+            "git.repos"
+        }
+        ("PUT", ["teams", t, "git"]) => {
+            set("team", t);
+            "teams.git"
+        }
+        (m, ["teams", t, "projects", p, "git"]) => {
+            set("team", t);
+            set("project", p);
+            match m {
+                "PUT" => "projects.git",
+                "DELETE" => {
+                    args["repo"] = Value::Null;
+                    "projects.git"
+                }
+                _ => return None,
+            }
+        }
+        (m, ["git", action, _, ..]) if matches!((m, *action), ("GET", "status") | ("POST", "sync" | "pull" | "resolve")) => {
+            let path = rest.strip_prefix(&format!("git/{action}/"))?;
+            let op = match *action {
+                "status" => "git.status",
+                "sync" => "git.sync",
+                "pull" => "git.pull",
+                _ => "git.resolve",
+            };
+            set("path", path);
+            op
+        }
+        ("GET", ["admin", "git", "import"]) => "git.import.preview",
+        ("POST", ["admin", "git", "import"]) => "git.import.apply",
         ("GET", ["me"]) => "me",
         ("GET", ["abilities"]) => "abilities",
         ("GET", ["access"]) => "access",
@@ -2285,6 +2357,19 @@ mod tests {
             ("POST", "me/recent"),
             ("DELETE", "me/recent"),
             ("GET", "versions/teams/t/a b/c.sc"),
+            ("GET", "git/hosts"),
+            ("PUT", "git/hosts/cad/token"),
+            ("DELETE", "git/hosts/cad/token"),
+            ("GET", "git/hosts/cad/repos"),
+            ("PUT", "teams/t/git"),
+            ("PUT", "teams/t/projects/p/git"),
+            ("DELETE", "teams/t/projects/p/git"),
+            ("GET", "git/status/teams/t/p"),
+            ("POST", "git/sync/teams/t/p"),
+            ("POST", "git/pull/teams/t/p"),
+            ("POST", "git/resolve/teams/t/p/a b.sc"),
+            ("GET", "admin/git/import"),
+            ("POST", "admin/git/import"),
             ("POST", "versions/teams/t/a.sc:compare"),
             ("GET", "compare/cmp-1"),
             ("DELETE", "compare/cmp-1"),
@@ -2345,6 +2430,11 @@ mod tests {
                 "compare.status",
                 "compare.cancel",
                 "reservations.release",
+                "git.hosts",
+                "git.token.set",
+                "git.token.clear",
+                "git.status",
+                "git.pull",
             ],
             "what a Viewer may run changed: decide it here"
         );

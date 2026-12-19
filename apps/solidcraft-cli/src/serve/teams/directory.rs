@@ -249,6 +249,28 @@ pub struct Project {
     /// Roles on this folder only, overriding the team's (the higher one wins).
     #[serde(default)]
     pub members: BTreeMap<String, TeamRole>,
+    /// The Git repository behind this project (docs/design/hub-sources.md, "Git behind the team
+    /// server"). It grants nothing: who may do what is still the resolver's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitRepo>,
+}
+
+/// A team's organisation on a Git host: the default for its projects' repositories, and what import
+/// works from.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitOrg {
+    pub host: String,
+    pub org: String,
+}
+
+/// A project's repository: `owner/name` on a host, on one branch.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitRepo {
+    pub host: String,
+    pub repo: String,
+    pub branch: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -275,6 +297,8 @@ pub struct Team {
     pub projects: BTreeMap<String, Project>,
     #[serde(default)]
     pub shares: Vec<Share>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitOrg>,
 }
 
 impl Team {

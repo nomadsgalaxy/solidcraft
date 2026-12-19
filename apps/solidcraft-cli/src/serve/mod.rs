@@ -46,7 +46,7 @@ const DEFAULT_MAX_UPLOAD: u64 = 256 << 20;
 /// The largest JSON body of a token call.
 const MAX_SMALL_BODY: u64 = 4096;
 
-pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] ...\n      (several people: they sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
+pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] [--git FILE] ...\n      (several people: they sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token; --git names the Git hosts Teams projects\n       can be linked to, docs/server-edition.md)\n";
 
 const OPTIONS: &[&str] = &[
     "--dir",
@@ -67,6 +67,7 @@ const OPTIONS: &[&str] = &[
     "--groups-header",
     "--trusted-proxy",
     "--user-sessions",
+    "--git",
 ];
 const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no-token", "--teams", "--no-teams"];
 /// The largest JSON body of a Teams call.
@@ -166,6 +167,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let teams_on = cfg!(feature = "teams") && proxy_mode && !args.iter().any(|a| a == "--no-teams");
     if args.iter().any(|a| a == "--teams") && !cfg!(feature = "teams") {
         return Err("serve: this build has no Teams (the `teams` cargo feature)".into());
+    }
+    if args.iter().any(|a| a == "--git") && !teams_on {
+        return Err("serve: --git links Teams projects to Git repositories: add --auth proxy (with Teams)".into());
     }
     let people_flags = ["--access", "--state", "--proxy-secret-file", "--user-header", "--groups-header", "--trusted-proxy"];
     if !proxy_mode && let Some(f) = people_flags.iter().find(|f| args.iter().any(|a| a == *f)) {
@@ -291,7 +295,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
                 None => None,
             };
-            let t = teams::Teams::open(p.tokens.dir(), digest.map(|d| (&p.access, d))).map_err(|e| format!("serve: {e}"))?;
+            let mut t = teams::Teams::open(p.tokens.dir(), digest.map(|d| (&p.access, d))).map_err(|e| format!("serve: {e}"))?;
+            if let Some(f) = one("--git")? {
+                t.set_git_config(teams::git::host::Config::load(f).map_err(|e| format!("serve: {e}"))?);
+            }
             t.make_folders(store.root());
             Some(t)
         }
@@ -311,6 +318,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         allow_origins,
         max_upload,
     });
+    // Linked projects pull on a timer (docs/design/hub-sources.md, "Sync is explicit").
+    #[cfg(feature = "teams")]
+    if let Some(minutes) = config.teams.as_ref().map(teams::Teams::git_pull_minutes).filter(|m| *m > 0) {
+        let config = Arc::clone(&config);
+        let _ = std::thread::Builder::new().name("serve-git-pull".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(u64::from(minutes) * 60));
+                if let (Some(t), Some(p)) = (&config.teams, &config.people) {
+                    let env = teams::Env { root: config.store.root(), tokens: &p.tokens, sessions: &config.sessions, store: &config.store };
+                    // A panic here (from a hostile repository, say) stops this round, never the server.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.git_pull_all(&env, None)));
+                }
+            }
+        });
+    }
     let listener = TcpListener::bind(listen).map_err(|e| format!("serve: could not listen on {listen}: {e}"))?;
     let local = listener.local_addr().map_err(|e| format!("serve: {e}"))?;
     if !local.ip().is_loopback() {
@@ -515,6 +537,18 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
         && !rest.is_empty()
     {
         return Ok(share_link(config, t, head, peer, rest));
+    }
+    // A Git host saying a branch moved: signed with the host's webhook secret, no sign-in.
+    #[cfg(feature = "teams")]
+    if let (Some(t), Some(p), Some(host)) = (&config.teams, &config.people, path.strip_prefix("/api/v1/git/hook/")) {
+        if method != "POST" {
+            return Err(HttpError::new(405, "POST only"));
+        }
+        let body = head.read_body(stream, MAX_TEAMS_BODY)?;
+        let sig = head.header("x-forgejo-signature").or_else(|| head.header("x-gitea-signature")).or_else(|| head.header("x-hub-signature-256"));
+        let env = teams::Env { root: config.store.root(), tokens: &p.tokens, sessions: &config.sessions, store: &config.store };
+        t.git_hook(&env, host, sig, &body)?;
+        return Ok(Response::empty(204));
     }
     // Desktop sign-in (docs/teams-api.md, "Desktop sign-in").
     if let Some(people) = &config.people

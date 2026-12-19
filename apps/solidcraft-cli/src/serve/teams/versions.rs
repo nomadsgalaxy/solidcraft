@@ -71,6 +71,13 @@ pub struct Version {
     /// revision, and that pins this version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// The Git commit this version is, once synced or pulled (docs/design/hub-sources.md, "Git
+    /// behind the team server").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Who made it on the Git side, when they aren't a Teams user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 /// Whether an insert reference's `revision` names version `v`: the file's ETag after that save, or
@@ -98,7 +105,7 @@ struct Record {
 /// Bytes a save is about to make current, already kept by hash.
 #[derive(Clone, Debug)]
 pub struct Staged {
-    hash: String,
+    pub(super) hash: String,
     size: u64,
 }
 
@@ -212,7 +219,7 @@ impl Versions {
     }
 
     /// The bytes at `path` kept by hash (a copy only when they aren't kept yet).
-    fn keep(&self, path: &Path) -> Result<Staged, HttpError> {
+    pub(super) fn keep(&self, path: &Path) -> Result<Staged, HttpError> {
         let (hash, size) = digest(path)?;
         let blob = self.blobs.join(&hash);
         if blob.is_file() {
@@ -232,7 +239,7 @@ impl Versions {
     /// change). Answers its number. Retention prunes past the cap afterwards
     /// ([`Teams::retain_versions`]).
     #[allow(clippy::too_many_arguments)]
-    fn add(
+    pub(super) fn add(
         &self,
         rel: &str,
         s: &Staged,
@@ -252,7 +259,18 @@ impl Versions {
                 return Ok(None);
             }
             let n = r.versions.last().map_or(1, |v| v.n.saturating_add(1));
-            r.versions.push(Version { n, hash: s.hash.clone(), size: s.size, by: by.map(str::to_string), time, note, restored_from, etag });
+            r.versions.push(Version {
+                n,
+                hash: s.hash.clone(),
+                size: s.size,
+                by: by.map(str::to_string),
+                time,
+                note,
+                restored_from,
+                etag,
+                commit: None,
+                author: None,
+            });
             Ok(Some(n))
         })
     }
@@ -298,13 +316,45 @@ impl Versions {
         }
     }
 
+    /// Where the kept bytes named `hash` are.
+    pub(super) fn blob_path(&self, hash: &str) -> PathBuf {
+        self.blobs.join(hash.chars().filter(char::is_ascii_hexdigit).collect::<String>())
+    }
+
+    /// Version `n` of `rel` is Git commit `commit` (by `author` on the Git side, if not a user).
+    pub(super) fn tag(&self, rel: &str, n: u64, commit: &str, author: Option<&str>) -> Result<(), HttpError> {
+        self.change(rel, |r| {
+            if let Some(v) = r.versions.iter_mut().find(|v| v.n == n) {
+                v.commit = Some(commit.to_string());
+                if author.is_some() {
+                    v.author = author.map(str::to_string);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Every version of `rel` not yet in Git is now covered by `commit` (sent with it, or replaced
+    /// by it).
+    pub(super) fn tag_unsynced(&self, rel: &str, commit: &str) -> Result<(), HttpError> {
+        if self.get(rel).versions.iter().all(|v| v.commit.is_some()) {
+            return Ok(());
+        }
+        self.change(rel, |r| {
+            for v in r.versions.iter_mut().filter(|v| v.commit.is_none()) {
+                v.commit = Some(commit.to_string());
+            }
+            Ok(())
+        })
+    }
+
     /// `rel`'s versions, oldest first.
     pub fn list(&self, rel: &str) -> Vec<Version> {
         self.get(rel).versions
     }
 
     /// Version `n` of `rel` and where its bytes are.
-    fn find(&self, rel: &str, n: u64) -> Option<(Version, PathBuf)> {
+    pub(super) fn find(&self, rel: &str, n: u64) -> Option<(Version, PathBuf)> {
         let v = self.get(rel).versions.into_iter().find(|v| v.n == n)?;
         let blob = self.blobs.join(&v.hash);
         blob.is_file().then_some((v, blob))
@@ -427,12 +477,12 @@ fn job_json(id: &str, job: &Job, outcome: Option<Outcome>) -> Value {
 impl Teams {
     /// `rel`'s reservation while it stands: it lapses, checked live, once its holder can no longer
     /// write the file.
-    fn standing(&self, d: &Directory, rel: &str, t: u64) -> Option<Reservation> {
+    pub(super) fn standing(&self, d: &Directory, rel: &str, t: u64) -> Option<Reservation> {
         self.versions.reservation(rel).filter(|r| d.reservation_holds(rel, &r.by, t))
     }
 
     /// Whether `c` may do `action` to the file at `rel`, by the resolver (or as an admin).
-    fn may_item(&self, d: &Directory, c: &Caller, rel: &str, action: ItemAction, t: u64) -> bool {
+    pub(super) fn may_item(&self, d: &Directory, c: &Caller, rel: &str, action: ItemAction, t: u64) -> bool {
         self.is_admin(d, c) || d.may(rel, &c.id, &c.groups, t, action)
     }
 
@@ -460,7 +510,10 @@ impl Teams {
                 Err(HttpError::new(423, format!("{rel}: reserved by {who} since {}; ask them (or a manager) to release it, or save a copy", r.since))
                     .with_code("reserved"))
             }
-            _ => Ok(()),
+            _ => {
+                drop(d);
+                self.git_check_lock(c, rel)
+            }
         }
     }
 
@@ -470,15 +523,22 @@ impl Teams {
         let rel = rel.trim_matches('/');
         self.check_reservation(c, rel)?;
         if let Some(old) = old {
-            let found = self.versions.keep(old)?;
-            if self.versions.list(rel).last().is_none_or(|v| v.hash != found.hash) {
-                let owner = self.owners.lock().ok().and_then(|o| o.get(rel).cloned());
-                let time = std::fs::metadata(old).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-                let etag = std::fs::metadata(old).ok().map(|m| super::super::files::etag(&m));
-                self.versions.add(rel, &found, owner.as_deref(), time.map_or_else(now, |d| d.as_secs()), String::new(), None, etag)?;
-            }
+            self.keep_found(rel, old)?;
         }
         self.versions.keep(tmp)
+    }
+
+    /// Keeps the bytes at `old` (the file `rel` as it is now) as a version when no version has
+    /// them yet: bytes put on the server some other way.
+    pub(super) fn keep_found(&self, rel: &str, old: &Path) -> Result<(), HttpError> {
+        let found = self.versions.keep(old)?;
+        if self.versions.list(rel).last().is_none_or(|v| v.hash != found.hash) {
+            let owner = self.owners.lock().ok().and_then(|o| o.get(rel).cloned());
+            let time = std::fs::metadata(old).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            let etag = std::fs::metadata(old).ok().map(|m| super::super::files::etag(&m));
+            self.versions.add(rel, &found, owner.as_deref(), time.map_or_else(now, |d| d.as_secs()), String::new(), None, etag)?;
+        }
+        Ok(())
     }
 
     /// After the save `before_save` staged (the file's ETag now `etag`): the version it made,
@@ -567,7 +627,7 @@ impl Teams {
     }
 
     /// The file `rel` as `c` may see it (by the resolver, and present); anything else is 404.
-    fn seen_file(&self, env: &Env, c: &Caller, rel: &str) -> Result<String, HttpError> {
+    pub(super) fn seen_file(&self, env: &Env, c: &Caller, rel: &str) -> Result<String, HttpError> {
         let rel = rel.trim_matches('/').to_string();
         let gone = || HttpError::new(404, format!("{rel}: no such file"));
         {
@@ -608,6 +668,8 @@ impl Teams {
                     "note": v.note,
                     "restored_from": v.restored_from,
                     "current": Some(v.n) == newest,
+                    "commit": v.commit,
+                    "author": v.author,
                 })
             })
             .collect();
@@ -635,6 +697,7 @@ impl Teams {
                 "release": mine,
                 "break": standing.is_some() && !mine && (self.is_admin(&d, c) || d.may_release(rel, &c.id, &c.groups, standing.as_ref().map_or("", |r| r.by.as_str()), t)),
             },
+            "git": self.git_item(rel),
         }))
     }
 
@@ -655,6 +718,9 @@ impl Teams {
 
     /// `GET /files/{path}?version=N`: the bytes of one version, for whoever may download the file.
     pub fn version_file(&self, env: &Env, c: &Caller, path: &str, n: &str) -> Result<Response, HttpError> {
+        if n == "theirs" {
+            return self.git_theirs_file(env, c, path);
+        }
         let rel = self.seen_file(env, c, path)?;
         let n: u64 = n.parse().map_err(|_| super::bad("`version` is a version number"))?;
         {
@@ -723,8 +789,12 @@ impl Teams {
             u64::from(d.settings.versions.compare_seconds)
         };
         env.store.resolve(&c.scope, &rel, false, false)?;
+        // `theirs` (0 here): the incoming side of a Git conflict.
         let number = |k: &str| -> Result<u64, HttpError> {
             let v = args.get(k);
+            if v.and_then(Value::as_str) == Some("theirs") {
+                return Ok(0);
+            }
             v.and_then(Value::as_u64)
                 .or_else(|| v.and_then(Value::as_str).and_then(|t| t.parse().ok()))
                 .ok_or_else(|| super::bad(format!("`{k}` is a version number")))
@@ -739,6 +809,10 @@ impl Teams {
             ),
         };
         let read = |n: u64| -> Result<Vec<u8>, HttpError> {
+            if n == 0 {
+                let blob = self.git_theirs_blob(&rel).ok_or_else(|| HttpError::new(404, format!("{rel}: no incoming version")))?;
+                return std::fs::read(blob).map_err(|e| HttpError::new(500, format!("{rel}: their version: {e}")));
+            }
             let (v, blob) = self.versions.find(&rel, n).ok_or_else(|| HttpError::new(404, format!("{rel}: no version {n}")))?;
             if v.size > MAX_COMPARED {
                 return Err(HttpError::new(413, format!("{rel}: version {n} is too large to compare")));
@@ -846,8 +920,12 @@ impl Teams {
         let since = self.versions.reservation(&rel).filter(|r| r.by == c.id).map_or(t, |r| r.since);
         self.versions.set_reservation(&rel, Some(Reservation { by: c.id.clone(), since }))?;
         self.act(&c.id, "reserve", &rel, None, Value::Null, Vec::new());
+        let lock = self.git_lock(c, &rel, true, false);
         let mut out = self.item_versions(c, &rel)?;
         out["path"] = json!(rel);
+        if let Some(w) = lock {
+            out["warning"] = json!(w);
+        }
         Ok(out)
     }
 
@@ -883,8 +961,12 @@ impl Teams {
             self.versions.set_reservation(&rel, None)?;
             self.act(&c.id, "release", &rel, None, Value::Null, Vec::new());
         }
+        let lock = self.git_lock(c, &rel, false, r.by != c.id);
         let mut out = self.item_versions(c, &rel)?;
         out["path"] = json!(rel);
+        if let Some(w) = lock {
+            out["warning"] = json!(w);
+        }
         Ok(out)
     }
 }

@@ -96,14 +96,14 @@ impl Teams {
             let projects: Vec<(String, Value)> = t
                 .projects
                 .iter()
-                .map(|(pid, p)| (format!("{root}/{pid}"), json!(p.name.clone().unwrap_or_else(|| pid.clone())), p.private))
-                .filter(|(path, _, _)| sees(&c.reach, path))
-                .map(|(path, name, private)| (path.clone(), json!({"location": format!("path:{path}"), "name": name, "private": private})))
+                .map(|(pid, p)| (format!("{root}/{pid}"), json!(p.name.clone().unwrap_or_else(|| pid.clone())), p.private, p.git.clone()))
+                .filter(|(path, _, _, _)| sees(&c.reach, path))
+                .map(|(path, name, private, git)| (path.clone(), json!({"location": format!("path:{path}"), "name": name, "private": private, "git": git})))
                 .collect();
             let role = d.team_roles(tid, &c.id, &c.groups).into_iter().min().map(|r| super::enum_name(&r));
             if sees(&c.reach, &root) {
                 let projects: Vec<Value> = projects.into_iter().map(|(_, v)| v).collect();
-                sources.push(json!({"location": format!("path:{root}"), "kind": "team", "name": t.name, "team": tid, "guest": false, "role": role, "projects": projects}));
+                sources.push(json!({"location": format!("path:{root}"), "kind": "team", "name": t.name, "team": tid, "guest": false, "role": role, "projects": projects, "git": t.git}));
             } else if let Some((path, _)) = projects.first() {
                 // A guest: their project is the team's whole source.
                 sources.push(json!({"location": format!("path:{path}"), "kind": "team", "name": t.name, "team": tid, "guest": true, "role": null, "projects": []}));
@@ -245,6 +245,10 @@ impl Teams {
                 r["opened_by"] = people;
                 r["opened_by_hidden"] = json!(hidden);
                 r["reserved_by"] = self.reserved_row(c, &p);
+                let git = self.git_item(&p);
+                if !git.is_null() {
+                    r["git"] = git;
+                }
             }
         }
         let needle = filter.to_lowercase();
