@@ -931,7 +931,7 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
     let (method, path) = (head.method.as_str(), head.path.as_str());
     let client = client_address(head, peer, &people.proxy.trusted);
     // A blocked app, or under `listed` one an admin hasn't listed, can't start a sign-in.
-    let refused_app = |client: &str| (client != oauth::CLIENT_ID && !app_standing(config, client).0);
+    let refused_app = |client: &str| client != oauth::CLIENT_ID && !app_standing(config, client).0;
     match (method, path) {
         ("POST", "/oauth/device_authorization") => {
             if people.oauth.blocked(&client) {

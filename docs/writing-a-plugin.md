@@ -430,10 +430,13 @@ included.
 
 ### Pagination
 
-Lists that can grow take `limit` (1 to 200) and `cursor`, and answer `next_cursor`.
+Lists that can grow take `limit` (1 to 200) and `cursor`, and answer `next_cursor`: the library,
+`GET /api/v1/files`, folders, versions, notifications, your tokens and, for admins, users.
 A cursor is opaque: don't parse it, build it or keep it for later. `null` means that was the last
 page. Without `limit`, a list answers the way it always has. If a library location changes while
-you're paging through it, the next page is 409 `stale_cursor`: start again from the first page.
+you're paging through it, the next page is 409 `stale_cursor`: start again from the first page. On
+the other lists a cursor the server doesn't recognise is 400 `stale_cursor`, and a row added or
+removed between two pages can shift the next page by one, so don't treat a page boundary as exact.
 
 ### Rate limits on sign-in
 

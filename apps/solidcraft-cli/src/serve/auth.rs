@@ -367,7 +367,8 @@ impl Tokens {
         }
         list.push(pat);
         self.save(&list)?;
-        Ok(Issued { id, user: who.id.clone(), access, refresh, scopes: pat_scopes(&list, &id) })
+        let scopes = pat_scopes(&list, &id);
+        Ok(Issued { id, user: who.id.clone(), access, refresh, scopes })
     }
 
     /// New tokens for the device whose refresh token is `refresh`; the old ones stop working.
