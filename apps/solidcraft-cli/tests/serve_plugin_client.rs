@@ -139,7 +139,6 @@ fn the_pdm_switch_turns_every_pdm_piece_on_or_off_together() {
     for (method, path) in [
         ("GET", "/api/v1/me"),
         ("GET", "/api/v1/library"),
-        ("POST", "/api/v1/reservations/a.solidcraft"),
         ("GET", "/api/v1/tokens"),
         ("POST", "/oauth/token"),
         ("POST", "/oauth/device_authorization"),
@@ -164,4 +163,54 @@ fn the_pdm_switch_turns_every_pdm_piece_on_or_off_together() {
     assert_eq!(status, 200, "{text}");
     let (status, text) = as_person(&pdm.addr, "boss@example.org", "GET", "/.well-known/oauth-authorization-server", "");
     assert!(status == 200 && text.contains("device_authorization_endpoint"), "{text}");
+}
+
+/// Presence and reservations aren't part of the PDM (docs/writing-a-plugin.md, "Presence and
+/// reservations without the PDM"): the simple server has them, and with several people signing in
+/// but no Teams, one person's reservation keeps the others from saving over the file.
+#[test]
+fn presence_and_reservations_work_with_the_pdm_off() {
+    let dir = TempDir::new("host");
+    std::fs::write(dir.0.join("data/a.solidcraft"), "{}").unwrap();
+    std::fs::create_dir_all(dir.0.join("data/shared")).unwrap();
+    std::fs::write(dir.0.join("data/shared/a.solidcraft"), "{}").unwrap();
+    let simple = spawn(&dir.0, &["--no-token"], None).unwrap();
+    let (_, text) = as_person(&simple.addr, "", "GET", "/api/v1/capabilities", "");
+    assert!(text.contains("\"presence\":true") && text.contains("\"reservations\":true"), "{text}");
+    let (status, text) = as_person(&simple.addr, "", "POST", "/api/v1/presence", r#"{"path": "a.solidcraft", "open": true}"#);
+    assert!(status == 200 && text.contains("\"opened_by\":[]"), "{text}");
+    let (status, text) = as_person(&simple.addr, "", "POST", "/api/v1/presence", r#"{"path": "nope.solidcraft", "open": true}"#);
+    assert_eq!(status, 404, "{text}");
+    let (status, text) = as_person(&simple.addr, "", "POST", "/api/v1/reservations/a.solidcraft", "");
+    assert!(status == 200 && text.contains("\"mine\":true"), "{text}");
+    let (status, text) = as_person(&simple.addr, "", "DELETE", "/api/v1/reservations/a.solidcraft?mine=true", "");
+    assert!(status == 200 && text.contains("\"reserved_by\":null"), "{text}");
+    drop(simple);
+
+    std::fs::write(
+        dir.0.join("access.toml"),
+        "[users.ann]\nemails = [\"ann@example.org\"]\n[users.bob]\nemails = [\"bob@example.org\"]\n\
+         [[grant]]\npath = \"shared\"\nwho = [\"*\"]\ncan = \"write\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
+    let r = |n: &str| dir.0.join(n).to_string_lossy().into_owned();
+    let (access, state, secret) = (r("access.toml"), r("state"), r("proxy-secret"));
+    let people =
+        spawn(&dir.0, &["--pdm", "on", "--no-teams", "--access", &access, "--state", &state, "--proxy-secret-file", &secret], None).unwrap();
+    let a = people.addr.as_str();
+    let (_, text) = as_person(a, "ann@example.org", "GET", "/api/v1/capabilities", "");
+    assert!(text.contains("\"mode\":\"people\"") && text.contains("\"reservations\":true"), "{text}");
+    as_person(a, "ann@example.org", "POST", "/api/v1/presence", r#"{"path": "shared/a.solidcraft", "open": true}"#);
+    let (_, text) = as_person(a, "bob@example.org", "POST", "/api/v1/presence", r#"{"path": "shared/a.solidcraft", "open": true}"#);
+    assert!(text.contains("\"id\":\"ann\""), "bob sees ann has it open: {text}");
+    let (status, text) = as_person(a, "ann@example.org", "POST", "/api/v1/reservations/shared/a.solidcraft", "");
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = as_person(a, "bob@example.org", "PUT", "/api/v1/files/shared/a.solidcraft", "{}");
+    assert!(status == 423 && text.contains("\"code\":\"reserved\""), "bob can't save over ann's reservation: {text}");
+    let (status, text) = as_person(a, "bob@example.org", "DELETE", "/api/v1/reservations/shared/a.solidcraft", "");
+    assert_eq!(status, 403, "only ann or an admin lets go: {text}");
+    as_person(a, "ann@example.org", "DELETE", "/api/v1/reservations/shared/a.solidcraft?mine=true", "");
+    let (status, text) = as_person(a, "bob@example.org", "PUT", "/api/v1/files/shared/a.solidcraft", "{}");
+    assert_eq!(status / 100, 2, "free again: {text}");
 }

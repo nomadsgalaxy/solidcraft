@@ -147,12 +147,13 @@ so a page on another site can't make the browser use the token (no CSRF).
 ## The PDM switch (`--pdm on|off`)
 
 Everything that makes this a PDM sits behind one switch, chosen when you install the server: people
-signing in, Teams, versions, reservations, compare, presence and where-used, comments and shares,
-and outside apps (plugins) signing in. It's off by default.
+signing in, Teams, versions, compare, where-used, comments and shares, and outside apps (plugins)
+signing in. It's off by default. Presence and reservations aren't part of it: every server has them.
 
-- **Off** (the default, or `--pdm off`): the simple server. One token and the folder, nothing else.
-  None of the PDM's calls exist (they answer 404), nothing PDM-shaped is written to `--state`, and
-  the browser app shows no Teams pages.
+- **Off** (the default, or `--pdm off`): the simple server. One token and the folder, plus presence
+  and reservations, which it keeps in memory (a restart lets go of every reservation). None of the
+  PDM's calls exist (they answer 404), nothing PDM-shaped is written to `--state`, and the browser
+  app shows no Teams pages.
 - **On** (`--pdm on`, or `SOLIDCRAFT_PDM=on` in the environment, which is how the Docker and other
   install scripts should set it): several people sign in (`--auth proxy` is implied) and Teams is
   on. It still needs the sign-in options below (`--state`, `--proxy-secret-file` and so on),

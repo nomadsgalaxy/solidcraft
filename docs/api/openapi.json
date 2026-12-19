@@ -3,7 +3,7 @@
   "info": {
     "title": "SolidCraft Server API",
     "version": "4",
-    "description": "SolidCraft Server's HTTP API.\n\nEvery route keeps working within `/api/v1/`: new routes, optional parameters, answer fields and error codes may be added, but nothing is removed or renamed and no field changes type. Clients ignore fields they don't know and treat an unknown error `code` by its HTTP status. Breaking changes go to `/api/v2/`.\n\nErrors under `/api/` are `{\"error\", \"code\", \"details\"?}` (see `Error`). `/oauth/token` and `/oauth/device_authorization` keep the RFC 6749 shape (`OAuthError`).\n\nA server runs in one of three modes, which `GET /api/v1/capabilities` and `GET /api/v1/info` report as `mode`: `simple` (one token and the folder), `people` (several people signing in, with the access file only) or `pdm` (people plus Teams: versions, reservations, presence, where-used, comments and shares). The PDM is off unless the server was started with `--pdm on` (or `SOLIDCRAFT_PDM=on`); `people` is `--pdm on --no-teams`. Each operation lists the modes it exists in as `x-solidcraft-modes`; in the others it answers 404.\n\nSign in with a bearer token: the server's token, a personal access token, or a device access token from `/oauth/token`. Outside apps get one with the authorization code flow with PKCE (S256, loopback redirect) or with the device authorization grant (RFC 8628: `POST /oauth/device_authorization`, then poll `/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`), which OpenAPI can't describe as a flow. A call outside the token's scopes is 403 `insufficient_scope` before anything runs.\n\nx-not-in-spec: the share-link routes under `/s/` (`/s/{token}`, `/s/_app/{file}`, `/s/{token}/info`, `/folder`, `/preview`, `/thumbnail`, `/download`) are anonymous, take `X-Link-Password`, and are described in docs/teams-api.md. The browser pages under `/teams` are left out too.",
+    "description": "SolidCraft Server's HTTP API.\n\nEvery route keeps working within `/api/v1/`: new routes, optional parameters, answer fields and error codes may be added, but nothing is removed or renamed and no field changes type. Clients ignore fields they don't know and treat an unknown error `code` by its HTTP status. Breaking changes go to `/api/v2/`.\n\nErrors under `/api/` are `{\"error\", \"code\", \"details\"?}` (see `Error`). `/oauth/token` and `/oauth/device_authorization` keep the RFC 6749 shape (`OAuthError`).\n\nA server runs in one of three modes, which `GET /api/v1/capabilities` and `GET /api/v1/info` report as `mode`: `simple` (one token and the folder), `people` (several people signing in, with the access file only) or `pdm` (people plus Teams: versions, where-used, comments and shares, and reservations and presence under Teams' permissions). Presence and reservations work in every mode. The PDM is off unless the server was started with `--pdm on` (or `SOLIDCRAFT_PDM=on`); `people` is `--pdm on --no-teams`. Each operation lists the modes it exists in as `x-solidcraft-modes`; in the others it answers 404.\n\nSign in with a bearer token: the server's token, a personal access token, or a device access token from `/oauth/token`. Outside apps get one with the authorization code flow with PKCE (S256, loopback redirect) or with the device authorization grant (RFC 8628: `POST /oauth/device_authorization`, then poll `/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`), which OpenAPI can't describe as a flow. A call outside the token's scopes is 403 `insufficient_scope` before anything runs.\n\nx-not-in-spec: the share-link routes under `/s/` (`/s/{token}`, `/s/_app/{file}`, `/s/{token}/info`, `/folder`, `/preview`, `/thumbnail`, `/download`) are anonymous, take `X-Link-Password`, and are described in docs/teams-api.md. The browser pages under `/teams` are left out too.",
     "license": {
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
@@ -1557,7 +1557,7 @@
         "tags": [
           "Reservations"
         ],
-        "description": "Teams only (`--auth proxy` with `--state`).",
+        "description": "With the PDM off the server keeps presence and reservations in memory for whoever signs in (a restart lets go of every reservation), and the answer is `{path, reserved_by}` (no versions).",
         "security": [
           {
             "bearer": []
@@ -1607,6 +1607,8 @@
           }
         },
         "x-solidcraft-modes": [
+          "simple",
+          "people",
           "pdm"
         ]
       },
@@ -1616,7 +1618,7 @@
         "tags": [
           "Reservations"
         ],
-        "description": "Teams only (`--auth proxy` with `--state`).",
+        "description": "With the PDM off the server keeps presence and reservations in memory for whoever signs in (a restart lets go of every reservation), and the answer is `{path, reserved_by}` (no versions).",
         "security": [
           {
             "bearer": []
@@ -1676,6 +1678,8 @@
           }
         },
         "x-solidcraft-modes": [
+          "simple",
+          "people",
           "pdm"
         ]
       }
@@ -1687,7 +1691,7 @@
         "tags": [
           "Presence"
         ],
-        "description": "Send it every 60 seconds while the file is open and once with `open: false` on close. Teams only (`--auth proxy` with `--state`).",
+        "description": "Send it every 60 seconds while the file is open and once with `open: false` on close. With the PDM off the server keeps presence and reservations in memory for whoever signs in (a restart lets go of every reservation), and the answer is `{path, reserved_by}` (no versions).",
         "security": [
           {
             "bearer": []
@@ -1749,6 +1753,8 @@
           }
         },
         "x-solidcraft-modes": [
+          "simple",
+          "people",
           "pdm"
         ]
       }

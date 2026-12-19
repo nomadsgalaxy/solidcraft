@@ -13,6 +13,7 @@ mod api_spec_tests;
 mod auth;
 mod docs;
 mod files;
+mod host;
 mod http;
 mod mcp;
 mod oauth;
@@ -112,6 +113,8 @@ struct Config {
     /// SolidCraft Teams (`--auth proxy`, unless `--no-teams`).
     #[cfg(feature = "teams")]
     teams: Option<teams::Teams>,
+    /// Presence and reservations when Teams is off.
+    host: host::Host,
 }
 
 impl Config {
@@ -330,6 +333,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         site,
         allow_origins,
         max_upload,
+        host: host::Host::default(),
     });
     let listener = TcpListener::bind(listen).map_err(|e| format!("serve: could not listen on {listen}: {e}"))?;
     let local = listener.local_addr().map_err(|e| format!("serve: {e}"))?;
@@ -713,15 +717,55 @@ fn answer(
         }
         (_, p) if p.starts_with("/api/v1/files/") => {
             let rel = p.strip_prefix("/api/v1/files/").unwrap_or("");
+            let name = |id: &str| display_name(config, id);
             match method {
                 "GET" | "HEAD" => config.store.get(scope, rel),
-                "PUT" => config.store.put(scope, rel, head, stream, config.max_upload, None),
-                "DELETE" => config.store.delete(scope, rel, head, None),
+                "PUT" | "DELETE" => {
+                    // Nobody saves over or deletes a file someone else has reserved.
+                    config.host.check(rel, &who.id, &name)?;
+                    if method == "PUT" {
+                        config.store.put(scope, rel, head, stream, config.max_upload, None)
+                    } else {
+                        config.store.delete(scope, rel, head, None)
+                    }
+                }
                 _ => Err(HttpError::new(405, "GET, PUT or DELETE")),
             }
         }
+        ("POST", "/api/v1/presence") => {
+            let body = head.read_body(stream, MAX_SMALL_BODY)?;
+            let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| HttpError::new(400, format!("the body is not JSON: {e}")))?;
+            let rel = v.get("path").and_then(serde_json::Value::as_str).unwrap_or("").trim_matches('/');
+            let open = v.get("open").and_then(serde_json::Value::as_bool).ok_or_else(|| HttpError::new(400, "`open` is true or false"))?;
+            host_file(config, scope, rel)?;
+            Ok(Response::json(200, &config.host.mark(rel, &who.id, open, auth::now(), &|id: &str| display_name(config, id))?))
+        }
+        (m @ ("POST" | "DELETE"), p) if p.starts_with("/api/v1/reservations/") => {
+            let rel = p.strip_prefix("/api/v1/reservations/").unwrap_or("").trim_matches('/');
+            let meta = host_file(config, scope, rel)?;
+            let name = |id: &str| display_name(config, id);
+            if let Some(want) = head.header("if-match") {
+                files::if_match(want, Some(&meta))?;
+            }
+            if m == "POST" {
+                // Reserving is for whoever may save the file.
+                config.store.resolve(scope, rel, false, true)?;
+                config.host.reserve(rel, &who.id, auth::now(), &name)?;
+            } else {
+                let mine = head.query.iter().any(|(k, v)| k == "mine" && v == "true");
+                config.host.release(rel, &who.id, reach.admin, mine)?;
+            }
+            Ok(Response::json(200, &json!({"path": rel, "reserved_by": config.host.holder(rel, &who.id, &name)})))
+        }
         _ => Err(HttpError::new(404, "no such API call (see docs/server-edition.md)")),
     }
+}
+
+/// The file a presence or reservation call names, if the caller sees it (404 otherwise).
+fn host_file(config: &Config, scope: &PathScope, rel: &str) -> Result<std::fs::Metadata, HttpError> {
+    let gone = || HttpError::new(404, format!("{rel}: no such file"));
+    let p = config.store.resolve(scope, rel, false, false).map_err(|e| if e.status == 400 { e } else { gone() })?;
+    std::fs::metadata(p).ok().filter(std::fs::Metadata::is_file).ok_or_else(gone)
 }
 
 /// `/api/v1/tokens`: a signed-in person's personal access tokens for their agents. `GET` lists
@@ -834,7 +878,7 @@ fn public_capabilities(config: &Config, head: &Head) -> serde_json::Value {
         f.insert("pagination".into(), json!({"max_limit": MAX_PAGE}));
         f.insert("etags".into(), json!(true));
         f.insert("note_on_save".into(), json!(config.teams_on()));
-        f.insert("presence".into(), json!(config.teams_on()));
+        f.insert("presence".into(), json!(true));
         f.insert("where_used".into(), json!(config.teams_on()));
     }
     json!({
@@ -921,7 +965,8 @@ fn capabilities(config: &Config) -> serde_json::Value {
         "attention": teams,
         // Every save keeps a version; reservations keep others from saving over a file.
         "versions": if teams { json!({"max_listed": 200, "open": true, "promote": true, "compare": true}) } else { serde_json::Value::Null },
-        "reservations": teams,
+        // With the PDM off too, kept in memory by the server (docs/writing-a-plugin.md).
+        "reservations": true,
         "comments": if teams {
             json!({"max_text": 4000, "max_reply": 4000, "max_per_file": 1000, "states": ["open", "resolved"], "pins": true, "attachments": false})
         } else {

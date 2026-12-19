@@ -53,7 +53,7 @@ answer:
  "deprecations": []}
 ```
 
-- `mode` says which server this is. Only `pdm` has the Hub: Teams, versions, reservations, presence and where-used. `people` lets several people sign in but has none of those, and `simple` is one shared token and a folder. The person running the server chooses this when they install it (`serve --pdm on`), so if it isn't `pdm`, tell the person the server doesn't have the Hub turned on and stop.
+- `mode` says which server this is. Only `pdm` has the Hub: Teams, versions, comments and where-used. `people` lets several people sign in but has none of those, and `simple` is one shared token and a folder. Reservations and presence work in all three (see [Presence and reservations without the PDM](#presence-and-reservations-without-the-pdm)). The person running the server chooses this when they install it (`serve --pdm on`), so if your plugin needs versions and it isn't `pdm`, tell the person the server doesn't have the Hub turned on.
 - If `auth.methods` doesn't list `oauth_pkce` or `device_code`, the server runs with a single shared token (`["server_token"]`) and has no per-person sign-in. Tell the person and stop.
 - `auth.apps` is `"listed"` when an admin only lets approved apps sign in. Your app may need to be on that list first.
 - Check a feature in `features` before you show the matching button. A missing feature is the same as `false`.
@@ -381,6 +381,20 @@ needs only the `read` scope. It also keeps an old version you have open from bei
 `"version": 3` when the open copy is an old version.
 
 In Python: `client.presence(path)` while it's open and `client.presence(path, open=False)` on close.
+
+### Presence and reservations without the PDM
+
+A server started without `--pdm on` still keeps presence and reservations, so a plugin works the
+same when someone hosts a design for a few friends. The calls and scopes are the ones above, with
+three differences:
+
+- The server keeps them in memory. A restart lets go of every reservation, so reserve again after
+  you reconnect.
+- The reservation answer is `{"path", "reserved_by"}`, with no versions list, and saving doesn't
+  take `release=true`: send `DELETE .../reservations/{path}?mine=true` after the save instead.
+- Whoever holds the server's own token is its admin and may break a reservation without `mine=true`.
+
+A save or delete over someone else's reservation is still 423 `reserved`.
 
 ## Errors
 
