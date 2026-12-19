@@ -9,7 +9,8 @@ The short version:
 
 - A **live session** is one shared working copy of one team design, held by the team server. Open a
   design someone else is editing and you join them: you see their edits land as they make them,
-  where they're working and what they have selected, and you can edit too.
+  where they're working and what they have selected. Creators edit the shared copy; Workers propose
+  changes that a Creator accepts, as upstream planned.
 - It's **not** a real-time merge of separate copies. There's one copy, one order of changes, one
   reservation and one Git LFS lock, held by the session for everyone in it. Designs don't merge like
   code, so we never ask them to.
@@ -32,8 +33,9 @@ The short version:
 5. [Locks and Git](#locks-and-git)
 6. [Desktop, web and plugins](#desktop-web-and-plugins)
 7. [Phases](#phases)
-8. [Open questions](#open-questions)
-9. [Risks](#risks)
+8. [Decided](#decided)
+9. [Open questions](#open-questions)
+10. [Risks](#risks)
 
 ## What it is, and what it isn't
 
@@ -85,6 +87,7 @@ Words from the PDM RFC (#24799) where they mean the same thing, so the two read 
 | **Creator, Worker, Viewer** | The session roles from #7684. Worked out per person from Teams access ([Who can join](#who-can-join)). |
 | **Change** | One undo step's effect on the design: the design compare of before and after (#7683), with the base it was made on. Never the command itself. |
 | **Head** | The session's current state: the version it started from plus every change accepted since. |
+| **Proposal** | A Worker's changes, kept apart from the head and shown to everyone as a ghost until a Creator accepts or declines them. Upstream's "own changeset" for a Worker. |
 | **Claim** | "Ann is editing Sketch 3": a short-lived mark that keeps others from starting to edit the same feature or sketch at the same time. |
 | **Parked** | A session nobody is in any more that still has unsaved changes. It keeps its reservation and lock. |
 | **Fork** | A design saved next to the original, as `<name> (live session, <date>).solidcraft`, rather than on top of it. The same thing as the conflict chooser's Keep both. |
@@ -140,18 +143,23 @@ Words from the PDM RFC (#24799) where they mean the same thing, so the two read 
   the session's member list with its own key. The app already trusts that server through its sign-in.
 - **History is server versions with Git behind them**, not one jj bookmark per person. A session's
   changes never become commits; a Save does, through the sync that already exists.
-- **Where we differ, said plainly:** upstream settled on one changeset per person, merged
-  deliberately, and Workers edit in their own changeset for a Creator to merge. Our default is a
-  shared copy that Creators and Workers both edit directly. The reason is what Teams already allows:
-  a Teams worker can save a new version of a file today with nobody's approval, so a session that
-  made them wait for a Creator would give them less than they have outside it. We keep upstream's
-  behaviour as a per-team setting (Workers propose, a Creator accepts), and offer #7684 one small
-  addition to make both fit the same rules: a per-member switch beside `may_present`, say
-  `may_edit_shared`, that lets a Worker's changes go straight into the shared copy.
+- **Workers match upstream.** Upstream settled on one changeset per person, merged deliberately:
+  a Worker edits in their own changeset and a Creator merges it. A session does the same by default.
+  A Worker's changes are a proposal, shown to everyone as a ghost, and they reach the shared copy
+  only when a Creator accepts them ([Workers' proposals](#workers-proposals)). Creators edit the
+  shared copy directly, which is the one place a session goes beyond upstream's per-person changesets.
+- **Direct editing for Workers is a team setting.** A team that wants Workers to edit the shared copy
+  as Creators do turns on `may_edit_shared`, a per-member switch beside #7684's `may_present`. It's off
+  by default. A Teams worker can save a version outside a session with nobody's approval, so some
+  teams will want it on; that's their call, not the default.
 
 None of this needs anything from upstream that it isn't already building, and nothing here asks
 upstream to change direction. If upstream's per-person changesets land, they're the merge path for
-work done outside a session, and the propose mode inside one.
+work done outside a session and the format of a Worker's proposal inside one.
+
+**Offering it upstream.** Two things are worth offering once upstream picks live co-editing up again,
+and not before: `may_edit_shared` on #7684, and the team server as a `Link` host on #5184. Nothing is
+posted now.
 
 ## The server's part
 
@@ -189,7 +197,7 @@ whenever access changes:
 | Teams access on the file | Session role | What they get |
 |---|---|---|
 | Write, plus the new ability `live.lead` (by default: team `creator`, and `manager` when they also have write) | **Creator** | edit; accept proposals; present; end the session; remove a member from the session |
-| Write (team `worker`, a share with write, a guest with write) | **Worker** | edit the shared copy (or propose, if the team turns that off); present when a Creator allows it |
+| Write (team `worker`, a share with write, a guest with write) | **Worker** | propose changes for a Creator to accept; edit the shared copy directly only when the team turns on `may_edit_shared` for them; present when a Creator allows it |
 | Read (team `viewer` with `files.read`, a read share, the auditor) | **Viewer** | meshes only, as #7684 and #7685 have it; may still download the last saved version, as they can today |
 | View only (team `viewer`) | **Viewer** | meshes only, and nothing they couldn't already preview |
 | Manager without write | **Viewer**, plus | may end the session and break its reservation (`reservations.break`), with the same audit line and notice as today |
@@ -249,6 +257,22 @@ saying which release the session needs. The saved file is whatever the design's 
 geometric difference between platforms (#5184's seed 67 builds one body on Linux and two on Windows)
 can't change what's saved, only what each person sees.
 
+### Workers' proposals
+
+- A Worker edits as normal in their own app. Each change goes to the server as part of their
+  proposal, with its base, instead of into the head. The server keeps it in the journal, so a
+  proposal survives a drop or a restart like everything else.
+- Everyone sees a proposal as a ghost in the Worker's colour, from the meshes that come with each
+  change (#7685), and the Creators get a notice. The Worker sees their own proposal as a normal model.
+- A Creator opens it in What changed (#7683's compare against its base) and **accepts** or
+  **declines** it. Accepting applies it to the head as one change, through the same ordering rule
+  as any other: if the head has moved since its base, the Worker's app re-runs the proposal on the
+  current head first, and if that fails the Creator sees what got in the way. Declining keeps the
+  proposal with the Worker, who can rework it or save it as a fork.
+- A proposal counts as unsaved work for parking and expiry, so it's never dropped; on expiry it's
+  saved as a fork like the rest.
+- With `may_edit_shared` on, that Worker's changes skip the proposal and go straight to the head.
+
 ### Undo per person
 
 Undo in a session undoes **my** last change, never the session's.
@@ -285,7 +309,7 @@ Undo in a session undoes **my** last change, never the session's.
   (Ann, Bob)". If Ann had already reserved the file, her reservation becomes the session's, and she's
   its lead.
 - **The LFS lock comes from the existing mirror:** reserving takes the host's LFS lock when the
-  repository has locking. For a session it should be taken as the server's service account, with
+  repository has locking. For a session it's taken as the server's service account, with
   `ours` recording the session, rather than as one person. A lock taken as Ann would have to be
   unlocked and taken again as Bob when Ann leaves, and in that gap someone outside could take it.
 - **One lead at a time.** The lead is whoever started the session, then the longest-present editor
@@ -299,8 +323,8 @@ Undo in a session undoes **my** last change, never the session's.
 - **Unsaved changes:** the session parks. The reservation and lock stay, shown as "Reserved: unsaved
   live changes (Ann, Bob)". Anyone with write who opens the design rejoins the parked copy and can
   save it. The last editors get a notification.
-- A parked session never saves itself, because a version is always an explicit save. Whether it
-  should is [open question 2](#open-questions).
+- A parked session never saves itself, because a version is always an explicit save. It stays
+  parked until someone saves it or it expires ([Decided](#decided)).
 
 ### Saving
 
@@ -370,30 +394,34 @@ phase is useful on its own.
 | L0 | **Live state in the API.** `live` on items and listings, "Live: …" in the Hub, the plugin API's new field and its `423`. No sessions yet, only the field and the rules for showing it. | presence (Opened by), reservations, the plugin API | nothing |
 | L1 | **Watch someone edit.** One person edits as today, holding the reservation. Others who open the design follow live, read-only: changes and meshes from the editor, through the server. Presence and claims shown. This is already useful for design reviews, and it's what the community server in upstream discussion #19513 found people needed first ("the second person watches and takes over when it's free"). | reservations, presence | #7683 (changes), #7685 (meshes), the wire envelope and `Link` |
 | L2 | **Pass the pen.** A session holds the reservation and LFS lock; one editor at a time, handed over by request. Journal, restart, parking, expiry to a fork, Save from the session, Git sync and review from a session's versions. | reservations with expiry, LFS lock mirroring, versions, Git sync and review | #7684 (roles, `may_present`) |
-| L3 | **Several editors.** Changes on an old base re-run or refused, claims on features and sketches, undo per person, the version gate. | as L2 | #7683's `Touched` and `overlaps`; per-person undo in the engine (#5184 point 3) |
-| L4 | **Web and Viewers in full.** Browser members, Viewers on meshes only from an editor's app, the propose mode for Workers. | as L2 | #7684's Viewer list for the browser build; `may_edit_shared` if upstream takes it |
+| L3 | **Several editors.** Creators edit the shared copy together; Workers propose and a Creator accepts or declines. Changes on an old base re-run or refused, claims on features and sketches, undo per person, the version gate. | as L2 | #7683's `Touched` and `overlaps`, and What changed for reviewing a proposal; #7684's Worker rules; per-person undo in the engine (#5184 point 3) |
+| L4 | **Web, Viewers and the team setting.** Browser members, Viewers on meshes only from an editor's app, and `may_edit_shared` for teams that let Workers edit directly. | as L2, plus the team settings page | #7684's Viewer list for the browser build; `may_edit_shared` in #7684 if upstream takes it (we carry it ourselves until then) |
 | L5 | **Fewer re-runs.** A change on an old base that overlaps nothing since is applied without a re-run. | as L3 | #626 Phase 3, #1017, #1134 |
 | later | Server-side evaluation for Viewers when no editor is online; app-hosted sessions through upstream's relay for people without a team server; a second look at CRDTs once ids are stable everywhere, as the #5184 thread suggested. | | |
 
+## Decided
+
+Settled on 19 December 2026:
+
+- **Workers propose by default,** as upstream plans: their changes go to a Creator to accept.
+  Letting a Worker edit the shared copy directly is the team setting `may_edit_shared`, off by default.
+- **A session with unsaved changes stays parked until expiry.** It never saves a version by itself;
+  on expiry it becomes a fork.
+- **The server's service account holds the session's Git LFS lock,** so there's no gap when people
+  leave.
+- **Upstream, later:** offer `may_edit_shared` on #7684 and the team server as a `Link` host on #5184
+  once upstream resumes live co-editing, not before. Nothing is posted now.
+
 ## Open questions
 
-1. **Workers edit directly or propose?** The proposal is directly by default (they can already save
-   versions in Teams), with upstream's propose mode as a team setting. Or should we match upstream
-   and have Workers propose by default?
-2. **A parked session with unsaved changes:** keep it parked until expiry (proposed), or save a
-   version as soon as the last person leaves, with a note saying so?
-3. **Who holds the LFS lock:** the server's service account for every session (proposed, no gap
-   when people leave), or the lead's own account, so the host shows a person's name?
-4. **The commit for a version saved in a session:** the person who saved as the author (proposed),
+1. **The commit for a version saved in a session:** the person who saved as the author (proposed),
    with the other members as `Co-authored-by` lines, or only the one author?
-5. **Expiry for a parked session:** the same expiry as any reservation, or its own setting? And
+2. **Expiry for a parked session:** the same expiry as any reservation, or its own setting? And
    should a Creator be able to save the fork somewhere other than next to the original?
-6. **Two people in one sketch:** not at the same time in the first phases (claims). Is that enough
+3. **Two people in one sketch:** not at the same time in the first phases (claims). Is that enough
    for how the team works, or is it the first thing people will ask for?
-7. **The version gate:** the exact release for everyone who edits (proposed), with anyone else as a
+4. **The version gate:** the exact release for everyone who edits (proposed), with anyone else as a
    Viewer?
-8. **Upstream:** do we offer `may_edit_shared` on #7684, and the server as a `Link` host on #5184,
-   once upstream picks live co-editing up again? Nothing goes upstream until you say so.
 
 ## Risks
 
