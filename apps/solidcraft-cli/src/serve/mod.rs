@@ -1573,11 +1573,11 @@ mod tests {
 
     #[test]
     fn each_call_needs_the_scope_it_says() {
-        assert_eq!(needed_scope("GET", "/api/v1/files/a.solidcraft"), "read");
+        assert_eq!(needed_scope("GET", "/api/v1/files/"), "read");
         assert_eq!(needed_scope("POST", "/api/v1/presence"), "read");
-        assert_eq!(needed_scope("POST", "/api/v1/reservations/a.solidcraft"), "reserve");
-        assert_eq!(needed_scope("DELETE", "/api/v1/reservations/a.solidcraft"), "reserve");
-        assert_eq!(needed_scope("PUT", "/api/v1/files/a.solidcraft"), "write");
+        assert_eq!(needed_scope("POST", "/api/v1/reservations/"), "reserve");
+        assert_eq!(needed_scope("DELETE", "/api/v1/reservations/"), "reserve");
+        assert_eq!(needed_scope("PUT", "/api/v1/files/"), "write");
         assert_eq!(needed_scope("POST", "/mcp"), "write");
     }
 }

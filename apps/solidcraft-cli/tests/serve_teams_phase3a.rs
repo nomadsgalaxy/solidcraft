@@ -253,7 +253,7 @@ fn desktop_sign_in_issues_a_device_that_acts_like_a_personal_token_and_dies_when
     assert_eq!(meta.json()["token_endpoint"], json!(format!("{issuer}/oauth/token")));
     assert_eq!(meta.json()["code_challenge_methods_supported"], json!(["S256"]));
     let info = call(a, "ann", "GET", "/api/v1/info", Value::Null).json();
-    assert_eq!((info["api"].clone(), info["capabilities"]["native_sign_in"].clone()), (json!(3), json!(true)));
+    assert_eq!((info["api"].clone(), info["capabilities"]["native_sign_in"].clone()), (json!(4), json!(true)));
     assert_eq!(info["capabilities"]["comments"]["max_reply"], json!(4000));
 
     // The approval page needs a browser sign-in, and never redirects for a bad client or address.
