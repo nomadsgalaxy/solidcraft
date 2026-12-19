@@ -56,7 +56,7 @@ fn start_with(root: &Path, token: Option<&str>) -> Server {
     std::fs::write(root.join("access.toml"), "admins = [\"boss@example.com\"]\n").unwrap();
     std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
-        .args(["serve", "--listen", "127.0.0.1:0", "--auth", "proxy"])
+        .args(["serve", "--listen", "127.0.0.1:0", "--pdm", "on", "--auth", "proxy"])
         .arg("--dir")
         .arg(root.join("data"))
         .arg("--access")

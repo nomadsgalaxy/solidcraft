@@ -146,29 +146,36 @@ so a page on another site can't make the browser use the token (no CSRF).
 
 ## The PDM switch (`--pdm on|off`)
 
-Everything that makes this a PDM is one switch, chosen when you install the server: people
+Everything that makes this a PDM sits behind one switch, chosen when you install the server: people
 signing in, Teams, versions, reservations, compare, presence and where-used, comments and shares,
-and outside apps (plugins) signing in. `--pdm on` (or `SOLIDCRAFT_PDM=on` in the environment, which
-is how the Docker and other install scripts should set it) turns all of it on together and is the
-same as `--auth proxy` with Teams. It still needs the sign-in options below (`--state`,
-`--proxy-secret-file` and so on), because people have to sign in somewhere.
+and outside apps (plugins) signing in. It's off by default.
 
-`--pdm off` is the simple server: one token and the folder, nothing else. None of the PDM's calls
-exist (they answer 404), there are no Teams files in `--state`, and the browser app shows no Teams
-pages. Asking for a PDM piece with the switch off (`--auth proxy`, `--teams`) is an error rather
-than a server that quietly runs without it, and so is `--pdm on` with `--no-teams`.
+- **Off** (the default, or `--pdm off`): the simple server. One token and the folder, nothing else.
+  None of the PDM's calls exist (they answer 404), nothing PDM-shaped is written to `--state`, and
+  the browser app shows no Teams pages.
+- **On** (`--pdm on`, or `SOLIDCRAFT_PDM=on` in the environment, which is how the Docker and other
+  install scripts should set it): several people sign in (`--auth proxy` is implied) and Teams is
+  on. It still needs the sign-in options below (`--state`, `--proxy-secret-file` and so on),
+  because people have to sign in somewhere. `--no-teams` keeps the people and the access file
+  without Teams, the way servers ran before Teams.
 
-Leave the switch out and serve does what `--auth` says, as it always has. A build without the
-`teams` cargo feature can't turn the PDM on.
+Asking for a PDM piece while the switch is off (`--auth proxy`, `--teams`, `--access` and the other
+sign-in options) is an error rather than a server that quietly runs without it, and so is `--pdm
+on` with `--auth token`. A build without the `teams` cargo feature can't turn the PDM on.
 
 `GET /api/v1/capabilities` (no sign-in) and `GET /api/v1/info` say which server it is as `mode`:
-`simple`, `people` (`--auth proxy --no-teams`: several people with the access file only) or `pdm`.
-The API description (`/api/v1/openapi.json`) lists, for each call, the modes it exists in.
+`simple`, `people` (`--pdm on --no-teams`) or `pdm`. The API description (`/api/v1/openapi.json`)
+lists, for each call, the modes it exists in.
+
+**Upgrading a server that uses Teams or `--auth proxy` today:** add `--pdm on` to its command line
+(or `SOLIDCRAFT_PDM=on` to its environment) before you upgrade. Without it the new release refuses
+to start with `--auth proxy`, so nobody gets the simple server by surprise; with it, nothing else
+changes and your `--state` is used as before.
 
 ## Several people (`--auth proxy`)
 
 Off by default: `--auth token` (one token, everyone is the same person) stays the default and
-needs none of this. With `--auth proxy`, people sign in at a reverse proxy in front of `serve`, the
+needs none of this. With the PDM on (`--pdm on`), people sign in at a reverse proxy in front of `serve`, the
 way open question 2 below leaves SSO and OIDC to the proxy, and `serve` decides what each person
 may reach.
 
@@ -231,7 +238,7 @@ oauth2-proxy --http-address 127.0.0.1:4180 --upstream http://127.0.0.1:8787 \
   --email-domain '*' --cookie-secret-file … --cookie-secure --redirect-url https://cad.example.com/oauth2/callback \
   --pass-user-headers --skip-auth-route '^/mcp' --skip-auth-route '^/api/v1/health$' \
   --alpha-config … # or a static header: X-Serve-Proxy-Secret
-solidcraft-cli serve --auth proxy --dir /srv/designs --web /srv/solidcraft-web --access /etc/solidcraft/access.toml \
+solidcraft-cli serve --pdm on --dir /srv/designs --web /srv/solidcraft-web --access /etc/solidcraft/access.toml \
   --state /var/lib/solidcraft --proxy-secret-file /etc/solidcraft/proxy-secret
 ```
 
@@ -276,7 +283,7 @@ Anything else answers `415`, so a repository's code, keys or notes are never ser
 
 ## Versions, retention and compare (Teams)
 
-With Teams on (`--auth proxy` and `--state`), every save through the API keeps the bytes it was
+With Teams on (`--pdm on`), every save through the API keeps the bytes it was
 sent as a numbered version, and people can reserve a file so nobody else saves over it.
 [docs/design/hub-sources.md](design/hub-sources.md#whats-built-versions-reservations-compare) has
 the whole picture. This is the part an admin sets up.
@@ -541,6 +548,8 @@ and a design saved with it is listed and reads back.
 - **The Docker image** updates with `docker compose pull && docker compose up -d`. MCP sessions
   end on restart; saved designs don't.
 - **Tokens** change by editing the file or env file and restarting the server.
+- **The PDM switch** is off by default from this release: a server started with `--auth proxy`
+  needs `--pdm on` (or `SOLIDCRAFT_PDM=on`) added before the upgrade (see "The PDM switch").
 
 ## Open questions for the owner
 

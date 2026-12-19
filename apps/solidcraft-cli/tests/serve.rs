@@ -536,7 +536,7 @@ fn start_people_with(tag: &str, access: &str, more: &[&str], prepare: impl FnOnc
     let (access_file, secret, state) = (dir.0.join("access.toml"), dir.0.join("proxy-secret"), dir.0.join("state"));
     std::fs::write(&access_file, access).unwrap();
     std::fs::write(&secret, format!("{PROXY_SECRET}\n")).unwrap();
-    let mut args: Vec<std::ffi::OsString> = ["--auth", "proxy", "--access"].iter().map(|a| a.into()).collect();
+    let mut args: Vec<std::ffi::OsString> = ["--pdm", "on", "--auth", "proxy", "--access"].iter().map(|a| a.into()).collect();
     args.push(access_file.into());
     args.push("--state".into());
     args.push(state.into());
@@ -763,7 +763,7 @@ fn an_email_under_two_users_stops_the_start() {
     std::fs::write(&access, "[users.a]\nemails = [\"x@e.com\"]\n[users.b]\nemails = [\"X@E.com\"]\n").unwrap();
     std::fs::write(&secret, PROXY_SECRET).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
-        .args(["serve", "--listen", "127.0.0.1:0", "--auth", "proxy", "--dir"])
+        .args(["serve", "--listen", "127.0.0.1:0", "--pdm", "on", "--auth", "proxy", "--dir"])
         .arg(&dir.0)
         .arg("--access")
         .arg(&access)
@@ -792,9 +792,10 @@ fn several_people_need_the_proxys_settings() {
         assert!(!out.status.success(), "{args:?} started");
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    assert!(run(&["--auth", "proxy"]).contains("--proxy-secret-file"));
-    assert!(run(&["--access", "x.toml"]).contains("--auth proxy"));
-    assert!(run(&["--auth", "proxy", "--no-token"]).contains("--no-token"));
+    assert!(run(&["--pdm", "on"]).contains("--proxy-secret-file"));
+    assert!(run(&["--auth", "proxy"]).contains("the PDM is off"));
+    assert!(run(&["--access", "x.toml"]).contains("--pdm on"));
+    assert!(run(&["--pdm", "on", "--no-token"]).contains("--no-token"));
     assert!(run(&["--auth", "magic"]).contains("--auth magic"));
 }
 
@@ -1195,6 +1196,8 @@ can = "write"
     std::fs::write(&changed, "admins = [\"ann@example.com\"]\n").unwrap();
     let secret = after.data.parent().unwrap().join("proxy-secret");
     let args: Vec<std::ffi::OsString> = vec![
+        "--pdm".into(),
+        "on".into(),
         "--auth".into(),
         "proxy".into(),
         "--access".into(),

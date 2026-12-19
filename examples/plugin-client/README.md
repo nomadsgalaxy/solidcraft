@@ -57,7 +57,7 @@ finally:
 
 ## Testing it
 
-`integration_test.py` runs every call against a real server started with `--auth proxy`. It plays
+`integration_test.py` runs every call against a real server started with `--pdm on`. It plays
 the signed-in browser itself, sending the sign-in proxy's headers:
 
 ```sh

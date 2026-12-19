@@ -43,7 +43,7 @@ fn start(root: &Path) -> Server {
     std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
     let r = |n: &str| root.join(n).to_string_lossy().into_owned();
     let (access, state, secret) = (r("access.toml"), r("state"), r("proxy-secret"));
-    spawn(root, &["--auth", "proxy", "--access", &access, "--state", &state, "--proxy-secret-file", &secret], None).unwrap()
+    spawn(root, &["--pdm", "on", "--access", &access, "--state", &state, "--proxy-secret-file", &secret], None).unwrap()
 }
 
 /// `serve` with `args` and `SOLIDCRAFT_PDM` set to `pdm`; `Err`: what it said when it stopped.
@@ -126,12 +126,13 @@ fn the_python_reference_client_works_against_a_real_server() {
     assert!(out.status.success(), "integration_test.py failed: {}", String::from_utf8_lossy(&out.stdout));
 }
 
-/// The PDM switch (docs/server-edition.md, "The PDM switch"): off, serve is the simple server with
-/// none of the PDM's calls; on, all of them, and both say which they are.
+/// The PDM switch (docs/server-edition.md, "The PDM switch"): off, which is the default, serve is
+/// the simple server with none of the PDM's calls; on, all of them, and both say which they are.
 #[test]
 fn the_pdm_switch_turns_every_pdm_piece_on_or_off_together() {
     let dir = TempDir::new("pdm");
-    let simple = spawn(&dir.0, &["--no-token"], Some("off")).unwrap();
+    // Nothing said: off.
+    let simple = spawn(&dir.0, &["--no-token"], None).unwrap();
     let (status, text) = as_person(&simple.addr, "nobody@example.org", "GET", "/api/v1/capabilities", "");
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("\"mode\":\"simple\""), "{text}");
@@ -149,10 +150,12 @@ fn the_pdm_switch_turns_every_pdm_piece_on_or_off_together() {
     }
     drop(simple);
     // Off refuses the PDM's own options rather than quietly running without them.
-    let refused = spawn(&dir.0, &["--auth", "proxy"], Some("off")).err().unwrap_or_default();
-    assert!(refused.contains("the PDM is off"), "{refused}");
-    let refused = spawn(&dir.0, &["--pdm", "on", "--no-teams"], None).err().unwrap_or_default();
-    assert!(refused.contains("--pdm on"), "{refused}");
+    for (args, pdm) in [(&["--auth", "proxy"][..], None), (&["--auth", "proxy"][..], Some("off")), (&["--teams"][..], None)] {
+        let refused = spawn(&dir.0, args, pdm).err().unwrap_or_default();
+        assert!(refused.contains("--pdm on"), "{args:?} {pdm:?}: {refused}");
+    }
+    let refused = spawn(&dir.0, &["--pdm", "on", "--auth", "token"], None).err().unwrap_or_default();
+    assert!(refused.contains("--auth token"), "{refused}");
 
     let pdm = start(&dir.0);
     let (_, text) = as_person(&pdm.addr, "boss@example.org", "GET", "/api/v1/capabilities", "");

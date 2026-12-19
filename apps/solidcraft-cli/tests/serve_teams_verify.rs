@@ -65,7 +65,7 @@ fn serve_args(root: &Path, access: &str, more: &[&str]) -> Vec<std::ffi::OsStrin
     std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
     let mut args: Vec<std::ffi::OsString> = vec!["serve".into(), "--listen".into(), "127.0.0.1:0".into(), "--dir".into(), root.join("data").into()];
     for (flag, value) in
-        [("--auth", "proxy".into()), ("--access", access_file), ("--state", root.join("state")), ("--proxy-secret-file", root.join("proxy-secret"))]
+        [("--pdm", "on".into()), ("--auth", "proxy".into()), ("--access", access_file), ("--state", root.join("state")), ("--proxy-secret-file", root.join("proxy-secret"))]
     {
         args.push(flag.into());
         args.push(value.into());

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs solidcraft_client.py against a real SolidCraft server started with `--auth proxy`.
+"""Runs solidcraft_client.py against a real SolidCraft server started with `--pdm on`.
 
     python3 integration_test.py --server http://127.0.0.1:PORT --proxy-secret SECRET --user member@example.org
 

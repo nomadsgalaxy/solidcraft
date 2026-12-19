@@ -49,7 +49,7 @@ const DEFAULT_MAX_UPLOAD: u64 = 256 << 20;
 /// The largest JSON body of a token call.
 const MAX_SMALL_BODY: u64 = 4096;
 
-pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] [--pdm on|off] ...\n      (several people: they sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
+pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --pdm on --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] ...\n      (the PDM, off unless --pdm on or SOLIDCRAFT_PDM=on: several people sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
 
 const OPTIONS: &[&str] = &[
     "--dir",
@@ -158,28 +158,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .unwrap_or(DEFAULT_LISTEN)
         .parse()
         .map_err(|_| "serve: --listen wants ADDRESS:PORT, such as 127.0.0.1:8787 or 100.101.102.103:8787".to_string())?;
-    // The PDM (docs/server-edition.md, "The PDM switch"): people, Teams, versions, reservations,
-    // presence and outside apps, all on or all off. Not given: as `--auth` says.
+    // The PDM (docs/server-edition.md, "The PDM switch"): people signing in, Teams, versions,
+    // reservations, presence and outside apps. Off unless `--pdm on` or SOLIDCRAFT_PDM=on.
     let env_pdm = std::env::var(PDM_ENV).ok().filter(|v| !v.trim().is_empty());
     let pdm = match one("--pdm")?.map(str::to_string).or(env_pdm).as_deref().map(str::trim) {
-        None => None,
-        Some("on") => Some(true),
-        Some("off") => Some(false),
+        None | Some("off") => false,
+        Some("on") => true,
         Some(other) => return Err(format!("serve: --pdm {other}: `on` or `off` (or {PDM_ENV})")),
     };
     let proxy_mode = match (one("--auth")?, pdm) {
-        (Some("token"), Some(true)) => return Err("serve: --pdm on is several people: leave out --auth token".into()),
-        (Some("proxy"), Some(false)) => return Err("serve: the PDM is off (--pdm off): --auth proxy needs it on".into()),
-        (None, Some(on)) => on,
-        (None | Some("token"), _) => false,
-        (Some("proxy"), _) => true,
+        (Some("token"), true) => return Err("serve: --pdm on is several people signing in: leave out --auth token".into()),
+        (Some("proxy"), false) => {
+            return Err("serve: the PDM is off: --auth proxy is part of it, so add --pdm on (or SOLIDCRAFT_PDM=on)".into());
+        }
+        (None | Some("token" | "proxy"), on) => on,
         (Some(other), _) => return Err(format!("serve: --auth {other}: `token` (one token, the default) or `proxy` (several people)")),
     };
-    if pdm == Some(true) && (args.iter().any(|a| a == "--no-teams") || !cfg!(feature = "teams")) {
-        return Err("serve: --pdm on turns every PDM piece on: leave out --no-teams (and build with the `teams` feature)".into());
+    if pdm && !cfg!(feature = "teams") {
+        return Err("serve: this build has no PDM (the `teams` cargo feature)".into());
     }
     if args.iter().any(|a| a == "--teams") && !proxy_mode {
-        return Err("serve: --teams is for several people: add --auth proxy".into());
+        return Err("serve: --teams is part of the PDM: add --pdm on".into());
     }
     if args.iter().any(|a| a == "--teams") && args.iter().any(|a| a == "--no-teams") {
         return Err("serve: give --teams or --no-teams, not both".into());
@@ -190,7 +189,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let people_flags = ["--access", "--state", "--proxy-secret-file", "--user-header", "--groups-header", "--trusted-proxy"];
     if !proxy_mode && let Some(f) = people_flags.iter().find(|f| args.iter().any(|a| a == *f)) {
-        return Err(format!("serve: {f} is for several people: add --auth proxy"));
+        return Err(format!("serve: {f} is for several people, part of the PDM: add --pdm on"));
     }
     let token = if proxy_mode {
         if args.iter().any(|a| a == "--no-token") {

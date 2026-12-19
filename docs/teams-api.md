@@ -6,8 +6,9 @@ move, and the audit log. Phase 2 ([below](#phase-2-collaboration)) adds comments
 (`/s/<token>`), the meshes-only viewer, activity and notifications, guests and where a member's
 role comes from. Version history, milestones and reservations come in phase 3 and aren't here yet.
 
-Teams is a cargo feature of `solidcraft-cli` (`teams`, on by default) and a runtime switch. It's on
-with `--auth proxy` unless `--no-teams` is given. With `--auth token` there's one person, so `/teams`
+Teams is a cargo feature of `solidcraft-cli` (`teams`, on by default) and part of the PDM switch
+(docs/server-edition.md, "The PDM switch"), which is off by default. It's on with `--pdm on` unless
+`--no-teams` is given. With `--auth token` there's one person, so `/teams`
 and every call below answer 404.
 
 ## Who sees what
@@ -694,7 +695,7 @@ hands a one-use code to a listener the app runs on `127.0.0.1` (or `[::1]`). The
 code for tokens with PKCE (RFC 7636, S256 only). There's no client secret, no embedded web view,
 and the server never sees the person's password.
 
-Desktop sign-in needs `--auth proxy` (people) and works with Teams on or off.
+Desktop sign-in needs the PDM on (`--pdm on`) and works with Teams on or off.
 
 ### Discovery: `GET /.well-known/oauth-authorization-server`
 
