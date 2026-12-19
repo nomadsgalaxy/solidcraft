@@ -1,13 +1,20 @@
-# Live sessions: several people in one team design at once
+# Live sessions: several people in one design at once
 
-Status: design only, nothing is built. This is an outline to argue with, not a settled plan. It
-comes after the PDM work it depends on: server versions and reservations, Git behind the team server
-with review and reservation expiry, and the plugin API, all of them live
-([hub-sources.md](hub-sources.md), [permissions.md](permissions.md)).
+Status: design only, nothing is built. This is an outline to argue with, not a settled plan.
+
+There are two modes, built from the same building blocks:
+
+- **Team server:** a SolidCraft Server with the PDM on holds the session, and Teams decides who's
+  in. This comes after the PDM work it depends on: server versions and reservations, Git behind the
+  team server with review and reservation expiry, and the plugin API, all of them live
+  ([hub-sources.md](hub-sources.md), [permissions.md](permissions.md)).
+- **Hosted by a friend:** someone hosts a design from their own SolidCraft and sends invites. No
+  Teams, no admin, no PDM screens, and no PDM data on disk ([Hosting for friends](#hosting-for-friends)).
 
 The short version:
 
-- A **live session** is one shared working copy of one team design, held by the team server. Open a
+- A **live session** is one shared working copy of one design, held by the team server or by a
+  friend's SolidCraft. Open a
   design someone else is editing and you join them: you see their edits land as they make them,
   where they're working and what they have selected. Creators edit the shared copy; Workers propose
   changes that a Creator accepts, as upstream planned.
@@ -20,6 +27,9 @@ The short version:
   (what a command changed, from the design compare in #7683), never as commands to replay; roles
   are #7684's **Creator, Worker and Viewer**; meshes travel in #7685's codec. The server side,
   where Teams decides who's in and the server keeps the order, is ours.
+- **Sign-in and device tokens, invites, presence, reservations, the session's ordering and journal,
+  and the client** are standalone building blocks. The PDM uses them; it doesn't own them. `--pdm on`
+  turns on Teams, permissions, versions, Git and the admin pages, not the blocks underneath.
 - Outside the session, people see "Live: Ann, Bob" next to Opened by and Reserved by, and the file
   is read-only for them until they join. Git users see the LFS lock. A plugin for another CAD
   program can see all of that but can't join.
@@ -28,14 +38,16 @@ The short version:
 
 1. [What it is, and what it isn't](#what-it-is-and-what-it-isnt)
 2. [Words](#words)
-3. [How it sits on upstream's direction](#how-it-sits-on-upstreams-direction)
-4. [The server's part](#the-servers-part)
-5. [Locks and Git](#locks-and-git)
-6. [Desktop, web and plugins](#desktop-web-and-plugins)
-7. [Phases](#phases)
-8. [Decided](#decided)
-9. [Open questions](#open-questions)
-10. [Risks](#risks)
+3. [Building blocks, and what the PDM switch turns on](#building-blocks-and-what-the-pdm-switch-turns-on)
+4. [How it sits on upstream's direction](#how-it-sits-on-upstreams-direction)
+5. [The server's part](#the-servers-part)
+6. [Locks and Git](#locks-and-git)
+7. [Hosting for friends](#hosting-for-friends)
+8. [Desktop, web and plugins](#desktop-web-and-plugins)
+9. [Phases](#phases)
+10. [Decided](#decided)
+11. [Open questions](#open-questions)
+12. [Risks](#risks)
 
 ## What it is, and what it isn't
 
@@ -72,9 +84,9 @@ What it isn't:
   proposed and what every comparable tool its research found does.
 - **Not a new history.** The session's changes aren't commits or versions. History is still server
   versions, and Git behind them.
-- **Not for every file.** Only `.solidcraft` designs on a team server. Local files, plain Git hubs and
-  folder hubs don't go live, and nor do other file types (drawings exported as PDF, STEP, files from
-  other CAD programs).
+- **Not for every file.** Only `.solidcraft` designs: on a team server, or a design someone hosts
+  from their own computer. Other file types (drawings exported as PDF, STEP, files from other CAD
+  programs) don't go live.
 
 ## Words
 
@@ -88,11 +100,47 @@ Words from the PDM RFC (#24799) where they mean the same thing, so the two read 
 | **Change** | One undo step's effect on the design: the design compare of before and after (#7683), with the base it was made on. Never the command itself. |
 | **Head** | The session's current state: the version it started from plus every change accepted since. |
 | **Proposal** | A Worker's changes, kept apart from the head and shown to everyone as a ghost until a Creator accepts or declines them. Upstream's "own changeset" for a Worker. |
+| **Host** | Whatever holds the session and orders its changes: the team server, or the SolidCraft of the friend who started it. |
+| **Invite** | A link or short code that lets someone join a friend-hosted session once, with a role. Redeeming it gives that device its own token. |
+| **Device token** | The token one device uses to talk to a host, from signing in or from an invite. Each can be revoked on its own. |
 | **Claim** | "Ann is editing Sketch 3": a short-lived mark that keeps others from starting to edit the same feature or sketch at the same time. |
 | **Parked** | A session nobody is in any more that still has unsaved changes. It keeps its reservation and lock. |
 | **Fork** | A design saved next to the original, as `<name> (live session, <date>).solidcraft`, rather than on top of it. The same thing as the conflict chooser's Keep both. |
 | **Reservation** | Our server's check-out ([hub-sources.md](hub-sources.md#whats-built-versions-reservations-compare)). The RFC's "check-out" is the same idea. |
 | **Version** | A server version, made by an explicit Save. The RFC's "revision" maps on to it once release states exist. |
+
+## Building blocks, and what the PDM switch turns on
+
+The pieces a live session needs are wanted in two places: by the PDM on a team server, and by a
+friend hosting a design from their own computer with nothing else set up. So they're built as
+standalone blocks that the PDM uses, not as parts of the PDM.
+
+| Block | What it does | Team server (PDM on) | Hosted by a friend (PDM off) |
+|---|---|---|---|
+| **Sign-in and device tokens** | Who's talking: a token per device, revoked one at a time; the device-code and PKCE flows that already exist; invites redeemed for a device token | Teams accounts sign in, as now | invites only, no accounts |
+| **Invites** | A link or short code with a role, a use count and a time limit, stored only as an HMAC, spent once (the rules from the #5184 review) | share links and Teams invites can use the same block | how friends join |
+| **Presence** | Who's in, colour, what they have open and selected, claims; latest-wins, in memory, with a timeout | Opened by, and the session's presence | the session's presence |
+| **Reservations and locks** | One holder per file, refreshed by heartbeat, with an optional mirror to a Git LFS lock or a lock file next to the design | the server's reservations, mirrored to LFS | the host's reservation of its own file |
+| **Session ordering and journal** | The one ordering point, the counter, the journal on disk, replay after a restart, parking | in the server | in the host's app |
+| **The client** | A UI-free client for all of the above: connect, join, send changes, receive them, presence, reconnect | used by the app, the web app, the CLI and plugins | the same client |
+
+The blocks sit below the UI (the client builds for wasm, like everything below the apps), and the
+network listener is native-only. Each has its own state folder and none of them needs Teams data,
+so the same code runs inside `solidcraft-cli serve` and inside the desktop app.
+
+**The PDM switch.** On the `hub-api` branch, `--pdm on|off` currently gates presence and
+reservations along with Teams. That changes: the blocks are available in every mode, and
+`--pdm on` turns on the PDM itself.
+
+| | PDM off (`simple`) | PDM on (`pdm`) |
+|---|---|---|
+| Device tokens, invites, presence, reservations, sessions, the client | yes | yes |
+| Teams, the permission resolver, versions, compare, Git, comments, shares, the admin pages, outside apps signing in | no (404, as now) | yes |
+| What's written to disk | the blocks' own state: tokens as digests, reservations, session journals | that, plus the PDM's `--state` |
+
+A design hosted from the app runs the blocks with the PDM off. Nothing PDM-shaped is written, and
+the app shows no Teams pages. That's also why the host mode can later move a session onto a team
+server without changing what's on the wire.
 
 ## How it sits on upstream's direction
 
@@ -165,23 +213,22 @@ posted now.
 
 ### Where the session lives
 
-Two ways to run it, both behind the same `Link` interface:
+Two ways to run it, from the same blocks and behind the same `Link` interface:
 
-| | The server hosts (proposed) | An app hosts, the server relays |
+| | The team server hosts | A friend's app hosts |
 |---|---|---|
-| Who orders changes | the team server | the first person's app |
-| When the host leaves | nothing happens; the session goes on | the session moves to someone else's app, or ends |
-| Server restart | the session reloads from its journal | the session survives if the host's app does; the relay reconnects |
-| Saving | the server already has the head; Save is a server write | the host's app uploads, as a Save does today |
-| Reservation and LFS lock | the server holds them for the session | the host's app holds them, so they move when the host does |
-| Browser members | join over `wss://` on the server's own origin | the same, through the relay |
-| The server sees the design | yes, as it already does | it doesn't need to (sealed frames) |
-| Server work | applying changes to the design's JSON and checking them; no geometry | forwarding frames |
+| Who orders changes | the team server | the host's app |
+| Who may join | Teams, through the resolver | whoever redeems an invite |
+| When the host leaves | nothing happens; the session goes on | the session pauses or ends ([below](#when-the-host-leaves)) |
+| Restart | the session reloads from its journal | the same, when the host opens SolidCraft again |
+| Saving | a server version | the host's file on the host's disk |
+| The lock | a reservation, mirrored to the Git LFS lock | the host's reservation, plus a lock file or the host's own LFS lock where there is one |
+| Browser members | over `wss://` on the server's own origin | only through a relay or a tunnel with TLS, later |
+| Work for the host | applying changes to the design's JSON and checking them; no geometry | the same, inside the app |
 
-The server holding the session wins for Teams because everything that has to survive a person
-leaving (the lock, the copy, the order) is already on the server. The relay mode matters for people
-working without a team server, and that's upstream's job, so we'd only keep the client compatible
-with it.
+For Teams, the server holds the session because everything that has to survive a person leaving
+(the lock, the copy, the order) is already there. For friends, the person hosting is the obvious
+place: it's their file, and there's nothing else to set up.
 
 **The server doesn't evaluate geometry at first.** It applies each change to the design's JSON,
 checks it the way opening a file does (the same reader, caps and finite checks), and passes it on.
@@ -363,11 +410,112 @@ Undo in a session undoes **my** last change, never the session's.
 The listing and `GET /item` gain one optional field, `live`, so older clients keep working and just
 see Reserved by.
 
+## Hosting for friends
+
+The same session, with no team server. Someone opens a design in their own SolidCraft and picks
+**Host this design** (a command, `live.host`, like everything else). Their app runs the blocks with
+the PDM off: a small listener, the ordering and journal, presence and the reservation. Nothing else
+is installed and no PDM data is written.
+
+### How friends join
+
+- **Invites.** The host makes an invite: a link, or a short code to type, that carries the host's
+  address, a secret and the role it gives. The host picks the role (Worker or Viewer), how many uses
+  (one by default) and how long it lasts (a day by default, 30 days at most). The secret is kept only
+  as an HMAC and compared in constant time, as the #5184 review asked.
+- **Joining** opens the design in the friend's SolidCraft and asks first, showing who's hosting, the
+  design's name and the role. Redeeming the invite gives that device its own token, from the same
+  device-token block a team server uses. From then on the friend reconnects with that token, and the
+  invite can expire without throwing anyone out.
+- **Taking it back.** The host sees every device in the session and can remove one, which revokes
+  its token at once. Deleting an invite stops new joins and leaves people who already joined alone.
+
+### How friends are identified
+
+There are no accounts. Each person is:
+
+- **a display name** they pick when they join, unique in the session (upstream's rule: someone who
+  joins later with a name already in use is asked to change theirs);
+- **a colour** the host gives them, kept for that design;
+- **a device key** made the first time they join anything, with a short fingerprint shown next to
+  their name the first time the host sees them, so a friend can check it over a call. It's the same
+  kind of key upstream plans to sign frames with.
+
+The host keeps the member list (name, colour, role, `may_present`, `may_edit_shared`, device key)
+in its own app data, next to the design's session journal, never inside the design file. It's the
+same list #7684 reads, so the roles work unchanged.
+
+### Roles
+
+- **The host is the Creator.** They can make another member a Creator too, which lets that person
+  accept proposals and manage invites while the host is there.
+- **Friends are Workers or Viewers,** as the invite said. Workers propose by default, as on a team
+  server; the host can turn on `may_edit_shared` for a friend who should edit directly, which for a
+  small group of friends will often be the first thing they do.
+- **Viewers** get meshes only, exactly as on a team server.
+
+### Who orders changes
+
+The host's app. It runs the same ordering block the server runs: one counter, written to the
+journal before a change is passed on, re-run or refusal for a change on an old base, proposals and
+undo per person as above. The host's own edits go through it too, so the host gets no shortcut that
+could put them out of order.
+
+### The lock when there's no Git
+
+The file is on the host's disk, so the host's app holds the reservation for as long as it hosts.
+
+- **A plain file:** the reservation lives in the host's app, and the session's tab is the only one
+  that can save it. If the file sits in a shared or synced folder, the app also writes the folder
+  hub's advisory lock file (`<name>.solidcraft.lock`, with who and since when) so other SolidCraft
+  users of that folder see it's taken.
+- **A file in a Git checkout with LFS locking:** the host takes the LFS lock as themselves, through
+  their own `git`, the way the desktop Git hub would. There's no service account here, and the host
+  never leaves the session without leaving the lock, so there's no handover gap.
+- **No expiry while hosting.** As on a team server, a live session's reservation doesn't expire.
+
+### Saving
+
+Save writes the head to the host's file on the host's disk, through the host's normal save (so a
+Git checkout gets a normal local commit, and nothing is pushed). A Creator who isn't the host can
+press Save, and the host's app does the write. A Worker or Creator can also **Save a copy** to their
+own computer at any time; that's a fork, and it says so. Viewers can't save or export, as #7684
+already decides. There are no server versions in this mode; the journal and local recovery are the
+safety net.
+
+### When the host leaves
+
+The host is the ordering point, so when the host's app goes away the session can't take changes.
+
+- **The host closes the design or quits:** the app asks whether to save first. Friends see "Ann
+  stopped hosting", their copy turns read-only, and anything they hadn't sent yet stays with them,
+  with **Save a copy** offered. Unsaved session changes stay in the host's journal; when the host
+  opens the design again, they can resume hosting and the same invites and device tokens still work.
+- **The host's app crashes or the connection drops:** friends see "Reconnecting to Ann" and keep
+  their unsent edits. When the host comes back (the app restarts from the journal), they reconnect
+  and send them, re-run or refused as usual.
+- **Handing hosting to someone else** (sending the head, journal and member list to a friend's app so
+  the session goes on without the host) is a later phase. It needs every friend to be able to reach
+  the new host, which on home networks often isn't true.
+- **Moving to a team server** later is the same move: the blocks and the wire are the same, so a
+  session started between friends could be handed to a server once there's one.
+
+### Reaching the host
+
+- **On the same network or a VPN** the friend connects straight to the host's address and port. The
+  listener binds only while hosting, always needs a device token, and uses the same caps and
+  decoders as the server.
+- **Across the internet** something has to be in the middle, as the #5184 thread found. The options
+  are the host's own tunnel (Tailscale and friends), or upstream's relay that forwards sealed frames
+  once it exists. Both go behind the same `Link`.
+- **The browser** can't open a plain `ws://` connection to someone's computer from an `https://`
+  page, so browser friends need the relay or a tunnel with TLS. That's a later phase.
+
 ## Desktop, web and plugins
 
 - **Desktop app:** a full member. Opening a design from the Hub joins its session if there is one.
   The Collaboration window from upstream's plan lists members with their roles, claims and the show
-  and hide switches. Local files never go live.
+  and hide switches. It can also host a design for friends, and join one with an invite.
 - **Web app:** joins over `wss://` on the server's own origin, so there's no mixed-content problem.
   The engine is the same code built for wasm, so it evaluates the same way, only slower: it shows
   the author's meshes first and its own evaluation when that's ready. On a design too big for the
@@ -387,17 +535,19 @@ see Reserved by.
 
 The starting point is the PDM done and live: server versions and reservations, Git behind the team
 server with LFS lock mirroring, review branches and reservation expiry, and the plugin API. Each
-phase is useful on its own.
+phase is useful on its own. B0 comes first because both modes stand on it, and each L phase lands
+for friends at the same time where it applies: the column says what the friend-hosted mode gets.
 
-| Phase | What | Needs from the PDM | Needs from upstream |
-|---|---|---|---|
-| L0 | **Live state in the API.** `live` on items and listings, "Live: …" in the Hub, the plugin API's new field and its `423`. No sessions yet, only the field and the rules for showing it. | presence (Opened by), reservations, the plugin API | nothing |
-| L1 | **Watch someone edit.** One person edits as today, holding the reservation. Others who open the design follow live, read-only: changes and meshes from the editor, through the server. Presence and claims shown. This is already useful for design reviews, and it's what the community server in upstream discussion #19513 found people needed first ("the second person watches and takes over when it's free"). | reservations, presence | #7683 (changes), #7685 (meshes), the wire envelope and `Link` |
-| L2 | **Pass the pen.** A session holds the reservation and LFS lock; one editor at a time, handed over by request. Journal, restart, parking, expiry to a fork, Save from the session, Git sync and review from a session's versions. | reservations with expiry, LFS lock mirroring, versions, Git sync and review | #7684 (roles, `may_present`) |
-| L3 | **Several editors.** Creators edit the shared copy together; Workers propose and a Creator accepts or declines. Changes on an old base re-run or refused, claims on features and sketches, undo per person, the version gate. | as L2 | #7683's `Touched` and `overlaps`, and What changed for reviewing a proposal; #7684's Worker rules; per-person undo in the engine (#5184 point 3) |
-| L4 | **Web, Viewers and the team setting.** Browser members, Viewers on meshes only from an editor's app, and `may_edit_shared` for teams that let Workers edit directly. | as L2, plus the team settings page | #7684's Viewer list for the browser build; `may_edit_shared` in #7684 if upstream takes it (we carry it ourselves until then) |
-| L5 | **Fewer re-runs.** A change on an old base that overlaps nothing since is applied without a re-run. | as L3 | #626 Phase 3, #1017, #1134 |
-| later | Server-side evaluation for Viewers when no editor is online; app-hosted sessions through upstream's relay for people without a team server; a second look at CRDTs once ids are stable everywhere, as the #5184 thread suggested. | | |
+| Phase | What | Needs from the PDM | Hosted by a friend | Needs from upstream |
+|---|---|---|---|---|
+| B0 | **Split out the blocks.** Device tokens and invites, presence, reservations and locks, the ordering and journal, and the client become standalone, used by the PDM rather than inside it. `--pdm` stops gating presence and reservations. No change people can see on a team server. | the existing sign-in, presence and reservations, moved | the blocks exist with the PDM off | nothing |
+| L0 | **Live state in the API.** `live` on items and listings, "Live: …" in the Hub, the plugin API's new field and its `423`. No sessions yet, only the field and the rules for showing it. | presence (Opened by), reservations, the plugin API | nothing: a hosted design has no listing to show it in | nothing |
+| L1 | **Watch someone edit.** One person edits as today, holding the reservation. Others who open the design follow live, read-only: changes and meshes from the editor, through the server. Presence and claims shown. This is already useful for design reviews, and it's what the community server in upstream discussion #19513 found people needed first ("the second person watches and takes over when it's free"). | reservations, presence | **Host to watch:** host a design on a LAN or VPN, friends join with an invite and follow read-only | #7683 (changes), #7685 (meshes), the wire envelope and `Link` |
+| L2 | **Pass the pen.** A session holds the reservation and LFS lock; one editor at a time, handed over by request. Journal, restart, parking, expiry to a fork, Save from the session, Git sync and review from a session's versions. | reservations with expiry, LFS lock mirroring, versions, Git sync and review | the host passes the pen; journal and resume after the host restarts; the lock file or the host's LFS lock; Save on the host's disk | #7684 (roles, `may_present`) |
+| L3 | **Several editors.** Creators edit the shared copy together; Workers propose and a Creator accepts or declines. Changes on an old base re-run or refused, claims on features and sketches, undo per person, the version gate. | as L2 | the same, from the same blocks | #7683's `Touched` and `overlaps`, and What changed for reviewing a proposal; #7684's Worker rules; per-person undo in the engine (#5184 point 3) |
+| L4 | **Web, Viewers and the team setting.** Browser members, Viewers on meshes only from an editor's app, and `may_edit_shared` for teams that let Workers edit directly. | as L2, plus the team settings page | `may_edit_shared` per friend; browser friends only through a relay or tunnel | #7684's Viewer list for the browser build; `may_edit_shared` in #7684 if upstream takes it (we carry it ourselves until then) |
+| L5 | **Fewer re-runs.** A change on an old base that overlaps nothing since is applied without a re-run. | as L3 | the same | #626 Phase 3, #1017, #1134 |
+| later | Server-side evaluation for Viewers when no editor is online; a second look at CRDTs once ids are stable everywhere, as the #5184 thread suggested. | | Handing hosting to another friend; moving a session to a team server; joining through upstream's relay, and browser friends | |
 
 ## Decided
 
@@ -422,6 +572,10 @@ Settled on 19 December 2026:
    for how the team works, or is it the first thing people will ask for?
 4. **The version gate:** the exact release for everyone who edits (proposed), with anyone else as a
    Viewer?
+5. **Reaching a friend's host across the internet:** leave it to people's own tunnels at first
+   (proposed), wait for upstream's relay, or run a relay of our own?
+6. **Friends and the lock file:** write the advisory lock file next to a hosted design only in a
+   shared or synced folder (proposed), or always?
 
 ## Risks
 
@@ -439,6 +593,13 @@ Settled on 19 December 2026:
 - **The server becomes a bigger target.** It now holds working copies, not only saved files. The
   journal lives with the rest of the state and gets the same backups, permissions and caps, and the
   decoders are the ones upstream fuzzes.
+- **Hosting opens a port on someone's computer.** The listener only runs while hosting, always
+  needs a device token, and takes the same caps and fuzzed decoders as the server, but it's still a
+  door into a home machine. The app says so when hosting starts, and binds to the local network
+  unless the host picks otherwise.
+- **The host's computer is the single point of failure** for friends. Sleep, a changed network or
+  a crash stops the session until it's back. The journal means nothing is lost, but people will
+  notice the pauses.
 - **A long parked session blocks people.** Until expiry, a parked design is read-only for everyone
   who wasn't in it. Clear notices to the last editors and a Creator's "save as fork and release"
   keep it from turning into a silent block.
