@@ -193,7 +193,10 @@ fn presence_and_reservations_work_with_the_pdm_off() {
     let (_, text) = as_person(&simple.addr, "", "GET", "/api/v1/capabilities", "");
     assert!(text.contains("\"presence\":true") && text.contains("\"reservations\":true"), "{text}");
     // The server's id stays the same across a restart, so a client can tell it's the same server.
-    let id = |text: &str| text.split("\"server\":{\"id\":\"").nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
+    let id = |text: &str| {
+        let body: serde_json::Value = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or_default();
+        body["server"]["id"].as_str().map(str::to_string)
+    };
     let first = id(&text);
     assert!(first.as_ref().is_some_and(|i| i.len() == 32), "{text}");
     drop(simple);
