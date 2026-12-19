@@ -18,7 +18,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from solidcraft_client import ApiError, Client, Heartbeat  # noqa: E402
+from solidcraft_client import ApiError, Client, Heartbeat, Pins  # noqa: E402
 
 # A one-box design, used when no --sample is given.
 PLATE = b"""{
@@ -154,7 +154,10 @@ def main():
     sample = open(a.sample, "rb").read() if a.sample else PLATE
     browser = Browser(a.server, a.proxy_secret, a.user)
     saved = []
-    c = Client(a.server, app_id="org.example.cad-sync", on_tokens=saved.append)
+    # The test server is plain http on this computer: the person says yes once, for every client.
+    pins = Pins()
+    ok = lambda kind, server, detail: kind == "http" and detail == "loopback"
+    c = Client(a.server, app_id="org.example.cad-sync", on_tokens=saved.append, pins=pins, confirm=ok)
     tmp = tempfile.TemporaryDirectory()
     v1_file, v2_file, got_file = (os.path.join(tmp.name, n) for n in ("v1.solidcraft", "v2.solidcraft", "got.solidcraft"))
     with open(v1_file, "wb") as f:
@@ -269,11 +272,11 @@ def main():
         old = c.access_token
         c.sign_out()
         assert c.access_token is None and c.refresh_token is None
-        expect_error(lambda: Client(a.server, access_token=old).me(), 401, "unauthorized")
+        expect_error(lambda: Client(a.server, access_token=old, pins=pins).me(), 401, "unauthorized")
 
     step("sign out", sign_out)
 
-    reader = Client(a.server, app_id="org.example.cad-viewer")
+    reader = Client(a.server, app_id="org.example.cad-viewer", pins=pins)
 
     def device():
         t = reader.sign_in_device(scopes=("read",), device_name="plugin test reader", show=browser.approve_device, timeout=120)

@@ -52,6 +52,14 @@ finally:
 - **Saving safely.** Pass the ETag you downloaded to `upload`, and the server refuses the save
   with 412 `stale` if someone saved in between (`details["etag"]` is the current one). Pass
   `etag="new"` to create a file that must not exist yet.
+- **Connecting by address.** `Client` takes a bare `host:port` too. Plain http asks
+  `confirm("http", server, where)` once per server on this computer or the local network and every
+  time for a public address. Before a token goes over http, the client checks the server's id in
+  `/api/v1/capabilities` against the last one. A self-signed certificate asks
+  `confirm("certificate", server, fingerprint)` once and is then pinned in `Pins`. A changed
+  certificate is refused outright. No call ever follows a redirect. Without a `confirm`, plain
+  http and self-signed certificates are refused. See "Connecting by address" in
+  `docs/writing-a-plugin.md`.
 - **Heartbeat.** `Heartbeat` sends presence every 60 seconds from a background thread while the
   file is open, and says it's closed on `stop()`.
 
@@ -64,4 +72,11 @@ the signed-in browser itself, sending the sign-in proxy's headers:
 python3 integration_test.py --server http://127.0.0.1:PORT --proxy-secret SECRET --user member@example.org
 ```
 
-`cargo test -p solidcraft-cli serve_plugin_client` starts a server and runs it for you.
+`trust_test.py` checks the connecting-by-address rules against small stand-in servers of its own.
+It needs `openssl` for the self-signed part and skips that part without it:
+
+```sh
+python3 trust_test.py
+```
+
+`cargo test -p solidcraft-cli serve_plugin_client` starts a server and runs both for you.

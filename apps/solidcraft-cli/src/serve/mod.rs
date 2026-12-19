@@ -115,6 +115,9 @@ struct Config {
     teams: Option<teams::Teams>,
     /// Presence and reservations when Teams is off.
     host: host::Host,
+    /// `capabilities.server.id`: the same while the folder and the server's token stay the same, so
+    /// a client can tell it's still talking to this server before it sends a token over plain http.
+    server_id: String,
 }
 
 impl Config {
@@ -321,6 +324,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         _ => None,
     };
     let _ = teams_on;
+    let server_id = server_id(token.as_deref(), store.root());
     let config = Arc::new(Config {
         #[cfg(feature = "teams")]
         teams,
@@ -334,6 +338,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         allow_origins,
         max_upload,
         host: host::Host::default(),
+        server_id,
     });
     let listener = TcpListener::bind(listen).map_err(|e| format!("serve: could not listen on {listen}: {e}"))?;
     let local = listener.local_addr().map_err(|e| format!("serve: {e}"))?;
@@ -761,6 +766,17 @@ fn answer(
     }
 }
 
+/// `capabilities.server.id`: from the server's token and its folder, so it can't be worked back to
+/// either and changes when the token does.
+fn server_id(token: Option<&str>, folder: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"solidcraft-server-id\0");
+    h.update(token.map(digest).unwrap_or_default());
+    h.update(folder.to_string_lossy().as_bytes());
+    h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
 /// The file a presence or reservation call names, if the caller sees it (404 otherwise).
 fn host_file(config: &Config, scope: &PathScope, rel: &str) -> Result<std::fs::Metadata, HttpError> {
     let gone = || HttpError::new(404, format!("{rel}: no such file"));
@@ -885,7 +901,7 @@ fn public_capabilities(config: &Config, head: &Head) -> serde_json::Value {
         "api": API_VERSION,
         "mode": mode(config),
         "versions": ["v1"],
-        "server": {"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()},
+        "server": {"id": config.server_id, "version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()},
         "auth": auth,
         "features": features,
         "deprecations": [],

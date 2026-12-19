@@ -7037,13 +7037,21 @@
           "server": {
             "type": "object",
             "properties": {
+              "id": {
+                "type": "string",
+                "description": "Stays the same while the server keeps its folder and its token (32 hex digits). A client checks it, without following redirects, before it sends a token over plain http (docs/writing-a-plugin.md, \"Connecting by address\")."
+              },
               "version": {
                 "type": "string"
               },
               "commit": {
                 "type": "string"
               }
-            }
+            },
+            "required": [
+              "id",
+              "version"
+            ]
           },
           "auth": {
             "type": "object",

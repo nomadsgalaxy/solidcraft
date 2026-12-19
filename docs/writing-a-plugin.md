@@ -38,7 +38,8 @@ answer:
 {"api": 4,
  "mode": "pdm",
  "versions": ["v1"],
- "server": {"version": "0.42.0", "commit": "9c41d0a"},
+ "server": {"id": "5f0c3a9e1b7d42c8a6e0f1d2c3b4a596",
+            "version": "0.42.0", "commit": "9c41d0a"},
  "auth": {"methods": ["oauth_pkce", "device_code", "personal_token"],
           "issuer": "https://cad.example.org",
           "authorization_endpoint": "https://cad.example.org/oauth/authorize",
@@ -58,7 +59,54 @@ answer:
 - `auth.apps` is `"listed"` when an admin only lets approved apps sign in. Your app may need to be on that list first.
 - Check a feature in `features` before you show the matching button. A missing feature is the same as `false`.
 
+`server.id` stays the same while the server keeps its folder and its token. It's how a client
+knows it's still talking to the same server (see the next section).
+
 In Python: `Client("https://cad.example.org").capabilities()`.
+
+### Connecting by address
+
+Not every server has a domain name and a certificate from a public authority. Someone hosting a
+design for a few friends might give out `192.168.1.20:7990`, or put a self-signed certificate in
+front of the server. Your plugin should take what the person types and handle these cases safely.
+The reference client does all of this, and `examples/plugin-client/trust_test.py` checks it.
+
+- **A bare address.** Accept `host:port` or `IP:port` with no scheme. Add `http://` when the host
+  is this computer or the local network (a loopback or private address, a `.local` name or a
+  name with no dots), and `https://` for anything else.
+- **A self-signed certificate.** If the certificate doesn't check out, don't just give up and
+  don't quietly accept it. Show the person its SHA-256 fingerprint (`AB:CD:...`), ask once
+  whether they trust it, and pin that fingerprint for this server. From then on, check every
+  connection against the pin. If the server ever shows a different certificate, stop: tell the
+  person it changed and that this could be someone in between, and don't offer to carry on.
+  Give them a way to remove the pin, so they can trust a new certificate on purpose after the
+  server's owner tells them it changed.
+- **Invites and share links** carry the fingerprint after the address, as
+  `https://10.0.0.5:8443#sha256=AB:CD:...`. A fingerprint that arrives that way counts as
+  trusted, so there's nothing to ask.
+- **Plain http.** Allow it, with a plain warning: anyone between the person and the server can
+  read what's sent, the token included. On this computer or the local network, ask once per
+  server and remember the answer. For a public address, warn every time you connect.
+- **The same server.** Before you send a token over plain http, ask `GET /api/v1/capabilities`
+  (without following redirects) and compare `server.id` with the one you saw last time. If it
+  changed, or the server doesn't give one, don't send the token. Remember the id the first time.
+- **No redirects.** Never follow a redirect from an API call, and certainly not to another host or
+  from https to http. A redirect usually means a sign-in page or a proxy is in the way. Tell the
+  person rather than sending the token somewhere new.
+
+In Python, `Pins(path)` keeps what the person trusted in a JSON file, and `confirm(kind, server,
+detail)` is your dialog: `kind` is `"certificate"` (with the fingerprint to show) or `"http"`
+(with `"loopback"`, `"lan"` or `"public"`), and it returns `True` to go on.
+
+```python
+c = Client("192.168.1.20:7990", app_id="org.example.cad-sync",
+           pins=Pins(os.path.join(settings_dir, "servers.json")), confirm=ask_the_person)
+```
+
+When the person says no, or something's wrong, the client raises `ApiError` with no status and
+one of these codes: `untrusted_certificate` (`details.fingerprint`), `certificate_changed`
+(`details.pinned` and `details.seen`), `insecure_http`, `wrong_server` or `redirect`.
+`c.forget_server()` removes the pin and everything else remembered about the server.
 
 ## Signing in
 

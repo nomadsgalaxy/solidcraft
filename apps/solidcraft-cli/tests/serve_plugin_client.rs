@@ -126,6 +126,21 @@ fn the_python_reference_client_works_against_a_real_server() {
     assert!(out.status.success(), "integration_test.py failed: {}", String::from_utf8_lossy(&out.stdout));
 }
 
+/// How the client connects by address: bare host:port, plain http asked about once on this
+/// computer and every time elsewhere, the server's id checked before a token goes over http,
+/// self-signed certificates pinned by fingerprint, no redirects (examples/plugin-client/trust_test.py).
+#[test]
+fn the_reference_client_connects_by_address_safely() {
+    if Command::new("python3").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+        println!("skipped: python3 isn't on PATH");
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugin-client/trust_test.py");
+    let out = Command::new("python3").arg(&script).env("PYTHONDONTWRITEBYTECODE", "1").output().unwrap();
+    println!("{}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "trust_test.py failed: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 /// The PDM switch (docs/server-edition.md, "The PDM switch"): off, which is the default, serve is
 /// the simple server with none of the PDM's calls; on, all of them, and both say which they are.
 #[test]
@@ -177,6 +192,14 @@ fn presence_and_reservations_work_with_the_pdm_off() {
     let simple = spawn(&dir.0, &["--no-token"], None).unwrap();
     let (_, text) = as_person(&simple.addr, "", "GET", "/api/v1/capabilities", "");
     assert!(text.contains("\"presence\":true") && text.contains("\"reservations\":true"), "{text}");
+    // The server's id stays the same across a restart, so a client can tell it's the same server.
+    let id = |text: &str| text.split("\"server\":{\"id\":\"").nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
+    let first = id(&text);
+    assert!(first.as_ref().is_some_and(|i| i.len() == 32), "{text}");
+    drop(simple);
+    let simple = spawn(&dir.0, &["--no-token"], None).unwrap();
+    let (_, text) = as_person(&simple.addr, "", "GET", "/api/v1/capabilities", "");
+    assert_eq!(id(&text), first, "{text}");
     let (status, text) = as_person(&simple.addr, "", "POST", "/api/v1/presence", r#"{"path": "a.solidcraft", "open": true}"#);
     assert!(status == 200 && text.contains("\"opened_by\":[]"), "{text}");
     let (status, text) = as_person(&simple.addr, "", "POST", "/api/v1/presence", r#"{"path": "nope.solidcraft", "open": true}"#);
