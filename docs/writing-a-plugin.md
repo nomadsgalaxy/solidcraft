@@ -36,6 +36,7 @@ answer:
 
 ```json
 {"api": 4,
+ "mode": "pdm",
  "versions": ["v1"],
  "server": {"version": "0.42.0", "commit": "9c41d0a"},
  "auth": {"methods": ["oauth_pkce", "device_code", "personal_token"],
@@ -52,6 +53,7 @@ answer:
  "deprecations": []}
 ```
 
+- `mode` says which server this is. Only `pdm` has the Hub: Teams, versions, reservations, presence and where-used. `people` lets several people sign in but has none of those, and `simple` is one shared token and a folder. The person running the server chooses this when they install it (`serve --pdm on`), so if it isn't `pdm`, tell the person the server doesn't have the Hub turned on and stop.
 - If `auth.methods` doesn't list `oauth_pkce` or `device_code`, the server runs with a single shared token (`["server_token"]`) and has no per-person sign-in. Tell the person and stop.
 - `auth.apps` is `"listed"` when an admin only lets approved apps sign in. Your app may need to be on that list first.
 - Check a feature in `features` before you show the matching button. A missing feature is the same as `false`.

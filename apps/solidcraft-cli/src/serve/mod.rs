@@ -49,7 +49,7 @@ const DEFAULT_MAX_UPLOAD: u64 = 256 << 20;
 /// The largest JSON body of a token call.
 const MAX_SMALL_BODY: u64 = 4096;
 
-pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] ...\n      (several people: they sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
+pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] [--pdm on|off] ...\n      (several people: they sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
 
 const OPTIONS: &[&str] = &[
     "--dir",
@@ -70,7 +70,10 @@ const OPTIONS: &[&str] = &[
     "--groups-header",
     "--trusted-proxy",
     "--user-sessions",
+    "--pdm",
 ];
+/// The PDM switch's environment variable: `on` or `off`, like `--pdm`.
+pub const PDM_ENV: &str = "SOLIDCRAFT_PDM";
 const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no-token", "--teams", "--no-teams"];
 /// The largest JSON body of a Teams call.
 #[cfg(feature = "teams")]
@@ -155,11 +158,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .unwrap_or(DEFAULT_LISTEN)
         .parse()
         .map_err(|_| "serve: --listen wants ADDRESS:PORT, such as 127.0.0.1:8787 or 100.101.102.103:8787".to_string())?;
-    let proxy_mode = match one("--auth")? {
-        None | Some("token") => false,
-        Some("proxy") => true,
-        Some(other) => return Err(format!("serve: --auth {other}: `token` (one token, the default) or `proxy` (several people)")),
+    // The PDM (docs/server-edition.md, "The PDM switch"): people, Teams, versions, reservations,
+    // presence and outside apps, all on or all off. Not given: as `--auth` says.
+    let env_pdm = std::env::var(PDM_ENV).ok().filter(|v| !v.trim().is_empty());
+    let pdm = match one("--pdm")?.map(str::to_string).or(env_pdm).as_deref().map(str::trim) {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(format!("serve: --pdm {other}: `on` or `off` (or {PDM_ENV})")),
     };
+    let proxy_mode = match (one("--auth")?, pdm) {
+        (Some("token"), Some(true)) => return Err("serve: --pdm on is several people: leave out --auth token".into()),
+        (Some("proxy"), Some(false)) => return Err("serve: the PDM is off (--pdm off): --auth proxy needs it on".into()),
+        (None, Some(on)) => on,
+        (None | Some("token"), _) => false,
+        (Some("proxy"), _) => true,
+        (Some(other), _) => return Err(format!("serve: --auth {other}: `token` (one token, the default) or `proxy` (several people)")),
+    };
+    if pdm == Some(true) && (args.iter().any(|a| a == "--no-teams") || !cfg!(feature = "teams")) {
+        return Err("serve: --pdm on turns every PDM piece on: leave out --no-teams (and build with the `teams` feature)".into());
+    }
     if args.iter().any(|a| a == "--teams") && !proxy_mode {
         return Err("serve: --teams is for several people: add --auth proxy".into());
     }
@@ -678,6 +696,7 @@ fn answer(
                 "extensions": files::EXTENSIONS,
                 "auth": if config.people.is_some() { "proxy" } else { "token" },
                 "teams": config.teams_on(),
+                "mode": mode(config),
                 "api": API_VERSION,
                 "capabilities": capabilities(config),
                 "user": {"id": who.id, "email": who.email, "name": display_name(config, &who.id), "source": who.source.name(), "admin": reach.admin, "home": reach.home, "write": reach.write, "read": reach.read, "view": reach.view},
@@ -821,6 +840,7 @@ fn public_capabilities(config: &Config, head: &Head) -> serde_json::Value {
     }
     json!({
         "api": API_VERSION,
+        "mode": mode(config),
         "versions": ["v1"],
         "server": {"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()},
         "auth": auth,
@@ -876,6 +896,17 @@ fn paged(r: Result<Response, HttpError>, keys: &[&str], query: &[(String, String
         out = out.with(name, value);
     }
     Ok(out)
+}
+
+/// Which server this is (docs/server-edition.md, "The PDM switch"): `pdm` (people, Teams and all
+/// that comes with them), `people` (several people with the access file only, `--no-teams`) or
+/// `simple` (one token, the folder).
+fn mode(config: &Config) -> &'static str {
+    match (&config.people, config.teams_on()) {
+        (Some(_), true) => "pdm",
+        (Some(_), false) => "people",
+        (None, _) => "simple",
+    }
 }
 
 /// `info.api` and `capabilities.api`: 4 from plugins on (docs/writing-a-plugin.md).

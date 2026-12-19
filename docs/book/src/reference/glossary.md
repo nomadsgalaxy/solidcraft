@@ -849,6 +849,17 @@ agent's command. A new one goes on top; one that ends fades out.
 - **For translators:** an operation is work under way, not a feature's *operation* (join, cut,
   intersect).
 
+### outside app
+
+A program other than SolidCraft that signs in to a SolidCraft server on a person's behalf, such as
+an add-in for another CAD program.
+
+- **In SolidCraft:** the `client_id` of `/oauth/authorize`, `/oauth/device_authorization` and
+  `/oauth/token`; `app` on a token; the server setting `apps` (`policy`, `listed`, `blocked`).
+- **Don't use:** third-party app, integration, connector.
+- **Elsewhere:** plugin, OAuth client.
+- **For translators:** not a SolidCraft plugin that runs inside the app (`--allow-plugins`).
+
 ### Overhang Analysis
 
 A view that highlights the parts of downward-facing surfaces that are steeper than a chosen
@@ -899,6 +910,16 @@ The first instance is the original.
 - **Don't use:** instance for an occurrence; element, item.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
+
+### PDM switch
+
+The one setting, chosen when a server is installed, that turns on everything a team needs to share
+designs: sign-in for several people, teams, versions, reservations, presence and outside apps.
+
+- **In SolidCraft:** `serve --pdm on|off`, `SOLIDCRAFT_PDM`; `mode` (`simple`, `people`, `pdm`)
+  in `GET /api/v1/capabilities`.
+- **Elsewhere:** product data management, vault.
+- **For translators:** keep "PDM" as written.
 
 ### personal sheet metal rule
 
@@ -1013,6 +1034,15 @@ are kept, not deleted.
 - **Elsewhere:** rollback bar, rollback marker, end-of-part marker.
 - **For translators:** "history" is the undo history, not the timeline. French had three names
   for this marker while English did.
+
+### scope (sign-in)
+
+A kind of action a signed-in outside app may take: `read`, `write`, `reserve` or `admin`.
+
+- **In SolidCraft:** `scope` at `/oauth/authorize` and `/oauth/device_authorization`; `scopes` on a
+  token; the error code `insufficient_scope`.
+- **Don't use:** permission, right (those are what the person may do, which a scope only narrows).
+- **For translators:** not a measuring scope or a range.
 
 ### section plane
 

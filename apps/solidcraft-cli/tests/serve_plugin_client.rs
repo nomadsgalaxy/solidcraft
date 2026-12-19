@@ -41,17 +41,21 @@ impl Drop for Server {
 fn start(root: &Path) -> Server {
     std::fs::write(root.join("access.toml"), "admins = [\"boss@example.org\"]\n").unwrap();
     std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
+    let r = |n: &str| root.join(n).to_string_lossy().into_owned();
+    let (access, state, secret) = (r("access.toml"), r("state"), r("proxy-secret"));
+    spawn(root, &["--auth", "proxy", "--access", &access, "--state", &state, "--proxy-secret-file", &secret], None).unwrap()
+}
+
+/// `serve` with `args` and `SOLIDCRAFT_PDM` set to `pdm`; `Err`: what it said when it stopped.
+fn spawn(root: &Path, args: &[&str], pdm: Option<&str>) -> Result<Server, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
-        .args(["serve", "--listen", "127.0.0.1:0", "--auth", "proxy"])
+        .args(["serve", "--listen", "127.0.0.1:0"])
         .arg("--dir")
         .arg(root.join("data"))
-        .arg("--access")
-        .arg(root.join("access.toml"))
-        .arg("--state")
-        .arg(root.join("state"))
-        .arg("--proxy-secret-file")
-        .arg(root.join("proxy-secret"))
+        .args(args)
         .env_remove("SOLIDCRAFT_SERVE_TOKEN")
+        .env_remove("SOLIDCRAFT_PDM")
+        .envs(pdm.map(|p| ("SOLIDCRAFT_PDM", p)))
         .env("SOLIDCRAFT_GPU", "cpu")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -59,18 +63,22 @@ fn start(root: &Path) -> Server {
         .spawn()
         .unwrap();
     let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut said = String::new();
     let addr = loop {
         let mut line = String::new();
-        assert_ne!(err.read_line(&mut line).unwrap(), 0, "serve stopped before listening");
+        if err.read_line(&mut line).unwrap() == 0 {
+            let _ = child.wait();
+            return Err(said);
+        }
+        said.push_str(&line);
         if let Some(rest) = line.split("listening on http://").nth(1) {
             break rest.split_whitespace().next().unwrap().to_string();
         }
     };
     std::thread::spawn(move || for _ in err.lines() {});
-    Server { child, addr }
+    Ok(Server { child, addr })
 }
 
-/// A JSON call as the sign-in proxy sends it for `email`, from the server's own origin: (status, body).
 fn as_person(addr: &str, email: &str, method: &str, path: &str, body: &str) -> (u16, String) {
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\
@@ -116,4 +124,41 @@ fn the_python_reference_client_works_against_a_real_server() {
     println!("{}", String::from_utf8_lossy(&out.stdout));
     eprintln!("{}", String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "integration_test.py failed: {}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// The PDM switch (docs/server-edition.md, "The PDM switch"): off, serve is the simple server with
+/// none of the PDM's calls; on, all of them, and both say which they are.
+#[test]
+fn the_pdm_switch_turns_every_pdm_piece_on_or_off_together() {
+    let dir = TempDir::new("pdm");
+    let simple = spawn(&dir.0, &["--no-token"], Some("off")).unwrap();
+    let (status, text) = as_person(&simple.addr, "nobody@example.org", "GET", "/api/v1/capabilities", "");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"mode\":\"simple\""), "{text}");
+    for (method, path) in [
+        ("GET", "/api/v1/me"),
+        ("GET", "/api/v1/library"),
+        ("POST", "/api/v1/reservations/a.solidcraft"),
+        ("GET", "/api/v1/tokens"),
+        ("POST", "/oauth/token"),
+        ("POST", "/oauth/device_authorization"),
+        ("GET", "/.well-known/oauth-authorization-server"),
+    ] {
+        let (status, text) = as_person(&simple.addr, "nobody@example.org", method, path, "");
+        assert!(matches!(status, 404 | 405), "{method} {path} with the PDM off: {text}");
+    }
+    drop(simple);
+    // Off refuses the PDM's own options rather than quietly running without them.
+    let refused = spawn(&dir.0, &["--auth", "proxy"], Some("off")).err().unwrap_or_default();
+    assert!(refused.contains("the PDM is off"), "{refused}");
+    let refused = spawn(&dir.0, &["--pdm", "on", "--no-teams"], None).err().unwrap_or_default();
+    assert!(refused.contains("--pdm on"), "{refused}");
+
+    let pdm = start(&dir.0);
+    let (_, text) = as_person(&pdm.addr, "boss@example.org", "GET", "/api/v1/capabilities", "");
+    assert!(text.contains("\"mode\":\"pdm\""), "{text}");
+    let (status, text) = as_person(&pdm.addr, "boss@example.org", "GET", "/api/v1/me", "");
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = as_person(&pdm.addr, "boss@example.org", "GET", "/.well-known/oauth-authorization-server", "");
+    assert!(status == 200 && text.contains("device_authorization_endpoint"), "{text}");
 }

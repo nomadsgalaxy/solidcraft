@@ -144,6 +144,27 @@ The browser app asks for the token once, keeps it in that browser's storage for 
 origin, and sends it as the same header, only over HTTPS or to this computer. There are no cookies,
 so a page on another site can't make the browser use the token (no CSRF).
 
+## The PDM switch (`--pdm on|off`)
+
+Everything that makes this a PDM is one switch, chosen when you install the server: people
+signing in, Teams, versions, reservations, compare, presence and where-used, comments and shares,
+and outside apps (plugins) signing in. `--pdm on` (or `SOLIDCRAFT_PDM=on` in the environment, which
+is how the Docker and other install scripts should set it) turns all of it on together and is the
+same as `--auth proxy` with Teams. It still needs the sign-in options below (`--state`,
+`--proxy-secret-file` and so on), because people have to sign in somewhere.
+
+`--pdm off` is the simple server: one token and the folder, nothing else. None of the PDM's calls
+exist (they answer 404), there are no Teams files in `--state`, and the browser app shows no Teams
+pages. Asking for a PDM piece with the switch off (`--auth proxy`, `--teams`) is an error rather
+than a server that quietly runs without it, and so is `--pdm on` with `--no-teams`.
+
+Leave the switch out and serve does what `--auth` says, as it always has. A build without the
+`teams` cargo feature can't turn the PDM on.
+
+`GET /api/v1/capabilities` (no sign-in) and `GET /api/v1/info` say which server it is as `mode`:
+`simple`, `people` (`--auth proxy --no-teams`: several people with the access file only) or `pdm`.
+The API description (`/api/v1/openapi.json`) lists, for each call, the modes it exists in.
+
 ## Several people (`--auth proxy`)
 
 Off by default: `--auth token` (one token, everyone is the same person) stays the default and
