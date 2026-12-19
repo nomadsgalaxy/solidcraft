@@ -219,8 +219,7 @@ fn presence_and_reservations_work_with_the_pdm_off() {
     std::fs::write(dir.0.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
     let r = |n: &str| dir.0.join(n).to_string_lossy().into_owned();
     let (access, state, secret) = (r("access.toml"), r("state"), r("proxy-secret"));
-    let people =
-        spawn(&dir.0, &["--pdm", "on", "--no-teams", "--access", &access, "--state", &state, "--proxy-secret-file", &secret], None).unwrap();
+    let people = spawn(&dir.0, &["--pdm", "on", "--no-teams", "--access", &access, "--state", &state, "--proxy-secret-file", &secret], None).unwrap();
     let a = people.addr.as_str();
     let (_, text) = as_person(a, "ann@example.org", "GET", "/api/v1/capabilities", "");
     assert!(text.contains("\"mode\":\"people\"") && text.contains("\"reservations\":true"), "{text}");

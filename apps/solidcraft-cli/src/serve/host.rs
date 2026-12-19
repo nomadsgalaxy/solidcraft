@@ -54,13 +54,8 @@ impl Host {
                 all.remove(rel);
             }
         }
-        let mut others: Vec<(String, u64)> = all
-            .get(rel)
-            .into_iter()
-            .flatten()
-            .filter(|(u, _)| u.as_str() != who)
-            .map(|(u, (since, _))| (u.clone(), *since))
-            .collect();
+        let mut others: Vec<(String, u64)> =
+            all.get(rel).into_iter().flatten().filter(|(u, _)| u.as_str() != who).map(|(u, (since, _))| (u.clone(), *since)).collect();
         others.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let people: Vec<Value> = others.into_iter().map(|(u, since)| json!({"id": u, "name": name(&u), "since": since})).collect();
         Ok(json!({"path": rel, "opened_by": people, "opened_by_hidden": 0}))
@@ -106,7 +101,9 @@ impl Host {
         match held.get(rel) {
             Some((by, _)) if by == who => {}
             Some(_) if only_mine => return Ok(()),
-            Some(_) if !admin => return Err(HttpError::new(403, format!("{rel}: only its holder or the server's admin may release this reservation"))),
+            Some(_) if !admin => {
+                return Err(HttpError::new(403, format!("{rel}: only its holder or the server's admin may release this reservation")));
+            }
             Some(_) => {}
             None => return Ok(()),
         }

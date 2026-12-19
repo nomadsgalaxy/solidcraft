@@ -246,7 +246,10 @@ fn every_route_in_the_spec_is_served() {
     }
     // Routes outside `/api/v1/` (`/mcp`, `/oauth/…`, `/api/docs`) are serve/mod.rs's.
     for (method, template) in ops.iter().filter(|(_, t)| !t.starts_with("/api/v1/")) {
-        assert!(SERVE_SOURCE.contains(&format!("\"{template}\"")), "{method} {template} is in docs/api/openapi.json, but serve/mod.rs never names it");
+        assert!(
+            SERVE_SOURCE.contains(&format!("\"{template}\"")),
+            "{method} {template} is in docs/api/openapi.json, but serve/mod.rs never names it"
+        );
     }
 }
 

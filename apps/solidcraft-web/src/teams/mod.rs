@@ -211,7 +211,11 @@ fn select(name: &str, label: &str, value: &str, choices: &[&str]) -> String {
                 } else if name == "can" {
                     permission_label(c)
                 } else if name == "apps.policy" {
-                    if *c == "listed" { solidcraft_ui_egui::tr!("teams.outside_apps_listed_only") } else { solidcraft_ui_egui::tr!("teams.outside_apps_any") }
+                    if *c == "listed" {
+                        solidcraft_ui_egui::tr!("teams.outside_apps_listed_only")
+                    } else {
+                        solidcraft_ui_egui::tr!("teams.outside_apps_any")
+                    }
                 } else {
                     role_label(c)
                 })

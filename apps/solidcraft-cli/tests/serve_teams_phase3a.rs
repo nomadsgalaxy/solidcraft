@@ -322,7 +322,13 @@ fn desktop_sign_in_issues_a_device_that_acts_like_a_personal_token_and_dies_when
     let r = app_post(
         a,
         "/oauth/token",
-        &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", REDIRECT), ("client_id", "org.example.other"), ("code_verifier", VERIFIER)],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("client_id", "org.example.other"),
+            ("code_verifier", VERIFIER),
+        ],
         &fresh_client(),
     );
     assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_grant")));

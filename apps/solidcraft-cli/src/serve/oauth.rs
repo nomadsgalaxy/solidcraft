@@ -147,7 +147,10 @@ struct DeviceAuth {
 
 enum DeviceState {
     Waiting,
-    Approved { user: String, groups: Vec<String> },
+    Approved {
+        user: String,
+        groups: Vec<String>,
+    },
     Denied,
     /// Its tokens were handed out.
     Done,
@@ -429,12 +432,19 @@ impl OAuth {
             .ok_or_else(|| HttpError::new(400, "the app's address must be a loopback redirect"))?;
         // Chromium checks the form's redirect too. Allow only this validated listener's origin.
         let form_action = format!("'self' http://{authority}");
-        let from = format!("It answered from this computer, port {}. Allow it only if you just started signing in from it.", esc(port_of(&ask.redirect)));
+        let from =
+            format!("It answered from this computer, port {}. Allow it only if you just started signing in from it.", esc(port_of(&ask.redirect)));
         self.consent(who, name, ask, app_name, None, &from, &form_action)
     }
 
     /// The approval page for a device authorization whose user code `user_code` the person typed.
-    pub fn device_approval_page(&self, who: &Identity, name: Option<&str>, user_code: &str, app_name: &dyn Fn(&str) -> Option<String>) -> Result<Response, HttpError> {
+    pub fn device_approval_page(
+        &self,
+        who: &Identity,
+        name: Option<&str>,
+        user_code: &str,
+        app_name: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Response, HttpError> {
         let t = now();
         let wanted = normal_user_code(user_code);
         let ask = {
@@ -455,7 +465,10 @@ impl OAuth {
             }
         };
         let app = app_name(&ask.client);
-        let from = format!("It's signing in on another device that showed the code <strong>{}</strong>. Allow it only if you see that code there.", esc(&show_user_code(&wanted)));
+        let from = format!(
+            "It's signing in on another device that showed the code <strong>{}</strong>. Allow it only if you see that code there.",
+            esc(&show_user_code(&wanted))
+        );
         self.consent(who, name, ask, app.as_deref(), Some(wanted), &from, "'self'")
     }
 
@@ -883,7 +896,15 @@ mod tests {
     fn a_replay_while_the_device_is_being_made_revokes_it() {
         let o = OAuth::default();
         let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string();
-        let ask = Ask { redirect: "http://127.0.0.1:5000/cb".into(), state: "0123456789abcdef".into(), challenge, nonce: None, device: "d".into(), client: CLIENT_ID.into(), scopes: None };
+        let ask = Ask {
+            redirect: "http://127.0.0.1:5000/cb".into(),
+            state: "0123456789abcdef".into(),
+            challenge,
+            nonce: None,
+            device: "d".into(),
+            client: CLIENT_ID.into(),
+            scopes: None,
+        };
         let code = "c0de";
         o.codes.lock().unwrap().push(Code {
             digest: digest(code),

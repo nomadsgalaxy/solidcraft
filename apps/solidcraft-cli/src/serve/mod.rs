@@ -916,7 +916,11 @@ const MAX_PAGE: usize = 200;
 /// `limit` the answer is whole, as before pages.
 fn page_of(mut v: serde_json::Value, keys: &[&str], query: &[(String, String)]) -> Result<serde_json::Value, HttpError> {
     let Some((_, limit)) = query.iter().find(|(k, _)| k == "limit") else { return Ok(v) };
-    let limit = limit.parse::<usize>().ok().filter(|n| (1..=MAX_PAGE).contains(n)).ok_or_else(|| HttpError::new(400, format!("`limit` is 1 to {MAX_PAGE}")))?;
+    let limit = limit
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_PAGE).contains(n))
+        .ok_or_else(|| HttpError::new(400, format!("`limit` is 1 to {MAX_PAGE}")))?;
     // shortcut: an offset cursor, so a row added or removed between two pages shifts the next one; keyset cursors if plugins page busy folders.
     let start = match query.iter().find(|(k, _)| k == "cursor").map(|(_, c)| c.as_str()).filter(|c| !c.is_empty()) {
         None => 0,
@@ -1120,11 +1124,18 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
                 return match oauth::ask(&head.query) {
                     Ok(ask) if refused_app(&ask.client) => oauth::see_other(&oauth::back_to_app(
                         &ask.redirect,
-                        &[("error", "unauthorized_client"), ("error_description", "this server's admins haven't allowed this app"), ("state", &ask.state)],
+                        &[
+                            ("error", "unauthorized_client"),
+                            ("error_description", "this server's admins haven't allowed this app"),
+                            ("state", &ask.state),
+                        ],
                     )),
                     Ok(ask) => {
                         let app_name = app_standing(config, &ask.client).1;
-                        people.oauth.approval_page(&who, display_name(config, &who.id).as_deref(), ask, app_name.as_deref()).unwrap_or_else(|e| oauth::refusal(&e))
+                        people
+                            .oauth
+                            .approval_page(&who, display_name(config, &who.id).as_deref(), ask, app_name.as_deref())
+                            .unwrap_or_else(|e| oauth::refusal(&e))
                     }
                     Err(oauth::AskError::Page(m)) => oauth::refusal(&HttpError::new(400, m)),
                     Err(oauth::AskError::Redirect { redirect, state, error, description }) => {
@@ -1212,7 +1223,10 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             return Err(oauth::error(400, "unauthorized_client", "this server's admins haven't allowed this app"));
         }
         let who = Identity { id: user.to_string(), email: None, source: Source::Device, groups: groups.to_vec() };
-        let d = people.tokens.create_device(&who, device, app, scopes).map_err(|e| oauth::error(if e.status == 409 { 400 } else { e.status }, "invalid_request", &e.message))?;
+        let d = people
+            .tokens
+            .create_device(&who, device, app, scopes)
+            .map_err(|e| oauth::error(if e.status == 409 { 400 } else { e.status }, "invalid_request", &e.message))?;
         device_audit(config, people, "device.create", &d.user, &d.id, "web");
         Ok(d)
     };
@@ -1227,7 +1241,8 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
                         }
                         return oauth::error(400, "invalid_grant", "that code was used twice; sign in again");
                     }
-                    Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, r.nonce.as_deref(), d.scopes.as_deref())).with("Pragma", "no-cache")
+                    Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, r.nonce.as_deref(), d.scopes.as_deref()))
+                        .with("Pragma", "no-cache")
                 }
                 Err(answer) => answer,
             },
@@ -1237,7 +1252,9 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
                 }
                 oauth::error(400, "invalid_grant", "that code was used already; its device is signed out")
             }
-            Err(oauth::Redeem::Client) => oauth::error(401, "invalid_client", "`client_id` is the app's id: 3 to 64 of a-z, 0-9, dot, dash and underscore"),
+            Err(oauth::Redeem::Client) => {
+                oauth::error(401, "invalid_client", "`client_id` is the app's id: 3 to 64 of a-z, 0-9, dot, dash and underscore")
+            }
             Err(oauth::Redeem::Request) => oauth::error(400, "invalid_request", "send code, redirect_uri, client_id and code_verifier once each"),
             Err(oauth::Redeem::Grant) => oauth::error(400, "invalid_grant", "the code is unknown, expired or doesn't match"),
         },
@@ -1249,7 +1266,9 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             };
             let Ok(Some(refresh)) = one("refresh_token") else { return oauth::error(400, "invalid_request", "send refresh_token once") };
             match people.tokens.refresh(refresh, app, |user, app| active(user) && app_ok(app)) {
-                Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref())).with("Pragma", "no-cache"),
+                Ok(d) => {
+                    Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref())).with("Pragma", "no-cache")
+                }
                 Err(auth::Refused::Reused(user, id)) => {
                     device_audit(config, people, "device.revoke", &user, &id, "app");
                     oauth::error(400, "invalid_grant", "that refresh token was used already; this device is signed out")
@@ -1263,13 +1282,18 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             };
             match people.oauth.poll_device(code, app) {
                 Ok(g) => match make(&g.user, &g.groups, &g.device, &g.client, g.scopes) {
-                    Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref())).with("Pragma", "no-cache"),
+                    Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref()))
+                        .with("Pragma", "no-cache"),
                     Err(answer) => answer,
                 },
                 Err(word @ ("authorization_pending" | "slow_down")) => {
                     // Waiting isn't a refusal: it doesn't count towards the address's limit.
-                    oauth::error(400, word, if word == "slow_down" { "ask less often: wait 5 seconds more between asks" } else { "the person hasn't answered yet" })
-                        .with("X-SolidCraft-Waiting", "1")
+                    oauth::error(
+                        400,
+                        word,
+                        if word == "slow_down" { "ask less often: wait 5 seconds more between asks" } else { "the person hasn't answered yet" },
+                    )
+                    .with("X-SolidCraft-Waiting", "1")
                 }
                 Err("access_denied") => oauth::error(400, "access_denied", "the person said no"),
                 Err("expired_token") => oauth::error(400, "expired_token", "the code expired; start again"),
@@ -1277,7 +1301,11 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
                 Err(_) => oauth::error(400, "invalid_grant", "the device code is unknown or was used already"),
             }
         }
-        Some(_) => oauth::error(400, "unsupported_grant_type", "`grant_type` is authorization_code, refresh_token or urn:ietf:params:oauth:grant-type:device_code"),
+        Some(_) => oauth::error(
+            400,
+            "unsupported_grant_type",
+            "`grant_type` is authorization_code, refresh_token or urn:ietf:params:oauth:grant-type:device_code",
+        ),
         None => oauth::error(400, "invalid_request", "`grant_type` is required"),
     }
 }
@@ -1410,7 +1438,8 @@ fn teams_answer(
                 let release = head.query.iter().any(|(k, v)| k == "release" && v == "true");
                 let saved = match (saved, staged.into_inner()) {
                     (Ok(r), Some(s)) => {
-                        match t.after_save(env.root, c, rel, &s, r.headers.iter().find(|(k, _)| *k == "ETag").map(|(_, v)| v.clone()), release, note) {
+                        match t.after_save(env.root, c, rel, &s, r.headers.iter().find(|(k, _)| *k == "ETag").map(|(_, v)| v.clone()), release, note)
+                        {
                             Ok(Some(n)) => Ok(r.with("X-SolidCraft-Version", n.to_string())),
                             Ok(None) => Ok(r),
                             // Saved, but its version wasn't kept: say so rather than lose it quietly.
