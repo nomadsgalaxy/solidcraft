@@ -832,7 +832,7 @@ mod tests {
             p.push((k.into(), v.into()));
             ask(&p)
         };
-        assert!(matches!(with("client_id", "other"), Err(AskError::Page(_))));
+        assert!(matches!(with("client_id", "Other"), Err(AskError::Page(_))));
         assert!(matches!(with("redirect_uri", "http://localhost:5000/cb"), Err(AskError::Page(_))));
         assert!(matches!(with("code_challenge_method", "plain"), Err(AskError::Redirect { .. })));
         assert!(matches!(with("state", "short"), Err(AskError::Redirect { .. })));

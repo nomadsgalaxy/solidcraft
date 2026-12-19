@@ -273,7 +273,8 @@ fn desktop_sign_in_issues_a_device_that_acts_like_a_personal_token_and_dies_when
         let r = call(a, "ann", "GET", &authorize_query(spoof, &[]), Value::Null);
         assert_eq!((r.status, r.header("Location")), (400, None), "{spoof}: {}", r.text());
     }
-    let r = call(a, "ann", "GET", &authorize_query(REDIRECT, &[("client_id", "someone-else")]), Value::Null);
+    // An id no app can have is a page, never a redirect (an outside app's id is checked later).
+    let r = call(a, "ann", "GET", &authorize_query(REDIRECT, &[("client_id", "Someone-Else")]), Value::Null);
     assert_eq!((r.status, r.header("Location")), (400, None));
     // A plain challenge goes back to the app as an error, with the state.
     let r = call(a, "ann", "GET", &authorize_query(REDIRECT, &[("code_challenge_method", "plain")]), Value::Null);
@@ -313,10 +314,18 @@ fn desktop_sign_in_issues_a_device_that_acts_like_a_personal_token_and_dies_when
     let r = app_post(
         a,
         "/oauth/token",
-        &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", REDIRECT), ("client_id", "other"), ("code_verifier", VERIFIER)],
+        &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", REDIRECT), ("client_id", "Other!"), ("code_verifier", VERIFIER)],
         &fresh_client(),
     );
     assert_eq!((r.status, r.json()["error"].clone()), (401, json!("invalid_client")));
+    // Another app's id: the code isn't its to use (RFC 6749 §5.2).
+    let r = app_post(
+        a,
+        "/oauth/token",
+        &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", REDIRECT), ("client_id", "org.example.other"), ("code_verifier", VERIFIER)],
+        &fresh_client(),
+    );
+    assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_grant")));
     let r = exchange(a, &code, REDIRECT, VERIFIER);
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.header("Cache-Control").as_deref(), Some("no-store"));
