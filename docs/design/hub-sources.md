@@ -909,6 +909,33 @@ What upstream would need to agree on before any of this goes there:
    following new versions (only as "latest", pinned versions need the link format to carry a
    version), merge (no, waits for #626), fork (a branch, later).
 
+### Upstream PDM work since RFC 0022 (#24799)
+
+Where this plan stands against the PDM threads open upstream in December 2026:
+
+- **A design's link to its record.** Today the team server knows a design by its path in the
+  project, and a linked project knows it by the same path in the repository. Nothing is written into
+  the design. If a design ever needs to carry its record's id (so a copy saved elsewhere still finds
+  it), it goes in `document.metadata` under one reverse-DNS key, for example `org.example.pdm`. That
+  key survives inserting the design as a component, Save As and packaging, so it doesn't have to wait
+  for plugin storage (#35307).
+- **Properties written into files.** The server doesn't write part numbers or descriptions into
+  stored designs. If it ever does, every such change re-evaluates the design on its next open until
+  the saved model cache stops keying on all of `document.json` (#35475). We won't work around that
+  from outside the format.
+- **Reading designs without evaluating them.** The server reads a design's links in one place,
+  `references()` in `apps/solidcraft-cli/src/serve/teams/presence.rs`. When the CLI gets a JSON
+  summary of properties, links and drawings (#35476), that function is the one to switch over.
+- **Editor events in the browser** (#35470) matter once the web editor opens team files. Nothing to do
+  before then.
+- **Git as the Parts Library's backend** (#35211, #4838) clones a repository, pulls on start and
+  branches on a conflict, so Git is the store the app talks to. Here SolidCraft stays the PDM: the
+  team server holds versions, reservations and permissions, and Git sits behind it as a mirror the
+  server syncs with when someone asks. Conflicts stay as two files for a person to choose between,
+  with the compare, rather than a branch; reviews use the host's pull requests only when its main
+  branch is protected. An upstream plan can offer both: the library reading a repository directly
+  for people without a team server, and a team server's linked project for teams.
+
 None of this needs a comment on an upstream issue now. When the project owner wants to offer it, the natural
 places are #18151 (the Git hub idea) and #30104 (the panel).
 

@@ -63,6 +63,7 @@ pub const SKIPPED_MODULES: &[(&str, &str)] = &[
     ("crates/engine/src/schema/drawing_view.rs", "the counts of a drawing's view lines from display meshes"),
     ("crates/engine/src/slicer_files.rs", "the mesh export a 3D-printing slicer opens"),
     ("crates/engine/src/snap.rs", "the pointer's snap preview over the display mesh"),
+    ("crates/engine/src/version_compare.rs", "the Hub's compare view of two saved versions, coloured from their display meshes"),
     ("crates/engine/src/view.rs", "the viewport's meshes, edges and highlights"),
     ("crates/kernel-solidcore/src/meshbody.rs", "mesh bodies"),
     ("crates/kernel-solidcore/src/native/preview.rs", "a feature's preview mesh"),
