@@ -46,7 +46,7 @@ answer:
           "token_endpoint": "https://cad.example.org/oauth/token",
           "device_authorization_endpoint": "https://cad.example.org/oauth/device_authorization",
           "revocation_endpoint": "https://cad.example.org/oauth/revoke",
-          "scopes": ["read", "write", "reserve", "admin"],
+          "scopes": ["read", "write", "reserve"],
           "apps": "any"},
  "features": {"versions": true, "reservations": true,
               "pagination": {"max_limit": 200}, "etags": true,
@@ -56,7 +56,7 @@ answer:
 
 - `mode` says which server this is. Only `pdm` has the Hub: Teams, versions, comments and where-used. `people` lets several people sign in but has none of those, and `simple` is one shared token and a folder. Reservations and presence work in all three (see [Presence and reservations without the PDM](#presence-and-reservations-without-the-pdm)). The person running the server chooses this when they install it (`serve --pdm on`), so if your plugin needs versions and it isn't `pdm`, tell the person the server doesn't have the Hub turned on.
 - If `auth.methods` doesn't list `oauth_pkce` or `device_code`, the server runs with a single shared token (`["server_token"]`) and has no per-person sign-in. Tell the person and stop.
-- `auth.apps` is `"listed"` when an admin only lets approved apps sign in. Your app may need to be on that list first.
+- `auth.apps` is `"listed"` (the default) when only apps an admin listed may sign in, so yours may need to be on that list first, or `"any"`.
 - Check a feature in `features` before you show the matching button. A missing feature is the same as `false`.
 
 `server.id` stays the same while the server keeps its folder and its token. It's how a client
@@ -130,7 +130,10 @@ everything, so `write` doesn't let anyone write to a folder they can only read.
 | `read` | every `GET` and `HEAD`, and the presence heartbeat |
 | `write` | any other change: saving, moving, deleting, comments |
 | `reserve` | reserving and releasing files |
-| `admin` | admin calls and access changes, and only if the person is an admin anyway |
+
+There's no `admin` scope: an outside app never changes users, teams, access or settings, whoever
+signs it in. Asking for `admin` is refused with `invalid_scope`. An app's token also can't use
+MCP (`/mcp` answers 403 `app_not_on_mcp`) until MCP checks scopes per operation; use the HTTP API.
 
 If you ask for nothing, you get `read`. A typical check-in, check-out plugin asks for
 `read write reserve`. A call outside the token's scopes is refused with 403 `insufficient_scope`
@@ -279,11 +282,15 @@ Admins decide which apps may sign in, under Teams settings or with
           "blocked": []}}
 ```
 
-- `"policy": "any"` (the default) lets any app sign in except those in `blocked`.
-- `"policy": "listed"` lets only the apps in `listed` sign in. Their `name` is what people see.
+- `"policy": "listed"` (the default) lets only the apps in `listed` sign in. Their `name` is what
+  people see. Listing an app means an admin reviewed it, not that anyone verified it: an app id
+  is a name the app gives itself.
+- `"policy": "any"` lets any app sign in except those in `blocked`.
 - A blocked app, or an unlisted one under `listed`, can't sign in: the authorize page refuses it and the device flow answers 400 `unauthorized_client`. Tokens it already has answer 403 `app_blocked`.
 
-If you're shipping a plugin to a company, tell their admin your app id so they can list it.
+If you're shipping a plugin to a company, tell their admin your app id so they can list it: by
+default an app nobody listed can't sign in. A server without Teams has no list, so only the
+SolidCraft desktop app signs in there.
 
 ## The main calls
 

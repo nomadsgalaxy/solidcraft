@@ -113,6 +113,15 @@ fn the_python_reference_client_works_against_a_real_server() {
         r#"{"id": "member", "name": "Member", "emails": ["member@example.org"], "teams": {}}"#,
     );
     assert_eq!(status / 100, 2, "adding the member: {text}");
+    // Only listed apps sign in: the admin lists the two the script uses.
+    let (status, text) = as_person(
+        a,
+        "boss@example.org",
+        "PATCH",
+        "/api/v1/admin/settings",
+        r#"{"apps": {"listed": [{"id": "org.example.cad-sync", "name": "CAD sync"}, {"id": "org.example.cad-viewer", "name": "CAD viewer"}]}}"#,
+    );
+    assert_eq!(status / 100, 2, "listing the apps: {text}");
 
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugin-client/integration_test.py");
     let out = Command::new("python3")

@@ -25,7 +25,8 @@ pub const CLIENT_ID: &str = "solidcraft-native";
 /// The desktop app's scope from before scopes: everything its person may.
 const FILES_SCOPE: &str = "files";
 /// The scopes a token can carry, in the order they're listed.
-pub const SCOPES: &[&str] = &["read", "write", "reserve", "admin"];
+/// There is no `admin` scope: an outside app never changes users, teams or settings.
+pub const SCOPES: &[&str] = &["read", "write", "reserve"];
 /// The device authorization grant (RFC 8628 §3.4).
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// How long a device code lasts, and how often its app may ask (seconds).
@@ -90,6 +91,7 @@ pub fn scopes_for(client: &str, asked: Option<&str>) -> Result<Option<Vec<String
         match w {
             FILES_SCOPE => out.extend(["write", "reserve"]),
             w if SCOPES.contains(&w) => out.push(w),
+            "admin" => return Err("an outside app can't have the `admin` scope: admin changes are made in SolidCraft itself".into()),
             w => return Err(format!("`{}` isn't a scope; the scopes are {}", w.chars().take(32).collect::<String>(), SCOPES.join(", "))),
         }
     }
@@ -107,7 +109,6 @@ fn scope_words(scope: &str) -> &'static str {
         "read" => "see your files, their versions and who has them open",
         "write" => "save new versions, and move, delete and comment on files",
         "reserve" => "reserve files and release them",
-        "admin" => "change users, teams and settings, as far as your own role allows",
         _ => "",
     }
 }
@@ -759,7 +760,7 @@ pub fn metadata(issuer: &str) -> Value {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": ["read", "write", "reserve", "admin", FILES_SCOPE],
+        "scopes_supported": ["read", "write", "reserve", FILES_SCOPE],
         "client_id": CLIENT_ID,
     })
 }
@@ -956,7 +957,9 @@ mod tests {
         let v = |s: &[&str]| Ok(Some(s.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
         assert_eq!(scopes_for("org.example.cad-sync", None), v(&["read"]));
         assert_eq!(scopes_for("org.example.cad-sync", Some("reserve write")), v(&["read", "write", "reserve"]));
-        assert_eq!(scopes_for("org.example.cad-sync", Some("files admin")), v(&["read", "write", "reserve", "admin"]));
+        assert_eq!(scopes_for("org.example.cad-sync", Some("files")), v(&["read", "write", "reserve"]));
+        assert!(scopes_for("org.example.cad-sync", Some("files admin")).is_err(), "an outside app got `admin`");
+        assert!(scopes_for("org.example.cad-sync", Some("admin")).is_err());
         assert!(scopes_for("org.example.cad-sync", Some("read everything")).is_err());
         for good in ["org.example.cad-sync", "abc", "a_b.c-d"] {
             assert!(client_ok(good), "{good}");

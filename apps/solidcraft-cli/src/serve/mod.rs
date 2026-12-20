@@ -618,6 +618,11 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             .with_code("app_blocked")
             .with_details(json!({"app": app})));
     }
+    // MCP runs operations the scopes don't describe one by one yet, so an outside app's token
+    // can't use it at all.
+    if mcp_call && grant.client.as_deref().is_some_and(|c| c != oauth::CLIENT_ID) {
+        return Err(HttpError::new(403, "an outside app's token can't use MCP; use the HTTP API").with_code("app_not_on_mcp"));
+    }
     let needed = needed_scope(method, path);
     if !grant.allows(needed) {
         return Err(HttpError::new(403, format!("this token can't do that: it needs the `{needed}` scope; sign in again asking for it"))
@@ -642,8 +647,8 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
             token: who.source == Source::Token,
             admin_tools: match who.source {
                 Source::Pat => bearer.is_some_and(|b| config.people.as_ref().is_some_and(|p| p.tokens.has_admin_tools(b))),
-                // An outside app's device token with the `admin` scope: as far as its person's role allows.
-                Source::Device => grant.scopes.as_ref().is_some_and(|s| s.iter().any(|x| x == "admin")),
+                // A device never changes access: not the desktop app's, and not an outside app's.
+                Source::Device => false,
                 Source::Proxy | Source::Token => true,
             },
             reach: reach.clone(),
@@ -850,8 +855,9 @@ fn app_standing(config: &Config, client: &str) -> (bool, Option<String>) {
     if let Some(t) = &config.teams {
         return t.app(client);
     }
-    let _ = (config, client);
-    (true, None)
+    // Without Teams there's no list to be on: the desktop app only.
+    let _ = config;
+    (client == oauth::CLIENT_ID, None)
 }
 
 /// The calls a plugin makes before it signs in: what the server supports, the API's description
@@ -880,9 +886,9 @@ fn public_capabilities(config: &Config, head: &Head) -> serde_json::Value {
     let auth = match (&config.people, issuer(config, head)) {
         (Some(_), Some(i)) => {
             #[cfg(feature = "teams")]
-            let apps = config.teams.as_ref().map_or("any", |t| t.app_policy());
+            let apps = config.teams.as_ref().map_or("listed", |t| t.app_policy());
             #[cfg(not(feature = "teams"))]
-            let apps = "any";
+            let apps = "listed";
             json!({
                 "methods": ["oauth_pkce", "device_code", "personal_token"],
                 "issuer": i,

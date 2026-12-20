@@ -334,7 +334,7 @@ pub struct Settings {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AppPolicy {
-    /// `any` app a person approves themselves, or only the `listed` ones.
+    /// Only the `listed` apps (the default), or `any` app a person approves themselves.
     #[serde(default)]
     pub policy: AppMode,
     /// Apps an admin has reviewed, with the name people see for them.
@@ -348,8 +348,9 @@ pub struct AppPolicy {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AppMode {
-    #[default]
     Any,
+    /// The default: an app signs in only once an admin has listed it.
+    #[default]
     Listed,
 }
 

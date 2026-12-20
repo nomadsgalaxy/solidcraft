@@ -1686,7 +1686,7 @@ fn app_settings(data: &Value, admin: bool) -> String {
     let apps = &data["apps"];
     let note = format!("<p class=\"note\">{}</p>", escape(solidcraft_ui_egui::tr!("teams.outside_apps_help")));
     let listed = serde_json::to_string_pretty(apps.get("listed").unwrap_or(&json!([]))).unwrap_or_else(|_| "[]".into());
-    let policy = apps["policy"].as_str().unwrap_or("any");
+    let policy = apps["policy"].as_str().unwrap_or("listed");
     let fields = note
         + select("apps.policy", solidcraft_ui_egui::tr!("teams.outside_apps_policy"), policy, &["any", "listed"]).as_str()
         + field("apps.listed", solidcraft_ui_egui::tr!("teams.outside_apps_listed"), &listed, "json").as_str()

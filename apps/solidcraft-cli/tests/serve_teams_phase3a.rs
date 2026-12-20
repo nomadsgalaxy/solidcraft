@@ -1082,6 +1082,7 @@ fn sign_in_addresses_come_from_the_public_origin_never_the_host_header() {
     assert_eq!(get_as(&s.addr, "cad.example.org", "/oauth/device").status, 200);
 
     // The user code is never put in an address, and one address can't fill the table.
+    ok(&call(&s.addr, "boss", "PATCH", "/api/v1/admin/settings", json!({"apps": {"listed": [{"id": "org.example.cad-sync", "name": "CAD sync"}]}})), "settings");
     let client = fresh_client();
     let start = |client: &str| app_post(&s.addr, "/oauth/device_authorization", &[("client_id", "org.example.cad-sync"), ("scope", "read")], client);
     let first = start(&client);
@@ -1094,4 +1095,31 @@ fn sign_in_addresses_come_from_the_public_origin_never_the_host_header() {
     }
     assert_eq!(last, 429, "one address started 21 device sign-ins");
     assert_eq!(start(&fresh_client()).status, 200, "another address still can");
+}
+
+#[test]
+fn outside_apps_are_listed_first_never_get_admin_and_stay_off_mcp() {
+    let dir = TempDir::new("apps");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+    let app = "org.example.cad-sync";
+    let asked = |scope: &str| call(a, "ann", "GET", &authorize_query(REDIRECT, &[("client_id", app), ("scope", scope)]), Value::Null);
+    // Nobody listed it: refused before anyone is asked.
+    let r = asked("read write");
+    assert!(r.header("Location").is_some_and(|l| l.contains("error=unauthorized_client")), "{} {:?}", r.status, r.header("Location"));
+    ok(&call(a, "boss", "PATCH", "/api/v1/admin/settings", json!({"apps": {"listed": [{"id": app, "name": "CAD sync"}]}})), "listing");
+    // Listed, it still never gets `admin`.
+    let r = asked("read admin");
+    assert!(r.header("Location").is_some_and(|l| l.contains("error=invalid_scope")), "{} {:?}", r.status, r.header("Location"));
+    // Signed in for read and write: the HTTP API works, MCP doesn't.
+    let code = approve(a, "ann", &[("client_id", app), ("scope", "read write")]);
+    let pairs = [("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", REDIRECT), ("client_id", app), ("code_verifier", VERIFIER)];
+    let r = app_post(a, "/oauth/token", &pairs, &fresh_client());
+    assert_eq!(r.status, 200, "{}", r.text());
+    let token = r.json()["access_token"].as_str().unwrap().to_string();
+    assert_eq!(bearer(a, &token, "GET", "/api/v1/me").status, 200);
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string();
+    let mcp = request(a, "POST", "/mcp", &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")], init.as_bytes());
+    assert_eq!((mcp.status, mcp.json()["code"].clone()), (403, json!("app_not_on_mcp")), "{}", mcp.text());
 }

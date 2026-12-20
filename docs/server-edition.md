@@ -555,6 +555,9 @@ and a design saved with it is listed and reads back.
 - **Tokens** change by editing the file or env file and restarting the server.
 - **The PDM switch** is off by default from this release: a server started with `--auth proxy`
   needs `--pdm on` (or `SOLIDCRAFT_PDM=on`) added before the upgrade (see "The PDM switch").
+- **Outside apps** sign in only once an admin lists them (`apps.policy` is `listed` by default; a
+  server that saved `"any"` keeps it), they can't have the `admin` scope, and their tokens can't
+  use MCP. A device token made earlier with `admin` keeps working without its admin rights.
 - **`--public-origin`** is needed from this release for desktop and app sign-in on any server
   people reach from another computer: add the address they use, such as
   `--public-origin https://cad.example.com`. Until it's there, `/.well-known/oauth-authorization-server`
