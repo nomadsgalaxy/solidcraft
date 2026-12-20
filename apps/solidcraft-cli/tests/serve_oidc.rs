@@ -1,13 +1,15 @@
 //! `serve --auth oidc` against a mock OpenID Connect provider on loopback (no network): the whole
 //! sign-in, how a provider sign-in becomes a person (by issuer and subject, linked once by a
 //! verified email), and the ways it must fail (a forged, expired or misaddressed ID token, a
-//! replayed or foreign state, a wrong nonce, an unverified or unclear email, a cross-site change).
+//! replayed or foreign state, a wrong nonce, an unverified or unclear email, a cross-site change),
+//! and groups asked of the provider again at every device refresh.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -22,6 +24,10 @@ const CLIENT_SECRET: &str = "the-client-secret";
 const ORIGIN: &str = "http://127.0.0.1";
 const HOST: &str = "127.0.0.1";
 const ADMIN_TOKEN: &str = "admin-token-admin-token-admin-token-0123";
+/// The desktop app's sign-in (docs/teams-api.md, "Desktop sign-in").
+const REDIRECT: &str = "http://127.0.0.1:53682/oauth/callback";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 /// People at example.com are let in without an approval.
 const AUTO_ACCEPT: &str = "version = 1\n[settings.signup]\nauto_accept_domains = [\"example.com\"]\n";
 
@@ -75,6 +81,10 @@ fn rsa_key() -> CoreRsaPrivateSigningKey {
 struct Idp {
     issuer: String,
     codes: Arc<Mutex<HashMap<String, Plan>>>,
+    /// A person's groups from now on, by subject, for the ID tokens refreshes get.
+    groups: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// Refuse every refresh.
+    refusing: Arc<AtomicBool>,
 }
 
 fn read_request(s: &mut TcpStream) -> (String, String, HashMap<String, String>, Vec<u8>) {
@@ -129,8 +139,13 @@ impl Idp {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
         let codes: Arc<Mutex<HashMap<String, Plan>>> = Arc::default();
+        let groups: Arc<Mutex<HashMap<String, Vec<String>>>> = Arc::default();
+        let refusing = Arc::new(AtomicBool::new(false));
         let (key, forged) = (rsa_key(), rsa_key());
-        let (iss, plans) = (issuer.clone(), Arc::clone(&codes));
+        let (iss, plans, now_in, refuse) = (issuer.clone(), Arc::clone(&codes), Arc::clone(&groups), Arc::clone(&refusing));
+        // Refresh token → the plan its next ID token follows; each one works once (rotation).
+        let mut refreshes: HashMap<String, Plan> = HashMap::new();
+        let made = AtomicU32::new(0);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
@@ -152,15 +167,32 @@ impl Idp {
                     ("POST", "/token") => {
                         let f = form(&body);
                         let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}")));
-                        let plan = f.get("code").and_then(|c| plans.lock().unwrap().remove(c));
+                        let refresh = f.get("grant_type").map(String::as_str) == Some("refresh_token");
+                        let plan = if refresh {
+                            // A refusal leaves the token as it was, as a provider that is down would.
+                            if refuse.load(Ordering::SeqCst) { None } else { f.get("refresh_token").and_then(|r| refreshes.remove(r)) }
+                        } else {
+                            f.get("code").and_then(|c| plans.lock().unwrap().remove(c))
+                        };
                         let pkce_ok = |p: &Plan| {
                             let v = f.get("code_verifier").cloned().unwrap_or_default();
-                            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(v.as_bytes())) == p.challenge
+                            refresh || base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(v.as_bytes())) == p.challenge
                         };
                         match plan {
-                            Some(p) if headers.get("authorization") == Some(&basic) && pkce_ok(&p) => {
+                            Some(mut p) if headers.get("authorization") == Some(&basic) && pkce_ok(&p) => {
+                                if refresh {
+                                    p.nonce = String::new();
+                                    if let Some(g) = now_in.lock().unwrap().get(&p.sub) {
+                                        p.groups = g.clone();
+                                    }
+                                }
                                 let token = id_token(&iss, &p, if p.forged { &forged } else { &key });
-                                (200, json!({"access_token": "at", "token_type": "Bearer", "expires_in": 300, "id_token": token}))
+                                let rt = format!("rt-{}", made.fetch_add(1, Ordering::SeqCst));
+                                refreshes.insert(rt.clone(), p);
+                                (
+                                    200,
+                                    json!({"access_token": "at", "token_type": "Bearer", "expires_in": 300, "id_token": token, "refresh_token": rt}),
+                                )
                             }
                             _ => (400, json!({"error": "invalid_grant"})),
                         }
@@ -175,7 +207,7 @@ impl Idp {
                 );
             }
         });
-        Idp { issuer, codes }
+        Idp { issuer, codes, groups, refusing }
     }
 }
 
@@ -542,4 +574,102 @@ fn oidc_settings_are_checked_at_start() {
     assert!(!ok && err.contains("--pdm on"), "{err}");
     let (ok, err) = run(&["--dir", d, "--state", &state, "--pdm", "on", "--auth", "proxy", "--oidc-issuer", "http://x"]);
     assert!(!ok && err.contains("--auth oidc"), "{err}");
+}
+
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn form_body(pairs: &[(&str, &str)]) -> Vec<u8> {
+    pairs.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect::<Vec<_>>().join("&").into_bytes()
+}
+
+fn token_call(s: &Server, pairs: &[(&str, &str)]) -> Reply {
+    request(&s.addr, "POST", "/oauth/token", &[("Content-Type", "application/x-www-form-urlencoded")], &form_body(pairs))
+}
+
+/// The desktop app signs in, approved in the browser session `jar`: its refresh token.
+fn desktop_sign_in(s: &Server, jar: &str) -> String {
+    let ask = [
+        ("response_type", "code"),
+        ("client_id", "solidcraft-native"),
+        ("redirect_uri", REDIRECT),
+        ("state", "state-0123456789abcdef"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("device_name", "test laptop"),
+    ];
+    let page = request(&s.addr, "GET", &format!("/oauth/authorize?{}", String::from_utf8(form_body(&ask)).unwrap()), &[("Cookie", jar)], b"");
+    assert_eq!(page.status, 200, "{}", page.text());
+    let html = page.text();
+    let id = html.split("name=\"request\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let headers = [("Cookie", jar), ("Origin", ORIGIN), ("Content-Type", "application/x-www-form-urlencoded")];
+    let r = request(&s.addr, "POST", "/oauth/authorize", &headers, &form_body(&[("request", &id), ("decision", "allow")]));
+    assert_eq!(r.status, 303, "{}", r.text());
+    let code = r.header("location").unwrap().split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+    let pairs = [
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", REDIRECT),
+        ("client_id", "solidcraft-native"),
+        ("code_verifier", VERIFIER),
+    ];
+    let r = token_call(s, &pairs);
+    assert_eq!(r.status, 200, "{}", r.text());
+    r.json()["refresh_token"].as_str().unwrap().to_string()
+}
+
+/// A device refresh that works: the next refresh token.
+fn refreshed(s: &Server, refresh: &str) -> String {
+    let r = token_call(s, &[("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", "solidcraft-native")]);
+    assert_eq!(r.status, 200, "a refresh stands whatever the provider says: {}", r.text());
+    r.json()["refresh_token"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn groups_are_checked_with_the_provider_at_every_device_refresh() {
+    let idp = Idp::start();
+    let s = start(&idp, Some(AUTO_ACCEPT));
+    let jar = sign_in(&s, &idp, "s-ann", "ann@example.com");
+    let refresh = desktop_sign_in(&s, &jar);
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let ann = || {
+        let r = request(&s.addr, "GET", "/api/v1/admin/users/ann", &[("Authorization", &bearer)], b"");
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()
+    };
+    let first = ann();
+    assert_eq!(first["groups"], json!(["cad", "everyone"]), "the browser sign-in's groups: {first}");
+    assert!(first["groups_checked"].as_u64().unwrap() > 0 && first["groups_unconfirmed_since"].is_null(), "{first}");
+
+    // The person moved teams at the provider: the next refresh brings it in.
+    idp.groups.lock().unwrap().insert("s-ann".into(), vec!["eng".into()]);
+    let refresh = refreshed(&s, &refresh);
+    assert_eq!(ann()["groups"], json!(["eng"]));
+
+    // The provider refuses: the last confirmed groups stand, and admins see since when.
+    idp.refusing.store(true, Ordering::SeqCst);
+    let refresh = refreshed(&s, &refresh);
+    let stale = ann();
+    assert_eq!(stale["groups"], json!(["eng"]), "{stale}");
+    assert!(stale["groups_unconfirmed_since"].as_u64().is_some(), "{stale}");
+    let refresh = refreshed(&s, &refresh);
+    assert_eq!(audit(&s).matches("\"groups.unconfirmed\"").count(), 1, "one line when it starts, not one a refresh");
+
+    // The provider answers again: confirmed, with what it says now.
+    idp.refusing.store(false, Ordering::SeqCst);
+    idp.groups.lock().unwrap().insert("s-ann".into(), vec!["cad".into()]);
+    refreshed(&s, &refresh);
+    let back = ann();
+    assert_eq!((back["groups"].clone(), back["groups_unconfirmed_since"].is_null()), (json!(["cad"]), true), "{back}");
+
+    // The provider's refresh tokens are kept readable by serve's account only, and logged nowhere.
+    let file = s.dir.0.join("state/oidc-refresh.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("rt-"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(!audit(&s).contains("\"rt-"), "{}", audit(&s));
 }

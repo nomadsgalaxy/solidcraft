@@ -1386,14 +1386,14 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
     };
     let app_ok = |app: &str| app == oauth::CLIENT_ID || app_standing(config, app).0;
     // A new device for an approved sign-in: its tokens, or the error to answer.
-    let make = |user: &str, groups: &[String], device: &str, app: &str, scopes: Option<Vec<String>>| -> Result<auth::Issued, Response> {
+    let make = |user: &str, device: &str, app: &str, scopes: Option<Vec<String>>| -> Result<auth::Issued, Response> {
         if !active(user) {
             return Err(oauth::error(400, "invalid_grant", "this account can't sign in"));
         }
         if !app_ok(app) {
             return Err(oauth::error(400, "unauthorized_client", "this server's admins haven't allowed this app"));
         }
-        let who = Identity { id: user.to_string(), email: None, source: Source::Device, groups: groups.to_vec() };
+        let who = Identity { id: user.to_string(), email: None, source: Source::Device, groups: Vec::new() };
         let d = people
             .tokens
             .create_device(&who, device, app, scopes)
@@ -1406,7 +1406,7 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
     };
     match grant {
         Some("authorization_code") => match people.oauth.redeem(&form) {
-            Ok(r) => match make(&r.user, &r.groups, &r.device, &r.client, r.scopes.clone()) {
+            Ok(r) => match make(&r.user, &r.device, &r.client, r.scopes.clone()) {
                 Ok(d) => {
                     // The code was replayed while this device was being made: it never works.
                     if !people.oauth.made(r.code(), &d.id) {
@@ -1441,6 +1441,10 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             let Ok(Some(refresh)) = one("refresh_token") else { return oauth::error(400, "invalid_request", "send refresh_token once") };
             match people.tokens.refresh(refresh, app, |user, app| active(user) && app_ok(app)) {
                 Ok(d) => {
+                    // Every connect checks the person's groups again (docs/teams-api.md, "Groups
+                    // at every connect"); the refresh stands whatever the provider says.
+                    #[cfg(feature = "teams")]
+                    recheck_groups(config, people, &d.user);
                     Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref())).with("Pragma", "no-cache")
                 }
                 Err(auth::Refused::Reused(user, id)) => {
@@ -1455,7 +1459,7 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
                 return oauth::error(400, "invalid_request", "send client_id and device_code once each");
             };
             match people.oauth.poll_device(code, app) {
-                Ok(g) => match make(&g.user, &g.groups, &g.device, &g.client, g.scopes) {
+                Ok(g) => match make(&g.user, &g.device, &g.client, g.scopes) {
                     Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref()))
                         .with("Pragma", "no-cache"),
                     Err(answer) => answer,
@@ -1481,6 +1485,17 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             "`grant_type` is authorization_code, refresh_token or urn:ietf:params:oauth:grant-type:device_code",
         ),
         None => oauth::error(400, "invalid_request", "`grant_type` is required"),
+    }
+}
+
+/// `user`'s groups, asked of the provider again with `--auth oidc`: the ones it gives become the
+/// last confirmed, and when it can't answer the last confirmed ones stand and admins are told.
+#[cfg(feature = "teams")]
+fn recheck_groups(config: &Config, people: &People, user: &str) {
+    let (Some(o), Some(t)) = (&people.oidc, &config.teams) else { return };
+    match o.recheck(user) {
+        Ok(groups) => t.groups_confirmed(user, &groups),
+        Err(why) => t.groups_unconfirmed(user, why),
     }
 }
 
@@ -1844,6 +1859,11 @@ fn oidc_pages(config: &Config, o: &auth::oidc::Oidc, head: &Head) -> Option<Resp
             let started = o.callback(head).and_then(|s| {
                 let login = teams::directory::Login { issuer: s.issuer.clone(), sub: s.sub.clone() };
                 let id = t.login(config.store.root(), &login, s.email.as_deref(), s.email_verified, &s.groups)?;
+                // Kept for checking their groups at every device refresh; a provider that sends no
+                // new one this time leaves the one before.
+                if let Some(refresh) = &s.refresh {
+                    o.keep_refresh(&id, &s.sub, refresh);
+                }
                 o.start_session(&id, s.email, &s.back)
             });
             started.unwrap_or_else(|e| {

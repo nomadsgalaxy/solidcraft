@@ -233,7 +233,7 @@ fn only_an_admin_links_a_sign_in_by_hand() {
     f.call(&f.caller("admin", true), "users.update", json!({"id": "ann", "logins": wanted})).unwrap();
     // Linked: the subject decides, whatever email the provider names now.
     assert_eq!(code(f.teams.login(&root, &login, Some("ann.new@example.org"), None, &["cad".into()])), Ok("ann".into()));
-    assert_eq!(f.teams.dir.lock().unwrap().groups_of("ann", now()), ["cad"]);
+    assert_eq!(f.teams.dir.lock().unwrap().groups_of("ann"), ["cad"]);
     // No one has the email, and the provider doesn't vouch for it: no account.
     let other = Login { sub: "s-x".into(), ..login };
     assert_eq!(code(f.teams.login(&root, &other, Some("x@example.org"), Some(false), &[])), Err(Some("email_unverified")));

@@ -193,7 +193,7 @@ impl Teams {
         }
         let Some(tid) = Directory::team_of(rel) else { return false };
         let root = format!("teams/{tid}");
-        let groups = d.groups_of(u, t);
+        let groups = d.groups_of(u);
         d.access(&root, &c.id, &c.groups, t).level >= Level::View && d.access(&root, u, &groups, t).level >= Level::View
     }
 

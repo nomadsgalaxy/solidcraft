@@ -151,6 +151,8 @@ impl Proxy {
     }
 }
 
+/// A token kept in tokens.json. Fields it no longer has (`groups`: a token's sign-in groups are
+/// its person's last confirmed ones now) are ignored when an older file is read.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Pat {
     id: String,
@@ -162,10 +164,6 @@ struct Pat {
     created: u64,
     /// When it stops working, in seconds since 1970.
     expires: u64,
-    /// The groups its owner had when they made it: an agent never signs in itself, so a change of
-    /// team reaches its tokens when they are made again.
-    #[serde(default)]
-    groups: Vec<String>,
     /// Made with admin tools ticked: may change access (Teams).
     #[serde(default)]
     admin_tools: bool,
@@ -316,7 +314,8 @@ impl Tokens {
         if p.expires <= t || p.device.as_ref().is_some_and(|d| d.access_expires <= t) {
             return None;
         }
-        let who = Identity { id: p.user.clone(), email: None, source: p.source(), groups: p.groups.clone() };
+        // Its person's groups come from Teams, the last confirmed ones.
+        let who = Identity { id: p.user.clone(), email: None, source: p.source(), groups: Vec::new() };
         let grant = Grant { client: p.client.clone(), scopes: p.scopes.clone() };
         let kept = p.last_used.unwrap_or(0);
         p.last_used = Some(t);
@@ -341,7 +340,6 @@ impl Tokens {
             digest: hex(&digest(&access)),
             created: t,
             expires: t + DEVICE_IDLE_SECS,
-            groups: who.groups.clone(),
             admin_tools: false,
             last_used: None,
             device: Some(Device { access_expires: t + ACCESS_SECS, refresh: hex(&digest(&refresh)), previous: None, signed_in: t }),
@@ -507,7 +505,6 @@ impl Tokens {
             digest: hex(&digest(&secret)),
             created,
             expires,
-            groups: who.groups.clone(),
             admin_tools,
             last_used: None,
             device: None,
@@ -585,7 +582,8 @@ mod tests {
         let made = tokens.create(&ann, "laptop agent", false).unwrap();
         let secret = made["token"].as_str().unwrap().to_string();
         let (found, _) = tokens.find(&secret).unwrap();
-        assert_eq!((found.id.as_str(), found.source, found.groups.as_slice()), ("ann@example.com", Source::Pat, ["sop:shop".to_string()].as_slice()));
+        assert_eq!((found.id.as_str(), found.source), ("ann@example.com", Source::Pat));
+        assert!(found.groups.is_empty(), "a token's groups are its person's, from Teams, not its own");
         assert_eq!(tokens.find("scpat_wrong"), None);
         let kept = std::fs::read_to_string(dir.join(TOKENS_FILE)).unwrap();
         assert!(!kept.contains(&secret), "only the digest is written");
@@ -636,6 +634,22 @@ mod tests {
         assert_eq!(tokens.find(&device.access), None, "still signed out in memory");
         std::fs::remove_dir(dir.join("tokens.json.tmp")).unwrap();
         assert_eq!(tokens.revoke_device_token("scdrt_unknown").map_err(|e| e.status), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_token_file_from_before_groups_were_dropped_still_loads() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-old-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "scpat_old-token-from-an-older-serve";
+        let old = json!([{"id": "abc123", "user": "ann", "name": "agent", "digest": hex(&digest(secret)), "created": 1,
+                          "expires": now() + 3600, "groups": ["cad"], "admin_tools": false}]);
+        std::fs::write(dir.join(TOKENS_FILE), old.to_string()).unwrap();
+        let tokens = Tokens::open(&dir).unwrap();
+        let (who, _) = tokens.find(secret).unwrap();
+        assert_eq!(who.id, "ann");
+        assert!(who.groups.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

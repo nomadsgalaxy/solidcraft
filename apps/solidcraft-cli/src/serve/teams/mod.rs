@@ -314,6 +314,9 @@ impl Teams {
             u.last_seen = t;
             u.last_groups = groups.to_vec();
             if changed {
+                // Each proxy sign-in confirms them; kept as often as `last_seen` is.
+                u.groups_checked = t;
+                u.groups_unconfirmed_since = None;
                 // Not an admin change: no new version, no audit line.
                 let _ = save(&self.state, d);
             }
@@ -344,6 +347,7 @@ impl Teams {
             created_by: "sign-in".into(),
             last_seen: t,
             last_groups: groups.to_vec(),
+            groups_checked: t,
             logins: login.iter().cloned().collect(),
             ..directory::User::default()
         };
@@ -378,6 +382,8 @@ impl Teams {
             }
             u.last_seen = t;
             u.last_groups = groups.to_vec();
+            u.groups_checked = t;
+            u.groups_unconfirmed_since = None;
             // Not an admin change: no new version, no audit line.
             let _ = save(&self.state, &d);
             return Ok(id);
@@ -432,6 +438,8 @@ impl Teams {
         u.logins.push(login.clone());
         u.last_seen = t;
         u.last_groups = groups.to_vec();
+        u.groups_checked = t;
+        u.groups_unconfirmed_since = None;
         next.version += 1;
         let mut l = line("user.link", &id);
         l.insert("actor".into(), json!(id));
@@ -518,13 +526,44 @@ impl Teams {
         Ok(id.to_string())
     }
 
-    /// A personal token's person: active, with the groups of their last browser sign-in (for
-    /// [`directory::GROUPS_TTL`] after it; then none, so a removed group can't linger).
+    /// The provider confirmed `id`'s groups (`--auth oidc`, at a device's refresh).
+    pub fn groups_confirmed(&self, id: &str, groups: &[String]) {
+        let Ok(mut d) = self.dir.lock() else { return };
+        let Some(u) = d.users.get_mut(id) else { return };
+        u.last_groups = groups.to_vec();
+        u.groups_checked = now();
+        u.groups_unconfirmed_since = None;
+        // Not an admin change: no new version, no audit line.
+        let _ = save(&self.state, &d);
+    }
+
+    /// The provider couldn't confirm `id`'s groups (`why`, never a secret): they keep the last
+    /// confirmed ones, and admins see since when. The audit line is written when it starts, not
+    /// at every refresh after.
+    pub fn groups_unconfirmed(&self, id: &str, why: &str) {
+        let t = now();
+        let Ok(mut d) = self.dir.lock() else { return };
+        let Some(u) = d.users.get_mut(id) else { return };
+        if u.groups_unconfirmed_since.is_some() {
+            return;
+        }
+        u.groups_unconfirmed_since = Some(t);
+        let kept = json!({"groups": u.last_groups, "groups_checked": u.groups_checked, "why": why});
+        let _ = save(&self.state, &d);
+        let mut l = line("groups.unconfirmed", id);
+        l.insert("actor".into(), json!(id));
+        l.insert("via".into(), json!("app"));
+        l.insert("after".into(), kept);
+        let _ = self.audit.append(l, t);
+    }
+
+    /// A personal token's person: active, with the groups last confirmed for them (no timer: a
+    /// browser sign-in or, with `--auth oidc`, a device's refresh checks them again).
     pub fn token_user(&self, id: &str) -> Result<Vec<String>, HttpError> {
         let d = self.dir.lock().map_err(|_| broken())?;
         let u = d.users.get(id).ok_or_else(|| HttpError::new(401, "that token's user no longer exists"))?;
         state_ok(u.state)?;
-        Ok(d.groups_of(id, now()))
+        Ok(d.groups_of(id))
     }
 
     pub fn reach(&self, id: &str, groups: &[String]) -> Reach {
@@ -875,7 +914,7 @@ impl Teams {
             "teams": teams,
             "shared": shared,
             "reach": {"write": c.reach.write, "read": c.reach.read, "view": c.reach.view},
-            "groups_as_of": u.map(|u| u.last_seen).filter(|t| *t > 0),
+            "groups_as_of": u.map(|u| if u.groups_checked > 0 { u.groups_checked } else { u.last_seen }).filter(|t| *t > 0),
             "version": d.version,
         }))
     }
@@ -1569,7 +1608,8 @@ impl Teams {
 
     fn user_json(id: &str, u: &directory::User) -> Value {
         json!({"id": id, "name": u.name, "emails": u.emails, "roles": u.roles, "state": u.state, "home": u.home,
-               "last_seen": u.last_seen, "created": u.created, "created_by": u.created_by, "logins": u.logins})
+               "last_seen": u.last_seen, "created": u.created, "created_by": u.created_by, "logins": u.logins,
+               "groups": u.last_groups, "groups_checked": u.groups_checked, "groups_unconfirmed_since": u.groups_unconfirmed_since})
     }
 
     fn users_list(&self, c: &Caller, args: &Value) -> Result<Value, HttpError> {

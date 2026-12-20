@@ -1,23 +1,25 @@
 //! `serve --auth oidc`: serve signs people in itself through an OpenID Connect provider, so a
-//! deployment needs no sign-in proxy in front (docs/server-edition.md, "Signing in"). The
+//! deployment needs no sign-in proxy in front (docs/server-edition.md, "Built-in sign-in"). The
 //! authorization code flow with PKCE, a nonce and a state bound to the browser by a cookie; the ID
 //! token is checked for its signature (the provider's published keys, cached), issuer, audience,
 //! expiry and nonce. Every address given to the provider is built on `--public-origin`, never on a
 //! request's Host. A signed-in person gets a server-side session in `--state` and an HttpOnly
 //! cookie that names it. Who the person is comes from Teams, keyed on the provider's issuer and
-//! subject ([`SignedIn`]); this module never decides that.
+//! subject ([`SignedIn`]); this module never decides that. The provider's refresh token from a
+//! person's last browser sign-in is kept, so their groups can be asked for again whenever one of
+//! their devices refreshes ([`Oidc::recheck`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use openidconnect::core::{
     CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm, CoreProviderMetadata,
 };
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
-    TokenResponse as _,
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, OAuth2TokenResponse as _, PkceCodeChallenge, PkceCodeVerifier,
+    RedirectUrl, RefreshToken, RequestTokenError, Scope, TokenResponse as _,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +33,9 @@ pub const SESSION_COOKIE: &str = "solidcraft_session";
 const STATE_COOKIE: &str = "solidcraft_signin";
 /// The sessions' file in `--state` (digests only).
 const SESSIONS_FILE: &str = "oidc-sessions.json";
+/// The provider's refresh tokens in `--state`, by Teams user. Kept as they are, since they're
+/// sent back to the provider: the file is readable by serve's account only, and never logged.
+const REFRESH_FILE: &str = "oidc-refresh.json";
 /// How long a browser session lasts.
 const SESSION_SECS: u64 = 12 * 3600;
 /// How long the provider's metadata and keys are kept before they're asked for again.
@@ -105,6 +110,20 @@ pub struct SignedIn {
     pub groups: Vec<String>,
     /// The local page to go back to.
     pub back: String,
+    /// The provider's refresh token, when it gave one: for [`Oidc::keep_refresh`].
+    pub refresh: Option<String>,
+}
+
+/// A person's provider refresh token, and the subject it's for.
+#[derive(Clone, Serialize, Deserialize)]
+struct Kept {
+    sub: String,
+    token: String,
+}
+
+/// An ID token's nonce isn't checked on a refresh: no sign-in sent one.
+fn any_nonce(_: Option<&Nonce>) -> Result<(), String> {
+    Ok(())
 }
 
 pub struct Oidc {
@@ -121,6 +140,12 @@ pub struct Oidc {
     file: PathBuf,
     /// Hex SHA-256 of the session id → the session.
     sessions: Mutex<HashMap<String, Session>>,
+    refresh_file: PathBuf,
+    /// Teams user → their provider refresh token.
+    refresh: Mutex<HashMap<String, Kept>>,
+    /// One group check at a time for each person: a provider that rotates refresh tokens would
+    /// take a second use of the old one as theft.
+    checking: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// The value of cookie `name` in the request.
@@ -181,6 +206,13 @@ impl Oidc {
         };
         let t = now();
         sessions.retain(|_, s| s.expires > t);
+        let refresh_file = state.join(REFRESH_FILE);
+        let refresh: HashMap<String, Kept> = match std::fs::read(&refresh_file) {
+            Ok(b) if b.len() <= 64 << 20 => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", refresh_file.display()))?,
+            Ok(_) => return Err(format!("{}: too large", refresh_file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(format!("{}: {e}", refresh_file.display())),
+        };
         Ok(Oidc {
             issuer,
             client_id: ClientId::new(s.client_id),
@@ -194,6 +226,9 @@ impl Oidc {
             pending: Mutex::new(HashMap::new()),
             file,
             sessions: Mutex::new(sessions),
+            refresh_file,
+            refresh: Mutex::new(refresh),
+            checking: Mutex::new(HashMap::new()),
         })
     }
 
@@ -311,7 +346,59 @@ impl Oidc {
             email_verified: claims.email_verified(),
             groups: self.groups(claims.additional_claims()),
             back: p.back,
+            refresh: token.refresh_token().map(|r| r.secret().clone()),
         })
+    }
+
+    /// Keep `user`'s provider refresh token (for subject `sub`) for [`Oidc::recheck`]. Best
+    /// effort: without it, their groups count as unconfirmed until the next sign-in.
+    pub fn keep_refresh(&self, user: &str, sub: &str, token: &str) {
+        let Ok(mut m) = self.refresh.lock() else { return };
+        m.insert(user.to_string(), Kept { sub: sub.to_string(), token: token.to_string() });
+        if let Ok(text) = serde_json::to_vec(&*m) {
+            let _ = write_private(&self.refresh_file, &text);
+        }
+    }
+
+    /// `user`'s groups, asked of the provider again with the refresh token from their last browser
+    /// sign-in, from a fresh ID token that is checked like a sign-in's (but for its nonce) and must
+    /// name the same subject. `Err`: why not, in words safe for the audit log.
+    pub fn recheck(&self, user: &str) -> Result<Vec<String>, &'static str> {
+        let broken = "the sign-in table is broken";
+        let gate = Arc::clone(self.checking.lock().map_err(|_| broken)?.entry(user.to_string()).or_default());
+        let _one_at_a_time = gate.lock().map_err(|_| broken)?;
+        let kept = self.refresh.lock().map_err(|_| broken)?.get(user).cloned().ok_or("no provider refresh token from a browser sign-in")?;
+        let client = client!(self, self.provider(false).map_err(|_| "the provider didn't answer")?);
+        let http = |r: openidconnect::HttpRequest| self.http(r);
+        let token = client
+            .exchange_refresh_token(&RefreshToken::new(kept.token.clone()))
+            .map_err(|_| "the provider has no token endpoint")?
+            .request(&http)
+            .map_err(|e| match e {
+                RequestTokenError::ServerResponse(_) => "the provider refused the refresh token",
+                RequestTokenError::Request(_) => "the provider didn't answer",
+                _ => "the provider's answer couldn't be read",
+            })?;
+        if let Some(next) = token.refresh_token() {
+            self.keep_refresh(user, &kept.sub, next.secret());
+        }
+        let id_token: IdToken = token
+            .id_token()
+            .ok_or("the provider sent no ID token with the refresh")?
+            .to_string()
+            .parse()
+            .map_err(|_| "the provider's ID token couldn't be read")?;
+        let claims = match id_token.claims(&client.id_token_verifier(), any_nonce) {
+            Ok(c) => c.clone(),
+            Err(_) => {
+                let client = client!(self, self.provider(true).map_err(|_| "the provider didn't answer")?);
+                id_token.claims(&client.id_token_verifier(), any_nonce).map_err(|_| "the provider's ID token didn't check out")?.clone()
+            }
+        };
+        if claims.subject().as_str() != kept.sub {
+            return Err("the provider's ID token named someone else");
+        }
+        Ok(self.groups(claims.additional_claims()))
     }
 
     /// A new session for Teams user `user`, and the browser sent back to `back`.
