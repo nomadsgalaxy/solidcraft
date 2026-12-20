@@ -82,8 +82,10 @@ The reference client does all of this, and `examples/plugin-client/trust_test.py
   Give them a way to remove the pin, so they can trust a new certificate on purpose after the
   server's owner tells them it changed.
 - **Invites and share links** carry the fingerprint after the address, as
-  `https://10.0.0.5:8443#sha256=AB:CD:...`. A fingerprint that arrives that way counts as
-  trusted, so there's nothing to ask.
+  `https://10.0.0.5:8443#sha256=AB:CD:...`. Anyone can send a link, so a fingerprint that arrives
+  that way is never trusted by itself. If the server's certificate doesn't match it, stop. If it
+  does, still show it and ask, as above: the link only fills in what the person checks. Skip the
+  question only when the certificate matches a pin the person already accepted.
 - **Plain http.** Allow it, with a plain warning: anyone between the person and the server can
   read what's sent, the token included. On this computer or the local network, ask once per
   server and remember the answer. For a public address, warn every time you connect.

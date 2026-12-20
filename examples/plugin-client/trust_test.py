@@ -159,9 +159,19 @@ def self_signed(openssl):
         assert Client(addr, access_token="t", pins=pins, confirm=ask).me() == {"id": "ann"}
         assert Client(addr, access_token="t", pins=Pins(pins.path), confirm=ask).me() == {"id": "ann"}
         assert ask.asked == [("certificate", fingerprint)], ask.asked
-        # An invite that carries the fingerprint: nothing to ask.
+        # An invite's fingerprint is never trusted by itself: the person is still asked, and saying
+        # no (or having nobody to ask) refuses it and pins nothing.
         ask = Asked()
-        assert Client(addr + "#sha256=" + fingerprint, access_token="t", confirm=ask).me() == {"id": "ann"} and not ask.asked
+        assert Client(addr + "#sha256=" + fingerprint, access_token="t", confirm=ask).me() == {"id": "ann"}
+        assert ask.asked == [("certificate", fingerprint)], ask.asked
+        invited = Pins()
+        refused(lambda: Client(addr + "#sha256=" + fingerprint, access_token="t", pins=invited, confirm=Asked(False)).me(), "untrusted_certificate")
+        refused(lambda: Client(addr + "#sha256=" + fingerprint, access_token="t", pins=invited).me(), "untrusted_certificate")
+        assert not invited.get(Client(addr).server), "a link alone pinned its certificate"
+        # A link naming another certificate is a hard stop, before anyone is asked.
+        ask = Asked()
+        e = refused(lambda: Client(addr + "#sha256=" + ":".join(["11"] * 32), access_token="t", confirm=ask).me(), "certificate_changed")
+        assert e.details["seen"] == fingerprint and not ask.asked
         # A changed certificate is a hard stop: nobody is asked.
         pins.set(Client(addr).server, sha256=":".join(["00"] * 32))
         ask = Asked()

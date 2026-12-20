@@ -231,8 +231,9 @@ class Client:
         show) or "http" (detail: "loopback", "lan" or "public"). Without it, both are refused."""
         self.server, pin = normalize_server(server)
         self.pins = pins if pins is not None else Pins()
-        if pin and not self.pins.get(self.server).get("sha256"):
-            self.pins.set(self.server, sha256=pin)
+        # A fingerprint from an invite is only what the link claims: anyone can send a link. It's
+        # checked against the certificate and shown to the person, never trusted by itself.
+        self.offered_pin = pin
         self.confirm = confirm
         self._trusted = False
         self._trust_lock = threading.RLock()
@@ -270,6 +271,10 @@ class Client:
                                        "between. If the server's owner changed it, remove the pin and connect again." % self.server,
                                        {"pinned": pinned["sha256"], "seen": seen}) from None
                     if not pinned.get("sha256"):
+                        if self.offered_pin and self.offered_pin != seen:
+                            raise ApiError(None, "certificate_changed",
+                                           "%s shows a different certificate than the one its link names" % self.server,
+                                           {"pinned": self.offered_pin, "seen": seen}) from None
                         if not (self.confirm and self.confirm("certificate", self.server, seen)):
                             raise ApiError(None, "untrusted_certificate",
                                            "%s has a certificate nobody vouches for; check its fingerprint with the server's "
