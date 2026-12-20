@@ -154,15 +154,50 @@ pub(super) fn linked_projects(team: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A team's reservation settings: seven days and no reserving on open unless the team says so.
+/// A team's reservation settings: seven days and no reserving on open unless the team says so;
+/// a STEP beside every design unless the team turned it off.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Reservations {
     pub days: u64,
     pub on_open: bool,
+    pub step_beside: bool,
 }
 
 pub(super) fn reservations(team: &Value) -> Reservations {
-    Reservations { days: team["reservation_days"].as_u64().unwrap_or(7), on_open: team["reserve_on_open"].as_bool() == Some(true) }
+    Reservations {
+        days: team["reservation_days"].as_u64().unwrap_or(7),
+        on_open: team["reserve_on_open"].as_bool() == Some(true),
+        step_beside: team["step_beside"].as_bool() != Some(false),
+    }
+}
+
+/// Where the STEP kept beside a design stands (the item's `step`). `None`: the server keeps none
+/// for it (not a design, or an older server).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    /// Made for the newest version: download it from `path`.
+    Ready {
+        path: String,
+        note: Option<String>,
+    },
+    Pending,
+    /// The export failed; it's tried again later.
+    Missing {
+        error: Option<String>,
+    },
+    Off,
+}
+
+pub(super) fn step_state(item: &Value) -> Option<Step> {
+    let step = item.get("step").filter(|s| s.is_object())?;
+    let error = step["error"].as_str().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned);
+    Some(match step["state"].as_str()? {
+        "ready" => Step::Ready { path: step["path"].as_str().filter(|p| !p.is_empty())?.to_owned(), note: error },
+        "pending" => Step::Pending,
+        "missing" => Step::Missing { error },
+        "off" => Step::Off,
+        _ => return None,
+    })
 }
 
 /// Who a sync pushes as on a host, from the caller's point of view.
@@ -231,6 +266,32 @@ pub(super) fn reservation_fields(team: &Value) -> String {
             if r.on_open { "checked" } else { "" },
             escape(solidcraft_ui_egui::tr!("teams.reserve_on_open"))
         )
+        + &*format!(
+            "<label class=\"option\"><input type=\"checkbox\" name=\"step_beside\" {}><span>{}</span></label>",
+            if r.step_beside { "checked" } else { "" },
+            escape(solidcraft_ui_egui::tr!("teams.step_beside"))
+        )
+}
+
+/// The STEP beside a design, on its details: where it stands, and a download link when it's made.
+pub(super) fn step_line(item: &Value) -> String {
+    let Some(step) = step_state(item) else { return String::new() };
+    let (said, link, note) = match step {
+        Step::Ready { path, note } => (
+            solidcraft_ui_egui::tr!("teams.step_ready").to_owned(),
+            format!(
+                " <a href=\"/api/v1/files/{}\" download>{}</a>",
+                escape(&super::path_url(&path)),
+                escape(solidcraft_ui_egui::tr!("teams.step_download"))
+            ),
+            note,
+        ),
+        Step::Pending => (solidcraft_ui_egui::tr!("teams.step_pending").to_owned(), String::new(), None),
+        Step::Missing { error } => (solidcraft_ui_egui::tr!("teams.step_missing").to_owned(), String::new(), error),
+        Step::Off => (solidcraft_ui_egui::tr!("teams.step_off").to_owned(), String::new(), None),
+    };
+    let note = note.map(|n| format!("<span class=\"hint\">{}</span>", escape(&n))).unwrap_or_default();
+    format!("<p class=\"step-state\">{}{link}{note}</p>", escape(&said))
 }
 
 /// The admin's Import from Git page: the hosts, then the chosen host's preview.

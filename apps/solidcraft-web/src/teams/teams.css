@@ -34,3 +34,5 @@ button[type=submit]:hover{background:var(--primary-hover);color:var(--primary-ho
 @media(max-width:900px){.file-collaboration{grid-template-columns:minmax(0,1fr)}.file-collaboration .comments{max-height:none;overflow:visible}}
 /* Git import: one group per organisation, its repositories and people as tables. */
 .fields>p.note,.fields>p.git-state{grid-column:1/-1;margin:0}.git-org{margin-block:var(--s8)}.git-org .table-wrap{margin:var(--s8) 0}.git-org td .hint{margin:var(--s2) 0 0}
+/* The STEP beside a design: where it stands, its link, and why it is missing. */
+.step-state .hint{display:block;margin:var(--s2) 0 0}

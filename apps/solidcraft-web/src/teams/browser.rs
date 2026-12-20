@@ -1269,28 +1269,11 @@ async fn decode_response(response: web_sys::Response, limit: usize) -> Result<Va
     let body = crate::http_body::read(&response, limit).await?;
     let value: Value =
         serde_json::from_slice(&body).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_reply", status = &response.status().to_string()))?;
-    if response.status() == 409 && value["code"] == ACCOUNT_CHANGED {
-        return Err(ACCOUNT_CHANGED.into());
+    let retry_after = response.headers().get("Retry-After").ok().flatten().unwrap_or_default();
+    match super::refusal(response.status(), &value, &retry_after) {
+        Some(said) => Err(said),
+        None => Ok(value),
     }
-    if !response.ok() {
-        return Err(match response.status() {
-            401 if value["code"] == "password" => "password".into(),
-            429 => solidcraft_ui_egui::tr!("teams.rate_limited", seconds = &response.headers().get("Retry-After").ok().flatten().unwrap_or_default()),
-            412 => {
-                solidcraft_ui_egui::tr!("teams.this_page_is_out_of_date_because_someone_else_made_a_change_reload_the_page_review_the_changes").into()
-            }
-            403 if value["code"] == "pending" => {
-                solidcraft_ui_egui::tr!("teams.your_sign_in_is_waiting_for_approval_an_administrator_or_user_manager_needs_to_approve_your_ac").into()
-            }
-            403 if value["code"] == "disabled" => solidcraft_ui_egui::tr!("teams.your_account_is_disabled_contact_your_administrator").into(),
-            _ => solidcraft_ui_egui::tr!(
-                "teams.request_error",
-                status = &response.status().to_string(),
-                error = value["error"].as_str().unwrap_or(solidcraft_ui_egui::tr!("teams.request_refused"))
-            ),
-        });
-    }
-    Ok(value)
 }
 
 async fn public_download(endpoint: &str, name: &str) -> Result<(), String> {

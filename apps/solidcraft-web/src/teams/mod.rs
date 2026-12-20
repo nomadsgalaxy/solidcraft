@@ -94,7 +94,8 @@ impl Page {
             "trash" => "/trash".into(),
             "admin/user" => format!("/admin/users/{}", segment(&self.user)),
             "admin/users" => "/admin/users".into(),
-            "admin/settings" => "/admin/settings".into(),
+            // Versions are settings of their own, kept with sign-up's on the server.
+            "admin/settings" | "admin/versions" => "/admin/settings".into(),
             "admin/grants" => "/admin/grants".into(),
             "admin/storage" => "/admin/storage".into(),
             "admin/audit" => "/admin/audit".into(),
@@ -315,6 +316,7 @@ pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
         for (label, area) in [
             (solidcraft_ui_egui::tr!("teams.all_teams"), "admin/teams"),
             (solidcraft_ui_egui::tr!("teams.sign_up"), "admin/settings"),
+            (solidcraft_ui_egui::tr!("teams.versions_settings"), "admin/versions"),
             (solidcraft_ui_egui::tr!("teams.grants"), "admin/grants"),
             (solidcraft_ui_egui::tr!("teams.storage"), "admin/storage"),
             (solidcraft_ui_egui::tr!("teams.git_import"), "admin/git"),
@@ -841,8 +843,8 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                     &format!("<p>{translated_0}</p>", translated_0 = escape(solidcraft_ui_egui::tr!("teams.only_admins_can_change_these_settings")));
                 out += &details(data);
             }
-            out += &version_settings(data, admin);
         }
+        "admin/versions" if admin => out += &version_settings(data),
         "admin/grants" => {
             out += &heading(
                 solidcraft_ui_egui::tr!("teams.folder_grants"),
@@ -1062,6 +1064,7 @@ fn files(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                 translated_0 = escape(solidcraft_ui_egui::tr!("teams.download_original"))
             );
         }
+        out += &git::step_line(item);
         if can("view", false) && solidcraft_engine::io::is_design_path(path) {
             out += &format!(
                 "<div class=\"file-collaboration\"><div class=\"viewer-main\">{}</div>{}</div>",
@@ -1656,27 +1659,23 @@ fn audit_table(data: &Value) -> String {
 }
 
 /// Field kinds come from our forms, not from names supplied by the server.
-/// The admin settings page's Versions form: retention and the compare time limit
-/// (`[settings.versions]` in the server's `directory.toml`).
-fn version_settings(data: &Value, admin: bool) -> String {
+/// The admins' Versions page: retention and the compare time limit (`[settings.versions]` in
+/// the server's `directory.toml`).
+fn version_settings(data: &Value) -> String {
     let v = &data["versions"];
     let number = |k: &str| v[k].as_u64().map(|n| n.to_string()).unwrap_or_default();
-    if !admin {
-        return String::new();
-    }
-    let note = format!("<p class=\"note\">{}</p>", escape(solidcraft_ui_egui::tr!("teams.versions_settings_help")));
-    let fields = note
-        + field("versions.keep", solidcraft_ui_egui::tr!("teams.versions_keep"), &number("keep"), "number").as_str()
+    let fields = field("versions.keep", solidcraft_ui_egui::tr!("teams.versions_keep"), &number("keep"), "number")
         + field("versions.days", solidcraft_ui_egui::tr!("teams.versions_days"), &number("days"), "number").as_str()
         + field("versions.compare_seconds", solidcraft_ui_egui::tr!("teams.compare_seconds"), &number("compare_seconds"), "number").as_str();
-    form(
+    let form = form(
         solidcraft_ui_egui::tr!("teams.versions_settings"),
         "PATCH",
         "/admin/settings",
         &fields,
         solidcraft_ui_egui::tr!("teams.save_versions_settings"),
         &data["version"],
-    )
+    );
+    heading(solidcraft_ui_egui::tr!("teams.versions_settings"), solidcraft_ui_egui::tr!("teams.versions_settings_help")) + form.as_str()
 }
 
 /// How a text input's value is sent: these are whole numbers, everything else is text.
@@ -1686,6 +1685,69 @@ pub fn input_kind(name: &str) -> &'static str {
     } else {
         "text"
     }
+}
+
+/// What to say about a refused request: `status` and the server's JSON reply (`{"error", "code"}`),
+/// and its `Retry-After`. The server's own `error` text, as a sentence; `password` and
+/// `account_changed` are markers the callers act on. `None`: not refused.
+pub(crate) fn refusal(status: u16, reply: &Value, retry_after: &str) -> Option<String> {
+    use solidcraft_ui_egui::tr;
+    if (200..300).contains(&status) {
+        return None;
+    }
+    let code = reply["code"].as_str().unwrap_or_default();
+    Some(match (status, code) {
+        (409, "account_changed") => "account_changed".into(),
+        (401, "password") => "password".into(),
+        (429, _) => tr!("teams.rate_limited", seconds = retry_after),
+        (412, _) => tr!("teams.this_page_is_out_of_date_because_someone_else_made_a_change_reload_the_page_review_the_changes").into(),
+        (403, "pending") => tr!("teams.your_sign_in_is_waiting_for_approval_an_administrator_or_user_manager_needs_to_approve_your_ac").into(),
+        (403, "disabled") => tr!("teams.your_account_is_disabled_contact_your_administrator").into(),
+        _ => reply["error"].as_str().map(str::trim).filter(|e| !e.is_empty()).map_or_else(|| tr!("teams.request_refused").into(), sentence),
+    })
+}
+
+/// `text` as a sentence: a capital first letter when it starts with a plain word (never a path,
+/// a name in backticks or a number), and a full stop unless it already ends a sentence.
+fn sentence(text: &str) -> String {
+    let first = text.split(' ').next().unwrap_or_default();
+    let mut out = if first.chars().all(char::is_alphabetic) {
+        let mut chars = text.chars();
+        chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    } else {
+        text.to_owned()
+    };
+    if !out.ends_with(['.', '!', '?', ')']) {
+        out.push('.');
+    }
+    out
+}
+
+/// A reservation reply (`POST`/`DELETE /reservations/{path}`, opening to edit too): the file it's
+/// about and who holds it now. `None` for any other reply.
+pub(crate) fn reservation_reply(endpoint: &str, reply: &Value) -> Option<(String, Option<solidcraft_ui_egui::teams::provider::Holder>)> {
+    if !endpoint.starts_with("/reservations/") {
+        return None;
+    }
+    let path = reply.get("path")?.as_str()?.to_owned();
+    let holder = serde_json::from_value(reply.get("reserved_by")?.clone()).ok()?;
+    Some((path, holder))
+}
+
+/// Keeps what the open team file says about its reservation as the server last said it, so the
+/// File menu offers "Release reservation when saving" while it's yours (the binding is opened
+/// with the reservation as it stood then). Only the current file on the same server and account.
+pub(crate) fn take_reservation(
+    binding: &mut solidcraft_ui_egui::teams::provider::DocumentBinding,
+    (origin, account): (&str, &str),
+    path: &str,
+    holder: &Option<solidcraft_ui_egui::teams::provider::Holder>,
+) -> bool {
+    let same = binding.origin == origin && binding.account.0 == account && binding.item.locator == path && binding.item.version.is_none();
+    if same {
+        binding.item.kept.reserved_by.clone_from(holder);
+    }
+    same
 }
 
 pub fn form_value(fields: &[(String, String, String)]) -> Result<Value, String> {

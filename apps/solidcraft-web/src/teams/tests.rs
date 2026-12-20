@@ -98,6 +98,7 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
             "admin/settings",
             json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"group_roles":{},"trash_days":30,"versions":{"keep":0,"days":0,"compare_seconds":60},"version":7}),
         ),
+        ("admin/versions", json!({"versions":{"keep":50,"days":0,"compare_seconds":60},"version":7})),
         ("admin/grants", json!([{"path":"shared","who":"user:alice","can":"read"}])),
         ("admin/storage", json!({"teams":{"fixtures":24080},"users":{"alice":12300},"trash":4096})),
         ("admin/audit", json!([{"time":1796688000,"actor":"alice","action":"user.approve","target":"bob","after":{"state":"active"}}])),
@@ -252,10 +253,19 @@ fn user_manager_cannot_edit_sign_up_settings_from_a_direct_link() {
 }
 
 #[test]
-fn admins_set_version_retention_and_the_compare_limit_on_the_settings_page() {
+fn admins_set_version_retention_and_the_compare_limit_on_a_versions_page_of_its_own() {
     solidcraft_ui_egui::i18n::install();
     let settings = json!({"signup":{"mode":"approve"},"trash_days":30,"versions":{"keep":50,"days":0,"compare_seconds":60},"version":7});
-    let html = render(&Page::parse("/teams/admin/settings", ""), &json!({"id":"boss","roles":["admin"]}), &settings, &Value::Null);
+    let boss = json!({"id":"boss","roles":["admin"]});
+    // Its own place in the admin navigation, read from and saved to the server's settings.
+    let page = Page::parse("/teams/admin/versions", "");
+    assert_eq!(page.endpoint(), "/admin/settings");
+    let html = render(&page, &boss, &settings, &Value::Null);
+    assert!(html.contains("href=\"/teams/admin/versions?"), "{html}");
+    assert!(!html.contains("Save sign-up settings"), "{html}");
+    // The sign-up page no longer carries it.
+    let sign_up = render(&Page::parse("/teams/admin/settings", ""), &boss, &settings, &Value::Null);
+    assert!(sign_up.contains("Save sign-up settings") && !sign_up.contains("Save version settings"));
     for (name, value) in [("versions.keep", "50"), ("versions.days", "0"), ("versions.compare_seconds", "60")] {
         assert!(html.contains(&format!("name=\"{name}\"")) && html.contains(&format!("value=\"{value}\"")), "{name}: {html}");
     }
@@ -266,8 +276,8 @@ fn admins_set_version_retention_and_the_compare_limit_on_the_settings_page() {
         .into();
     assert_eq!(form_value(&fields).unwrap(), json!({"versions":{"keep":20,"days":365,"compare_seconds":120}}));
     // Someone who isn't an admin doesn't get the form.
-    let manager = render(&Page::parse("/teams/admin/settings", ""), &json!({"id":"manager","roles":["user-manager"]}), &settings, &Value::Null);
-    assert!(!manager.contains("Save version settings"));
+    let manager = render(&Page::parse("/teams/admin/versions", ""), &json!({"id":"manager","roles":["user-manager"]}), &settings, &Value::Null);
+    assert!(!manager.contains("Save version settings") && !manager.contains("href=\"/teams/admin/versions?"));
 }
 
 #[test]
@@ -812,12 +822,137 @@ fn git_decisions_are_plain_functions_of_the_server_replies() {
     assert_eq!(repo_link_state("jigs", &team["projects"]["jigs"], &team), None);
     assert_eq!(linked_projects(&team), vec!["gearbox".to_string()]);
     // Reservations: seven days and off unless the team says otherwise.
-    assert_eq!(reservations(&json!({})), Reservations { days: 7, on_open: false });
-    assert_eq!(reservations(&json!({"reservation_days":0,"reserve_on_open":true})), Reservations { days: 0, on_open: true });
+    assert_eq!(reservations(&json!({})), Reservations { days: 7, on_open: false, step_beside: true });
+    assert_eq!(reservations(&json!({"reservation_days":0,"reserve_on_open":true})), Reservations { days: 0, on_open: true, step_beside: true });
     // Tokens.
     assert_eq!(token_state(&git_hosts()[0]), TokenState::Service);
     assert_eq!(token_state(&json!({"token":true,"login":"alice"})), TokenState::Kept { login: "alice".into() });
     assert_eq!(token_state(&json!({"token":false,"service":false})), TokenState::Nobody);
     assert_eq!(input_kind("reservation_days"), "number");
     assert_eq!(input_kind("org"), "text");
+}
+
+#[test]
+fn refused_requests_say_the_server_s_reason_as_a_sentence_without_the_status() {
+    solidcraft_ui_egui::i18n::install();
+    assert_eq!(refusal(200, &json!({"ok":true}), ""), None);
+    assert_eq!(refusal(204, &Value::Null, ""), None);
+    let said = |status, reply: Value| refusal(status, &reply, "30").unwrap();
+    assert_eq!(said(400, json!({"error":"reservation_days must be between 1 and 365"})), "reservation_days must be between 1 and 365.");
+    assert_eq!(said(400, json!({"error":"name is required"})), "Name is required.");
+    assert_eq!(said(403, json!({"error":"Only admins may do that."})), "Only admins may do that.");
+    // A path or a quoted name stays as the server wrote it.
+    assert_eq!(said(403, json!({"error":"teams/alpha/a.sc: reserving needs write access"})), "teams/alpha/a.sc: reserving needs write access.");
+    assert_eq!(said(400, json!({"error":"`version` is a version number"})), "`version` is a version number.");
+    // 423: the server says who and since when (a readable UTC date); kept whole.
+    let held = said(423, json!({"error":"Reserved by ANN since 2026-12-18 09:40 UTC", "code":"reserved"}));
+    assert_eq!(held, "Reserved by ANN since 2026-12-18 09:40 UTC.");
+    for reply in [json!({}), json!({"error":"  "}), json!({"error":7})] {
+        assert_eq!(said(500, reply), solidcraft_ui_egui::tr!("teams.request_refused"));
+    }
+    assert!(!said(400, json!({"error":"bad"})).contains("HTTP"));
+    // The markers callers act on, and the messages of their own.
+    assert_eq!(said(409, json!({"code":"account_changed"})), "account_changed");
+    assert_eq!(said(401, json!({"code":"password"})), "password");
+    assert!(said(429, json!({})).contains("30"));
+    assert!(said(403, json!({"code":"disabled","error":"disabled"})).contains("disabled"));
+}
+
+#[test]
+fn the_open_team_file_follows_reservation_replies_so_the_file_menu_offers_release_on_save() {
+    use solidcraft_ui_egui::teams::provider::{AccountId, DocumentBinding, Entry, SourceId};
+    let reply: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/reserve-on-open-reply.json")).unwrap();
+    // Opening to edit, refused because ANN holds it: the reply names the file and its holder.
+    let (path, holder) = reservation_reply("/reservations/teams/alpha/bracket%2Esolidcraft?open=true", &reply).unwrap();
+    assert_eq!(path, "teams/alpha/bracket.solidcraft");
+    assert!(holder.as_ref().is_some_and(|h| !h.mine && h.name.as_deref() == Some("ANN")));
+    assert!(reservation_reply("/item/teams/alpha/bracket%2Esolidcraft", &reply).is_none());
+    assert!(reservation_reply("/reservations/x", &json!({"path":"x"})).is_none());
+    let item: Entry = serde_json::from_value(json!({"id":path,"name":"bracket.solidcraft","path":path,"kind":"file"})).unwrap();
+    let mut binding = DocumentBinding {
+        origin: "https://cad.example.com".into(),
+        account: AccountId("bob".into()),
+        source: SourceId("https://cad.example.com|bob|recent".into()),
+        item,
+        engine_path: "server:@account:bob/teams/alpha/bracket.solidcraft".into(),
+    };
+    let here = ("https://cad.example.com", "bob");
+    // Reserved now by this account (reserve on open, or Reserve in the Hub): it's mine.
+    let mut mine = reply.clone();
+    mine["reserved_by"] = json!({"id":"bob","name":"Bob","since":1797728414,"mine":true});
+    let (_, holds) = reservation_reply("/reservations/teams/alpha/bracket%2Esolidcraft", &mine).unwrap();
+    assert!(take_reservation(&mut binding, here, &path, &holds));
+    assert!(binding.item.kept.reserved_by.as_ref().is_some_and(|h| h.mine));
+    // Another server, account or file, or a saved version, isn't this file.
+    assert!(!take_reservation(&mut binding, ("https://other.example.com", "bob"), &path, &None));
+    assert!(!take_reservation(&mut binding, ("https://cad.example.com", "ann"), &path, &None));
+    assert!(!take_reservation(&mut binding, here, "teams/alpha/other.solidcraft", &None));
+    assert!(binding.item.kept.reserved_by.is_some());
+    // Released (after a save, or in the Hub): nobody holds it, so the menu item goes.
+    let released = json!({"path": path, "reserved_by": null});
+    let (_, nobody) = reservation_reply("/reservations/teams/alpha/bracket%2Esolidcraft?mine=true", &released).unwrap();
+    assert!(take_reservation(&mut binding, here, &path, &nobody));
+    assert!(binding.item.kept.reserved_by.is_none());
+    binding.item.version = Some(3);
+    assert!(!take_reservation(&mut binding, here, &path, &holds));
+}
+
+#[test]
+fn teams_keep_a_step_beside_every_design_unless_turned_off_and_files_show_where_it_stands() {
+    use git::{Step, step_state};
+    solidcraft_ui_egui::i18n::install();
+    // The setting: on unless the team says false; the checkbox sends a bool.
+    let mut team = git_team();
+    team.as_object_mut().unwrap().remove("step_beside");
+    assert!(git::reservations(&team).step_beside);
+    let html = render(&Page::parse("/teams/settings", "?team=fixtures"), &me(), &team, &team);
+    assert!(html.contains("name=\"step_beside\" checked>") && html.contains("Keep a STEP beside every design"), "{html}");
+    team["step_beside"] = json!(false);
+    assert!(!git::reservations(&team).step_beside);
+    let off = render(&Page::parse("/teams/settings", "?team=fixtures"), &me(), &team, &team);
+    assert!(off.contains("name=\"step_beside\" >"), "{off}");
+    let fields: Vec<(String, String, String)> = vec![("step_beside".into(), "false".into(), "bool".into())];
+    assert_eq!(form_value(&fields).unwrap(), json!({"step_beside":false}));
+
+    // The item's `step`, as the server answers it.
+    let item = |step: Value| json!({"path":"teams/fixtures/Plate.solidcraft","step":step});
+    let path = "teams/fixtures/Plate.step";
+    assert_eq!(step_state(&item(json!({"path":path,"state":"ready","version":3,"error":null}))), Some(Step::Ready { path: path.into(), note: None }));
+    assert_eq!(step_state(&item(json!({"path":path,"state":"pending","version":3,"error":null}))), Some(Step::Pending));
+    assert_eq!(
+        step_state(&item(json!({"path":path,"state":"missing","version":3,"error":"the export ran out of time"}))),
+        Some(Step::Missing { error: Some("the export ran out of time".into()) })
+    );
+    assert_eq!(step_state(&item(json!({"path":path,"state":"off"}))), Some(Step::Off));
+    // No STEP kept (not a design, an older server) or an answer it can't read: nothing shown.
+    for step in [Value::Null, json!({"state":"ready"}), json!({"path":path,"state":"later"})] {
+        assert_eq!(step_state(&item(step)), None);
+    }
+    assert_eq!(step_state(&json!({"path":"teams/fixtures/Plate.solidcraft"})), None);
+
+    // On the file's page: a download link only when it's made, and the error as text.
+    let page = |step: Value| {
+        let data =
+            json!({"files":[],"item":{"path":"teams/fixtures/Plate.solidcraft","kind":"file","can":{"view":true,"download":true},"step":step}});
+        render(&Page::parse("/teams/file", "?team=fixtures&path=teams%2Ffixtures%2FPlate.solidcraft"), &me(), &data, &team)
+    };
+    let ready = page(json!({"path":path,"state":"ready","version":3}));
+    assert!(
+        ready.contains("STEP: made for the newest version.")
+            && ready.contains("href=\"/api/v1/files/teams/fixtures/Plate%2Estep\" download>Download STEP</a>"),
+        "{ready}"
+    );
+    let missing = page(json!({"path":path,"state":"missing","error":"<no solid>"}));
+    assert!(missing.contains("STEP: not made yet.") && missing.contains("&lt;no solid&gt;") && !missing.contains("Download STEP"), "{missing}");
+    assert!(
+        page(json!({"path":path,"state":"pending"})).contains("STEP: being made.")
+            && page(json!({"path":path,"state":"off"})).contains("STEP: off for this team.")
+    );
+    if let Ok(dir) = std::env::var("SOLIDCRAFT_TEAMS_REVIEW_DIR") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, html) in [("step-file-ready", ready), ("step-file-missing", missing), ("step-team-settings", off)] {
+            std::fs::write(dir.join(format!("{name}.html")), format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>SolidCraft Teams</title><style>{}</style><body>{html}</body></html>", appearance::css())).unwrap();
+        }
+    }
 }

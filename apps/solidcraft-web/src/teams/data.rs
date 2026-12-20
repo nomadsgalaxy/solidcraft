@@ -15,6 +15,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 type DownloadReply = (provider::Request, Result<(Vec<u8>, String), String>);
 type RecentReply = (u64, String, u64, Result<(provider::Entry, Vec<u8>, String), String>);
+type ReservationReply = (String, String, String, Option<provider::Holder>);
 type PreviewReply = (provider::Request, Result<Vec<solidcraft_engine::doc::MeshData>, Failure>);
 
 #[derive(Default)]
@@ -32,6 +33,8 @@ pub(crate) struct Bridge {
     queue: std::collections::VecDeque<provider::Request>,
     downloads: Rc<RefCell<Vec<DownloadReply>>>,
     recents: Rc<RefCell<Vec<RecentReply>>>,
+    /// What reservation replies said, by server, account and file, for the open designs' bindings.
+    reservations: Rc<RefCell<Vec<ReservationReply>>>,
 }
 impl Bridge {
     pub fn tick(&mut self, app: &mut SolveApp, ctx: &egui::Context, files: &Rc<crate::files::Files>) {
@@ -115,9 +118,12 @@ impl Bridge {
             let changed = self.account_changed.clone();
             let expired = self.session_expired.clone();
             let session_files = files.clone();
+            let reservations = self.reservations.clone();
+            let reservation_ctx = ctx.clone();
             app.services.team_http = Some(Box::new(move |request, sender| {
                 let changed = changed.clone();
                 let expired = expired.clone();
+                let (reservations, reservation_ctx) = (reservations.clone(), reservation_ctx.clone());
                 let epoch = session_files.server.library_epoch.get();
                 spawn_local(async move {
                     let current = web_sys::window().and_then(|w| w.location().origin().ok());
@@ -126,6 +132,10 @@ impl Bridge {
                     } else {
                         Err(solidcraft_ui_egui::tr!("library.other_server").into())
                     };
+                    if let Some((path, holder)) = result.as_ref().ok().and_then(|reply| super::reservation_reply(&request.endpoint, reply)) {
+                        reservations.borrow_mut().push((request.origin.clone(), request.account.0.clone(), path, holder));
+                        reservation_ctx.request_repaint();
+                    }
                     let result = result.map_err(|error| {
                         if error == super::browser::ACCOUNT_CHANGED {
                             changed.borrow_mut().insert((request.account.0.clone(), epoch));
@@ -350,6 +360,11 @@ impl Bridge {
                     app.teams.changed_accounts.insert((binding.origin.clone(), binding.account.clone()));
                 }
                 app.teams.bindings.insert(app.session.uid, binding);
+            }
+        }
+        for (origin, account, path, holder) in self.reservations.borrow_mut().drain(..) {
+            for binding in app.teams.bindings.values_mut() {
+                super::take_reservation(binding, (&origin, &account), &path, &holder);
             }
         }
         files
