@@ -581,6 +581,26 @@ fn the_proxy_is_believed_only_with_its_secret_from_its_address() {
     assert_eq!(as_person(&s.addr, "ann@example.com", "", "POST", "/mcp", init.to_string().as_bytes()).status, 401);
     assert_eq!(request(&s.addr, "GET", "/api/v1/health", &[], b"").json()["auth"], "proxy");
 
+    // A request with an Authorization header is its token's, whatever identity headers came
+    // with it: a proxy route that passes bearer calls straight through can't be used to name
+    // someone else, and a bad token never falls back to the name.
+    let made = as_person(&s.addr, "ann@example.com", "", "POST", "/api/v1/tokens", br#"{"name": "agent"}"#);
+    let ann = format!("Bearer {}", made.json()["token"].as_str().unwrap());
+    let named = |authorization: &str| {
+        request(
+            &s.addr,
+            "GET",
+            "/api/v1/info",
+            &[("Authorization", authorization), ("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "boss@example.com")],
+            b"",
+        )
+    };
+    let me = named(&ann).json();
+    assert_eq!((me["user"]["id"].as_str(), me["user"]["source"].as_str()), (Some("ann@example.com"), Some("personal-token")), "{me}");
+    assert_eq!(named("Bearer scpat_not-a-real-token").status, 401);
+    assert_eq!(named("Basic Ym9zczpib3Nz").status, 401);
+    assert_eq!(named("").status, 401);
+
     // From an address that isn't the proxy's, even the right secret is refused.
     let elsewhere = start_people("people-elsewhere", PEOPLE_ACCESS, &["--trusted-proxy", "10.255.255.1"], |_| {});
     assert_eq!(as_person(&elsewhere.addr, "ann@example.com", "", "GET", "/api/v1/info", b"").status, 403);

@@ -329,13 +329,11 @@ impl Teams {
         let mut next = d.clone();
         next.users.insert(id.clone(), user);
         next.version += 1;
-        save(&self.state, &next)?;
         let mut l = line("user.signup", &id);
         l.insert("actor".into(), json!(id));
         l.insert("via".into(), json!("web"));
         l.insert("after".into(), json!({"state": enum_name(&state), "email": email}));
-        self.audit.append(l, t).map_err(|e| HttpError::new(500, e))?;
-        *d = next;
+        self.keep(&mut d, next, l, t)?;
         state_ok(state)?;
         Ok(id)
     }
@@ -453,12 +451,25 @@ impl Teams {
         let (out, mut l) = change(&mut next)?;
         next.version += 1;
         next.check().map_err(bad)?;
-        save(&self.state, &next)?;
         l.insert("actor".into(), json!(if c.token { "token" } else { c.id.as_str() }));
         l.insert("via".into(), json!(c.via));
-        self.audit.append(l, now()).map_err(|e| HttpError::new(500, e))?;
-        *d = next;
+        self.keep(&mut d, next, l, now())?;
         Ok(out)
+    }
+
+    /// Save `next` and write its audit line, then make it the directory. A change the audit log
+    /// can't record doesn't happen: the saved file goes back to `d`, so the disk and this server
+    /// never disagree about it.
+    fn keep(&self, d: &mut Directory, next: Directory, l: Map<String, Value>, t: u64) -> Result<(), HttpError> {
+        save(&self.state, &next)?;
+        if let Err(e) = self.audit.append(l, t) {
+            return Err(match save(&self.state, d) {
+                Ok(()) => HttpError::new(500, format!("nothing changed: {e}")),
+                Err(back) => HttpError::new(500, format!("{e}; and the directory couldn't be put back: {}", back.message)),
+            });
+        }
+        *d = next;
+        Ok(())
     }
 
     /// One operation (docs/teams-api.md) for `c`, with `args`; answers a status and JSON.
@@ -1442,14 +1453,17 @@ impl Teams {
         Ok(())
     }
 
-    /// Whether `c` may manage user `target` at all (only an admin manages an admin).
+    /// Whether `c` may manage user `target` at all. A user-manager manages only people with no
+    /// server role: an email added to an auditor's or another manager's account would let them
+    /// sign in as that person. Roles a sign-in group gives count, from the person's last sign-in
+    /// however long ago, since signing in again brings them back.
     fn may_manage(&self, d: &Directory, c: &Caller, target: &str) -> Result<(), HttpError> {
         if !self.user_admin(d, c) {
             return Err(forbidden("only an admin or a user-manager may do that"));
         }
-        let target_admin = d.users.get(target).is_some_and(|u| u.roles.contains(&GlobalRole::Admin));
-        if target_admin && !self.is_admin(d, c) {
-            return Err(forbidden("only an admin may change an admin"));
+        let privileged = d.users.get(target).is_some_and(|u| !d.roles(target, &u.last_groups).is_empty());
+        if privileged && !self.is_admin(d, c) {
+            return Err(forbidden("only an admin may change an admin, an auditor or a user-manager"));
         }
         Ok(())
     }
@@ -2234,6 +2248,9 @@ pub fn tool_definitions() -> Vec<Value> {
         .map(|(name, _, desc)| json!({"name": name, "description": desc, "inputSchema": {"type": "object", "additionalProperties": true}}))
         .collect()
 }
+
+#[cfg(test)]
+mod sign_in_tests;
 
 #[cfg(test)]
 mod tests {
