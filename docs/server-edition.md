@@ -189,7 +189,10 @@ may reach.
   even after a design from it is opened.
 - **Agents** can't follow a browser sign-in, so `/mcp` takes only a token. A signed-in person makes
   personal access tokens in the app (Files on this server > Tokens for agents), each lasting 90
-  days and holding the groups the person had when making it. A token can't make or revoke another.
+  days. A personal access token or a desktop device gets its person's sign-in groups from their
+  last browser sign-in, for 7 days after it, and none after that until they sign in in a browser
+  again; without Teams (`--no-teams`) a personal access token keeps the groups its person had when
+  they made it. A token can't make or revoke another.
   Tokens and MCP sessions belong to the person, not the email: one made signed in with one alias
   is listed, revoked and used the same from the others.
   Only digests are kept, in `--state DIR` (outside the data folder). A session answers only the

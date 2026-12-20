@@ -407,6 +407,8 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
             _ => Err(unauthorized()),
         };
     };
+    // A request with any Authorization header is its token's: the proxy's identity headers are
+    // never read for it (docs/teams-api.md, "Behind a sign-in proxy").
     if let Some(token) = bearer {
         if config.token_digest.as_ref().is_some_and(|want| auth::same(&digest(token), want)) {
             return Ok(Identity { id: "admin".into(), email: None, source: Source::Token, groups: Vec::new() });

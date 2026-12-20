@@ -272,8 +272,10 @@ Rules that keep a user-manager from reaching files or admins:
 ### Personal access tokens
 
 `POST /api/v1/tokens` takes `{"name", "admin_tools": false}`. A token resolves its user's roles live
-on every request. For team links to sign-in groups it uses the groups from the user's last browser
-sign-in. A token made without `admin_tools` is refused (403) on every call that changes or reads
+on every request. A personal access token or a desktop device gets its person's sign-in groups from
+their last browser sign-in, for 7 days after it, and none after that until they sign in in a
+browser again; without Teams (`--no-teams`) a personal access token keeps the groups its person had
+when they made it. A token made without `admin_tools` is refused (403) on every call that changes or reads
 access, over REST and MCP alike: `/admin/*`, team create, update and delete, members, project
 members, share approval and denial, and owner transfer.
 
@@ -828,9 +830,11 @@ The app's calls carry no cookie, so the proxy must let these through without sig
   `^/oauth/token$` and `^/oauth/revoke$`. `/oauth/authorize` stays behind sign-in: that's where
   the person signs in. For the app's bearer calls, send requests that carry `Authorization:
   Bearer` past oauth2-proxy straight to serve (in Caddy, a `header Authorization "Bearer *"`
-  matcher), or add `--skip-auth-route '^/api/v1/'`. serve refuses a request with neither a token
-  nor the proxy's identity headers, so skipping is safe; the proxy must still strip identity
-  headers a client sends.
+  matcher). serve never reads the identity headers of a request that has an `Authorization`
+  header: it's the token's person, or refused. Don't skip sign-in for `^/api/v1/` or any other
+  route that a browser uses: on a skipped route oauth2-proxy passes on whatever
+  `X-Forwarded-Email` the client sent, and the proxy still adds its secret, so serve would believe
+  it.
 - **`--auth oidc`** (when serve signs people in itself): the same routes skip sign-in, the same way.
 
 ## The library: `GET /api/v1/library`
