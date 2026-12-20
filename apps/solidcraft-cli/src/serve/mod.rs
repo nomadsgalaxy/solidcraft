@@ -422,32 +422,37 @@ fn read_secret(path: &str) -> Result<String, String> {
 
 /// Who `head` is from (`peer` the address it came from), or why it is refused. `mcp`: a call to
 /// `/mcp`, which only a token opens (agents; a proxy may let it through without signing in).
-fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> Result<Identity, HttpError> {
+/// Who a request is, and what its token was granted (everything its person may, but for an app's
+/// device token).
+fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> Result<(Identity, auth::Grant), HttpError> {
     let unauthorized = || HttpError::new(401, "send the server's token as `Authorization: Bearer TOKEN`");
     let bearer = auth::bearer(head).map_err(|()| unauthorized())?;
     let Some(people) = &config.people else {
         let Some(want) = &config.token_digest else {
             // `--no-token` listens on loopback only; a page that reached it through a rebound DNS
             // name still sends that name as Host, so only this computer's own names pass.
-            return if head.header("host").is_some_and(loopback_host) { Ok(Identity::owner()) } else { Err(unauthorized()) };
+            return if head.header("host").is_some_and(loopback_host) { Ok((Identity::owner(), auth::Grant::default())) } else { Err(unauthorized()) };
         };
         return match bearer {
-            Some(token) if auth::same(&digest(token), want) => Ok(Identity::owner()),
+            Some(token) if auth::same(&digest(token), want) => Ok((Identity::owner(), auth::Grant::default())),
             _ => Err(unauthorized()),
         };
     };
     if let Some(token) = bearer {
         if config.token_digest.as_ref().is_some_and(|want| auth::same(&digest(token), want)) {
-            return Ok(Identity { id: "admin".into(), email: None, source: Source::Token, groups: Vec::new() });
+            return Ok((Identity { id: "admin".into(), email: None, source: Source::Token, groups: Vec::new() }, auth::Grant::default()));
         }
         #[cfg_attr(not(feature = "teams"), allow(unused_mut))]
-        let mut who = people.tokens.find(token).ok_or_else(|| HttpError::new(401, "that token is not one of this server's (or it expired)"))?;
+        let (mut who, grant) =
+            people.tokens.find(token).ok_or_else(|| HttpError::new(401, "that token is not one of this server's (or it expired)"))?;
+        // Only an app's device token is held to its grant.
+        let grant = if who.source == Source::Device { grant } else { auth::Grant::default() };
         // With Teams a token's person is checked, and their roles resolved, on every request.
         #[cfg(feature = "teams")]
         if let Some(t) = &config.teams {
             who.groups = t.token_user(&who.id)?;
         }
-        return Ok(who);
+        return Ok((who, grant));
     }
     if mcp {
         return Err(HttpError::new(
@@ -459,10 +464,10 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
     #[cfg(feature = "teams")]
     if let Some(t) = &config.teams {
         who.id = t.sign_in(config.store.root(), &who.id, &who.groups)?;
-        return Ok(who);
+        return Ok((who, auth::Grant::default()));
     }
     who.id = people.access.resolve(&who.id);
-    Ok(who)
+    Ok((who, auth::Grant::default()))
 }
 
 /// What `who` may reach: the file API's scope and an MCP session's.
@@ -574,8 +579,8 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
         return Err(HttpError::new(403, "requests from that origin are not allowed (the server's --allow-origin adds one)").with_code("origin"));
     }
     let mcp_call = path == "/mcp" || path.starts_with("/mcp/");
-    let who = match identify(config, head, peer, mcp_call) {
-        Ok(who) => who,
+    let (who, grant) = match identify(config, head, peer, mcp_call) {
+        Ok(found) => found,
         Err(e) => {
             std::thread::sleep(REFUSAL_WAIT);
             return Err(e);
@@ -599,10 +604,6 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     }
     // An app's token does only what its scopes and its app's standing allow; the permissions
     // resolver still decides everything it does (docs/writing-a-plugin.md, "Scopes").
-    let grant = match (&config.people, auth::bearer(head).ok().flatten()) {
-        (Some(p), Some(b)) if who.source == Source::Device => p.tokens.grant(b).unwrap_or_default(),
-        _ => auth::Grant::default(),
-    };
     if let Some(app) = &grant.client
         && !app_standing(config, app).0
     {
@@ -1079,7 +1080,7 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
         }
         ("GET", "/oauth/device") => {
             let who = match identify(config, head, peer, false) {
-                Ok(who) if who.source == Source::Proxy => who,
+                Ok((who, _)) if who.source == Source::Proxy => who,
                 Ok(_) => return oauth::refusal(&HttpError::new(403, "open this page in your browser, signed in to this server")),
                 Err(e) => {
                     std::thread::sleep(REFUSAL_WAIT);
@@ -1113,7 +1114,7 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
         },
         ("GET" | "POST", "/oauth/authorize") => {
             let who = match identify(config, head, peer, false) {
-                Ok(who) if who.source == Source::Proxy => who,
+                Ok((who, _)) if who.source == Source::Proxy => who,
                 Ok(_) => return oauth::refusal(&HttpError::new(403, "open this page in your browser, signed in to this server")),
                 Err(e) => {
                     std::thread::sleep(REFUSAL_WAIT);

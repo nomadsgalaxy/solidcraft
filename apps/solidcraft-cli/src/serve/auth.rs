@@ -296,7 +296,9 @@ impl Tokens {
     }
 
     /// Who `token` is, while it lasts. Every kept token is compared, without an early exit.
-    pub fn find(&self, token: &str) -> Option<Identity> {
+    /// Who `token` is and what it was granted, from the one entry, while it lasts: a token revoked
+    /// between two lookups must not leave a person with no grant, which would mean everything.
+    pub fn find(&self, token: &str) -> Option<(Identity, Grant)> {
         let given = digest(token);
         let mut list = self.list.lock().ok()?;
         let t = now();
@@ -311,26 +313,14 @@ impl Tokens {
             return None;
         }
         let who = Identity { id: p.user.clone(), email: None, source: p.source(), groups: p.groups.clone() };
+        let grant = Grant { client: p.client.clone(), scopes: p.scopes.clone() };
         let kept = p.last_used.unwrap_or(0);
         p.last_used = Some(t);
         // Written now and then, not on every call.
         if t.saturating_sub(kept) >= LAST_USED_EVERY {
             let _ = self.save(&list);
         }
-        Some(who)
-    }
-
-    /// What `token` was granted, while it lasts (the same lookup as [`Tokens::find`]).
-    pub fn grant(&self, token: &str) -> Option<Grant> {
-        let given = digest(token);
-        let list = self.list.lock().ok()?;
-        let mut found = None;
-        for p in list.iter() {
-            if unhex(&p.digest).is_some_and(|d| same(&d, &given)) {
-                found = Some(Grant { client: p.client.clone(), scopes: p.scopes.clone() });
-            }
-        }
-        found
+        Some((who, grant))
     }
 
     /// A new device for `who` (signed in at the browser just now), named `name`, for the app
@@ -546,19 +536,36 @@ mod tests {
         let ann = Identity { id: "ann@example.com".into(), email: None, source: Source::Proxy, groups: vec!["sop:shop".into()] };
         let made = tokens.create(&ann, "laptop agent", false).unwrap();
         let secret = made["token"].as_str().unwrap().to_string();
-        let found = tokens.find(&secret).unwrap();
+        let (found, _) = tokens.find(&secret).unwrap();
         assert_eq!((found.id.as_str(), found.source, found.groups.as_slice()), ("ann@example.com", Source::Pat, ["sop:shop".to_string()].as_slice()));
         assert_eq!(tokens.find("scpat_wrong"), None);
         let kept = std::fs::read_to_string(dir.join(TOKENS_FILE)).unwrap();
         assert!(!kept.contains(&secret), "only the digest is written");
         // Read back, then revoked by its owner only.
         let again = Tokens::open(&dir).unwrap();
-        assert_eq!(again.find(&secret).map(|i| i.id).as_deref(), Some("ann@example.com"));
+        assert_eq!(again.find(&secret).map(|(i, _)| i.id).as_deref(), Some("ann@example.com"));
         let id = made["id"].as_str().unwrap();
         assert!(again.revoke("bob@example.com", id).is_err());
         again.revoke("ann@example.com", id).unwrap();
         assert_eq!(again.find(&secret), None);
         assert!(tokens.create(&ann, "", false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_token_and_its_grant_come_from_one_lookup() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = Tokens::open(&dir).unwrap();
+        let ann = Identity { id: "ann@example.org".into(), email: None, source: Source::Proxy, groups: Vec::new() };
+        let d = tokens.create_device(&ann, "sync", "org.example.cad-sync", Some(vec!["read".into()])).unwrap();
+        let (who, grant) = tokens.find(&d.access).unwrap();
+        assert_eq!(who.id, "ann@example.org");
+        assert_eq!(grant, Grant { client: Some("org.example.cad-sync".into()), scopes: Some(vec!["read".into()]) });
+        assert!(grant.allows("read") && !grant.allows("write"));
+        // Revoked: no identity, so no grant to fall back on (it used to be "every scope").
+        tokens.revoke_any(&d.id).unwrap();
+        assert!(tokens.find(&d.access).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
