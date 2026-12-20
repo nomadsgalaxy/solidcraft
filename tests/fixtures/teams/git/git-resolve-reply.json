@@ -1,0 +1,36 @@
+{
+  "branch": "main",
+  "can": {
+    "pull": true,
+    "resolve": true,
+    "sync": true
+  },
+  "conflicts": [],
+  "copy": "teams/research/gearbox/housing (conflict, Bob Example, 2026-12-20).solidcraft",
+  "error": null,
+  "host": "cad",
+  "host_name": "CAD Git",
+  "last_pull": 1797730124,
+  "last_sync": 1797730124,
+  "lock_lost": {},
+  "locks": [],
+  "outgoing": [
+    {
+      "change": "M",
+      "path": "housing.solidcraft",
+      "versions": 1
+    },
+    {
+      "change": "??",
+      "path": "housing (conflict, Bob Example, 2026-12-20).solidcraft",
+      "versions": 1
+    }
+  ],
+  "path": "teams/research/gearbox",
+  "push_as": "you",
+  "repo": "research/gearbox",
+  "reviews": [],
+  "skipped": {},
+  "synced": "6419a5da21a90d4be4935cd14af7f2b18a4237e4",
+  "url": "http://localhost:3300/research/gearbox"
+}

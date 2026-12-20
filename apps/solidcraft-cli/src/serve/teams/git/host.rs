@@ -76,6 +76,9 @@ pub struct Host {
     /// branch; their login follows it, and a pull request asks to merge it.
     #[serde(default = "work_prefix")]
     pub review_prefix: String,
+    /// Organisations (or `*`) where every change goes for review, a Teams manager's too.
+    #[serde(default)]
+    pub review_all: Vec<String>,
 }
 
 fn new_project() -> String {
@@ -347,6 +350,12 @@ impl Tokens {
         Tokens { file, by_user: Mutex::new(by_user) }
     }
 
+    /// The Teams user who keeps a token whose host login is `login`.
+    pub fn user_with_login(&self, login: &str) -> Option<String> {
+        let m = self.by_user.lock().ok()?;
+        m.iter().find(|(_, hosts)| hosts.values().any(|k| k.login.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(login)))).map(|(u, _)| u.clone())
+    }
+
     pub fn get(&self, user: &str, host: &str) -> Option<Kept> {
         self.by_user.lock().ok()?.get(user)?.get(host).cloned()
     }
@@ -407,6 +416,7 @@ mod tests {
             template_message: new_project(),
             roles: default_roles(),
             review_prefix: work_prefix(),
+            review_all: Vec::new(),
         }
     }
 

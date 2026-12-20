@@ -352,9 +352,12 @@ for anyone who may save in it) does, in order:
 
 1. Fetch the branch.
 2. Bring in what changed on the Git side since the last sync, one server version per commit that
-   touched a file, by the commit's author (matched to a Teams user by email when there is one).
+   touched a file, by the commit's author. The author is matched to a Teams user by email, or by
+   their login on the host when the email is the host's `<login>@noreply.<host>` kind.
 3. Turn every server version saved since the last sync into a commit, oldest first, with the
-   person who saved it as the author and the person syncing as the committer. Files changed
+   person who saved it as the author and the person syncing as the committer. The commit message
+   is what they typed in **What did you change?** when they saved, or `Save <file>` when they
+   left it empty. Files changed
    without a version (a move, a delete) go in one last commit by the person syncing.
 4. Push, never forced. If someone pushed in the meantime, go back to 1 (three times at most).
 
@@ -362,9 +365,11 @@ for anyone who may save in it) does, in order:
 and when the host's webhook says the branch moved, so changes made with plain Git or another tool
 show up in the Hub as new versions without anyone pressing anything.
 
-Pushes go out as the person syncing when the server has their own token for that host (their OAuth
-sign-in to the host will store it; until that lands they can paste one), and as the service account
-otherwise. Either way the commit's author is the person who saved.
+Pushes go out as the person syncing whenever the server has their own token for that host (their
+OAuth sign-in to the host will store it; until that lands they can paste one). The service account
+is only the fallback for people without one. Either way the commit's author is the person who saved.
+Tokens go to Git as a Basic `login:token` header through `http.extraHeader` in the environment,
+never in a URL or a config file.
 
 #### When both sides changed a file
 
@@ -395,18 +400,109 @@ people and tools use these repositories directly:
   should be in LFS and the server has no `git lfs`, that file isn't synced and the reason is shown;
   it's never committed as a plain blob.
 - Symbolic links and submodules are left alone and listed as skipped.
-- Tools that keep their own files next to designs (a preview picture per design, for instance) get
-  an adapter in the host's config (`previews`): the Hub shows that picture for a file with no preview
-  of its own, and a sync that sends a design refreshes its picture in the same commit, but only when
-  the tool already keeps one for that design.
+- No metadata or preview files go into a repository. Previews stay inside the `.solidcraft` file,
+  and the Hub reads them from there.
+- Files another tool writes next to a design (a `<name>.step` beside it, or a
+  `<name> (<login> <date>).<ext>` copy someone kept) are plain files to us: they're versioned and
+  synced like any other, and never renamed or removed.
+- An empty repository gets its first commit from the host's `template` folder (a `.gitattributes`
+  that puts CAD and image files in LFS as lockable, and a README), with the message
+  `template_message` ("New CAD project" by default). With no template, the first sync is the first
+  commit.
+- Lockable files stay writable in the server's copy (`lfs.setlockablereadonly` off), and the
+  server installs no Git hooks: it uploads LFS files itself (`git lfs push`) before each push.
+
+#### Protected branches and reviews
+
+Plenty of hosts protect the main branch: one approval, and only approvers merge. We follow the same
+rules instead of working around them:
+
+- A sync from someone who can't push to the branch goes to their own review branch,
+  `<review_prefix><login>` (`work/<login>` by default), and opens a pull request to the branch, or
+  adds to the one that's already open. Its body says whose changes are waiting.
+- If that review branch already exists on the host (another tool pushed to it), the sync builds on
+  its head and pushes a fast-forward. It's never forced and never reset. We picked this over a
+  separate prefix so one person's waiting work stays in one place, whichever tool they used.
+- A sync through the service account by someone who isn't a Teams manager goes to review too, so a
+  shared account never lands work on a protected branch on someone's behalf.
+- A host's `review_all` lists organisations (or `*`) where every change goes through review, a
+  manager's included, for departments that want everything looked at.
+
+**Review list.** The Hub lists open reviews in projects the person may approve (Teams managers and
+admins, by the resolver), plus their own. Each one shows who, which files, and the geometric compare
+between the branch and the review.
+
+- **Approve** merges on the host as the approver when they have a token, records who approved, and
+  releases the reservations and LFS locks the change was holding. It's refused when the branch moved
+  since the change started and one of the same files changed there too, and the answer says which
+  file. Changes to other files don't block it.
+- **Send back** needs a note. The author is told and sees the note on the review. Their next sync
+  puts it back in the list.
+- **Withdraw** is the author's (or an admin's). It closes the pull request and releases what it held.
+
+A pull request merged or closed on the host itself is noticed at the next pull, and its reservations,
+locks and review state are released the same way.
+
+#### Reservations, LFS locks and expiry
+
+When the repository answers LFS lock calls, a reservation and a lock are the same thing:
+
+- Reserving takes the lock, and releasing drops it. A manager breaking someone's reservation
+  force-unlocks it.
+- A file someone else locked on the host shows as **Reserved by** them, and saving over it is refused
+  the same way.
+- At every pull, a live reservation whose lock went missing gets it back. If someone else took it in
+  the meantime, the file says so, so nobody is surprised at sync time.
+- Locks are taken as the person when they have a token, and by the service account otherwise.
+
+**Reservations end on their own.** Each team sets how many days a reservation lasts
+(`reservation_days`, 7 by default, 0 for never). The server ends older ones itself, audits it,
+tells the holder, and drops the matching lock. A reservation on a file whose change is waiting in
+review is left alone until the review is done.
+
+**Reserve on open.** A team can turn on **Reserve files when opened for editing** (off by default).
+Then opening a team file to edit reserves it, and takes its lock on a linked project. Opening it
+read-only doesn't. Closing the file, or saving with release on, lets it go, and expiry still applies.
+If someone else holds it, it opens read-only and says who.
+
+#### Saving with a note
+
+Save has an optional **What did you change?** field, on the desktop and in the browser. It becomes
+the version's note, and on a linked project it's the commit message at the next sync.
+
+#### Git-friendly design files (#626)
+
+The upstream threads (#626, #18151, #11330) ask for a form of the design that Git tracks well: no
+caches in what's tracked, stable key order, previews kept out, blobs named by SHA-256, one
+formatter with no options, and a directory form with pack and unpack commands that round-trip.
+That's a file-format change, and it's #626's to make. This phase doesn't change the format.
+
+What we do now:
+
+- We commit the exact bytes the person saved. The server never opens, rewrites or reformats a
+  design, so what's in Git is byte for byte a server version, and its SHA-256 is the version's id.
+- Previews and caches stay wherever the saving app put them. The `.solidcraft` file keeps its
+  preview inside, and the server adds no preview, metadata or sidecar files to the repository.
+- Conflicts are never merged. Both sides are kept, and the geometric compare shows the difference.
+
+What waits for #626: stripping caches before a commit, a canonical key order, a directory form,
+and pack and unpack. When #626 lands a tracked form, sync will commit that form instead. Nothing
+added here assumes the file stays one opaque blob: versions, conflicts and reviews are all about
+paths and hashes, so a directory form becomes more paths, not a new model.
 
 #### Importing a host
 
-An admin can bring a whole host in: **Import from Git** lists the host's organisations and their
-repositories as the teams and projects they'd become, marks which already exist or are linked, and
-creates only what the admin ticks. It's a preview first, and nothing is ever deleted on either
-side: an existing team is linked, not replaced, and a project that already has files is skipped.
-Members and roles aren't imported. Teams permissions are set in Teams.
+An admin can bring a whole host in: **Import from Git** lists every organisation on the host (plus
+the admin's own repositories when they use their own token) as the teams and projects they'd become.
+It marks which already exist or are linked, and creates only what the admin ticks. It's a preview
+first, and nothing is ever deleted on either side: an existing team is linked, not replaced, and a
+project that already has files is skipped.
+
+Members come along when the organisation's teams say who does what. The host's `roles` maps team
+names to Teams roles (by default `Approvers` and `Owners` become managers and `Editors` become
+workers), and people are matched by email or by their host login. Import only adds people who
+aren't in the team yet. It never lowers or removes anyone. From then on, Teams permissions are
+set in Teams.
 
 #### What's in the API
 
@@ -415,8 +511,10 @@ Members and roles aren't imported. Teams permissions are set in Teams.
 `GET /api/v1/git/status/{project}?fetch=1`, `POST /api/v1/git/sync/{project}`,
 `POST /api/v1/git/pull/{project}`, `POST /api/v1/git/resolve/{file}`,
 `GET /api/v1/files/{file}?version=theirs`, `POST /api/v1/versions/{file}:compare` with
-`b: "theirs"`, `GET|POST /api/v1/admin/git/import` and `GET /api/v1/admin/git/import/{job}`, and
-the webhook at `POST /api/v1/git/hook/{host}`. They're in [teams-api.md](../teams-api.md).
+`b: "theirs"`, `"main"` or `"review:<branch>"`, `GET /api/v1/git/reviews`,
+`POST /api/v1/git/review/{project}`, `PUT /api/v1/files/{file}?note=`,
+`POST /api/v1/reservations/{file}?open=true`, `GET|POST /api/v1/admin/git/import`, and the webhook
+at `POST /api/v1/git/hook/{host}`. They're in [teams-api.md](../teams-api.md).
 
 ### Git repository as a project
 

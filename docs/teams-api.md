@@ -986,3 +986,136 @@ None of them needs admin tools.
 - the library never lists a hidden team, a private project the caller isn't on, or a shared item's
   parents; a stale cursor is 409; `If-None-Match` is 304;
 - Recent drops a file the caller can't see any more; attention counts only visible notifications.
+
+# Git behind the team server
+
+What these calls are for, and the rules behind them, are in
+[docs/design/hub-sources.md](design/hub-sources.md#git-behind-the-team-server). The operator names
+the Git hosts in `serve --git FILE` ([server-edition.md](server-edition.md#git-hosts)). Every call
+below is gated by Teams, never by the host: the host only decides whether a push lands on the branch
+or goes for review. Paths are data-folder paths, the same as the files API (`teams/{team}/{project}`
+for a project, `teams/{team}/{project}/{file}` for a file). The replies quoted are kept as fixtures in
+`tests/fixtures/teams/git/`, taken from a run against a real Forgejo.
+
+## Hosts and tokens
+
+- `GET /api/v1/git/hosts`: `[{id, name, url, kind, token, login, service, lfs}]`. `token` says whether
+  the caller keeps their own token for the host (then syncs push, lock and approve as them), and
+  `service` whether the server has a service account to fall back on.
+- `PUT /api/v1/git/hosts/{host}/token {token}`: keeps the caller's own token, checked with the host
+  first (`GET /api/v1/user`), and answers `{host, login}`. The OAuth sign-in to the host stores the
+  same thing. `DELETE` forgets it.
+- `GET /api/v1/git/hosts/{host}/repos?team=&org=`: an organisation's repositories, for the link
+  picker (`projects.manage` in the team). `org` defaults to the team's link.
+
+## Links
+
+- `PUT /api/v1/teams/{team}/git {host, org}` (`settings.manage`): links a team to an organisation;
+  `org: null` unlinks. The team's JSON (`GET /teams/{team}`, the library's sources) carries `git`.
+- `PUT /api/v1/teams/{team}/projects/{project}/git {repo, host?, branch?}` (`projects.manage`): `repo`
+  is `owner/name`, or `name` in the team's organisation; `host` defaults to the team's; `branch` to
+  the repository's default. An empty project gets the repository's files (one version each, by the
+  last commit that touched it); an empty repository gets the project's at the first sync. Both
+  having files is 409 `both_have_files`. `DELETE` (or `repo: null`) unlinks, keeping the files and
+  the repository. Each project in the library's sources carries `git: {host, repo, branch}` or null.
+
+## Status, pull, sync
+
+`GET /api/v1/git/status/{project}[?fetch=1]` (anyone who sees the project):
+
+```json
+{"path": "teams/research/gearbox", "host": "cad", "host_name": "CAD Git", "repo": "research/gearbox",
+ "branch": "main", "url": "https://git.example.org/research/gearbox", "synced": "<commit>",
+ "last_pull": 1766102400, "last_sync": 1766102400, "error": null,
+ "outgoing": [{"path": "lid.solidcraft", "change": "??", "versions": 1}],
+ "incoming": [{"path": "arm.solidcraft", "change": "M", "author": "Bob Example", "time": 1766102400,
+               "message": "Longer arm", "commit": "<commit>"}],
+ "conflicts": [{"path": "housing.solidcraft", "kind": "changed", "since": 1766102400,
+                "deleted_here": false, "deleted_there": false,
+                "theirs": {"commit": "<commit>", "author": "Bob Example", "time": 1766102400, "message": "Thicker wall"}}],
+ "skipped": {"link.txt": "a symbolic link"}, "reviews": [], "locks": [{"path": "hinge.solidcraft", "owner": "bob", "ours": false}],
+ "can": {"sync": true, "pull": true, "resolve": true}, "push_as": "you"}
+```
+
+`outgoing` is what Sync would send (`change` is Git's status code: `??` new, `M` changed, `D`
+deleted). `incoming` is there only with `fetch=1`. A conflict's `kind` is `changed` (both sides
+changed it), `reserved` (it changed on the Git side while someone here holds it) or `locked`.
+`push_as` is `you`, `service` or `nobody`.
+
+- `POST /api/v1/git/pull/{project}`: brings in what changed on the host. Answers the status plus
+  `received` (`[{path, commit, author, message}]`), `deleted` and `new_conflicts` (paths).
+- `POST /api/v1/git/sync/{project} {message?}` (`files.write`): pull, then send, then push. Answers
+  the status plus `sent` (paths), `commit`, `review` (the review branch when the changes went for
+  review, else null), `received` and `new_conflicts`. 409 `busy` while another sync of the project
+  runs; 502 `git` when the host failed.
+- `POST /api/v1/git/resolve/{file} {choice}` (`files.write` at the file): `mine`, `theirs` or `both`.
+  `both` answers the conflict copy's path in `copy`.
+- `GET /api/v1/files/{file}?version=theirs`: their side of the file's conflict.
+- `POST /api/v1/versions/{file}:compare` takes `theirs`, `main` (the file on the project's branch)
+  and `review:{branch}` (the file on a review branch) for `a` and `b` as well as version numbers.
+
+A file's `GET /item` and its listing row carry `git: {repo, host, conflict, locked_by, unsent,
+review}`: its conflict as above, the login holding its LFS lock outside the Hub, how many versions
+aren't in Git yet, and the review its changes are waiting in.
+
+`PUT /api/v1/files/{file}?note=TEXT` keeps a note on the version the save makes (at most 500
+characters). The note is the commit message when the version is synced.
+
+## Reviews
+
+When the host refuses a push to the branch (a protected branch), or the host says every change in
+that organisation is reviewed, a sync pushes to `{review_prefix}{login}` (`work/alice` by default)
+instead, on top of whatever that branch already holds (fast-forward only, the same branch the dock
+tools use), and opens or extends a pull request whose body is `Changes from LOGIN, waiting for
+approval: FILES`.
+
+- `GET /api/v1/git/reviews`: the open reviews in projects the caller sees:
+  `{"reviews": [{"project", "repo", "branch", "number", "url", "by": {"id", "name"}, "files",
+  "since", "state", "note", "base", "head", "blocked", "can": {"approve", "send_back", "withdraw"}}]}`.
+  `state` is `waiting` or `sent_back` (then `note` says why). `blocked` says why it can't be approved
+  now (the branch changed one of its files since the change started), else null. Approving needs
+  `shares.approve` in the project (managers); withdrawing is the author's.
+- `POST /api/v1/git/review/{project} {branch, action, note?}`: `action` is `approve` (merges the pull
+  request as the approver when they keep a token, records who approved, pulls, and releases the
+  author's reservations on its files), `send_back` (needs `note`; it's posted on the pull request
+  and the author sees it; their next sync puts it back in the list) or `withdraw` (closes the pull
+  request, keeps the branch).
+
+A review merged or closed on the host is noticed at the next pull, with the same clean-up.
+
+## Reservations and LFS locks
+
+On a linked repository with LFS locking, reserving a file takes its LFS lock as the person (or the
+service account when they keep no token), releasing drops it, and breaking someone's reservation
+force-unlocks it. Every pull re-takes the lock of a live reservation that lost it, and flags the
+file when someone else holds it now. A lock someone took outside the Hub shows as `git.locked_by`
+and refuses saves the same way a reservation does (423 `reserved`).
+
+A team's `reservation_days` (`PATCH /api/v1/teams/{team}`, 7 by default, 0 never) ends reservations
+older than that. Expiry runs on the server, is audited (`reservation.expire`), tells the holder, and
+skips a reservation on a file whose change is waiting in a review. The item's `reserved_by` carries
+`expires` (a time, or null).
+
+A team's `reserve_on_open` (false by default) reserves files as they're opened to edit. The app
+sends `POST /api/v1/reservations/{file}?open=true` when it opens a team file to edit (never for a
+read-only open), and `DELETE /api/v1/reservations/{file}?mine=true` when it closes it. The reply is
+the item's, plus `reserve_on_open` and `opened`: `edit`, or `read_only` when someone else holds the
+file or the caller can't change it (open it read-only and show `reserved_by`). With the setting off,
+nothing is reserved and `opened` is `edit` for anyone who may save.
+
+## Admin: import
+
+- `GET /api/v1/admin/git/import?host=`: the preview: `{"host", "host_name", "as", "orgs": [{"org",
+  "name", "description", "kind" (org or user), "team", "team_exists", "team_action" (create, link,
+  linked, skip), "repos": [{"repo", "name", "description", "empty", "archived", "size", "branch",
+  "push", "project", "project_exists", "action" (create, link, linked, skip), "reason"}], "people":
+  [{"login", "name", "user", "role", "host_team", "current"}]}]}`.
+- `POST /api/v1/admin/git/import {host, picks: [{org, repos: [name], people: bool}]}`: makes and links
+  what was ticked, one at a time, and answers `{"host", "results": [{…, "ok", "error"}]}`. Nothing is
+  deleted on either side.
+
+## Webhook
+
+`POST /api/v1/git/hook/{host}` with the host's push webhook, signed with the secret in the host's
+`webhook_secret_file` (`X-Forgejo-Signature`, `X-Gitea-Signature` or `X-Hub-Signature-256`: the
+hex HMAC-SHA256 of the body). No sign-in. Pulls every project linked to the repository it names.

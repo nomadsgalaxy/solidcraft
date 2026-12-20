@@ -15,6 +15,7 @@
     "transfer_owner": false,
     "view": true
   },
+  "git": null,
   "kind": "file",
   "links": [],
   "name": "bracket.solidcraft",
@@ -22,7 +23,7 @@
     {
       "id": "ann",
       "name": "ANN",
-      "since": 1797204428
+      "since": 1797728413
     }
   ],
   "opened_by_hidden": 0,
@@ -48,10 +49,10 @@
         "transfer_owner": false,
         "view": true
       },
-      "etag": "\"70c1-18f0f3e7d86e0456\"",
+      "etag": "\"70c1-18f2d077b020dcc6\"",
       "id": "teams/alpha/frame.solidcraft",
       "kind": "file",
-      "modified": 1797204428414,
+      "modified": 1797728413748,
       "name": "frame.solidcraft",
       "owner": "boss",
       "path": "teams/alpha/frame.solidcraft",
@@ -72,15 +73,17 @@
   "version_count": 1,
   "versions": [
     {
+      "author": null,
       "by": {
         "id": "boss",
         "name": null
       },
+      "commit": null,
       "current": true,
       "note": "",
       "restored_from": null,
       "size": 663,
-      "time": 1797204428,
+      "time": 1797728413,
       "version": 1
     }
   ]

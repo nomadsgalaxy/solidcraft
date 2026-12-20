@@ -1,0 +1,60 @@
+{
+  "git": {
+    "conflict": null,
+    "host": "cad",
+    "lock_lost_to": null,
+    "locked_by": null,
+    "repo": "research/gearbox",
+    "review": null,
+    "unsent": 0
+  },
+  "opened": "read_only",
+  "path": "teams/research/gearbox/housing.solidcraft",
+  "reserve_on_open": true,
+  "reserved_by": {
+    "expires": 1798334951,
+    "id": "alice",
+    "mine": false,
+    "name": "Alice Example",
+    "since": 1797730151
+  },
+  "version_can": {
+    "break": true,
+    "list": true,
+    "open": true,
+    "release": false,
+    "reserve": false,
+    "restore": false
+  },
+  "version_count": 2,
+  "versions": [
+    {
+      "author": null,
+      "by": {
+        "id": "alice",
+        "name": "Alice Example"
+      },
+      "commit": "a96a73906b145e425ecd2ef37b1a89247e0cd90b",
+      "current": true,
+      "note": "",
+      "restored_from": null,
+      "size": 3883,
+      "time": 1797730123,
+      "version": 2
+    },
+    {
+      "author": null,
+      "by": {
+        "id": "alice",
+        "name": "Alice Example"
+      },
+      "commit": "7945dd36d2026a2b9be5a68b39382ff8f9a07576",
+      "current": false,
+      "note": "Housing and arm from the old project",
+      "restored_from": null,
+      "size": 3881,
+      "time": 1797700962,
+      "version": 1
+    }
+  ]
+}

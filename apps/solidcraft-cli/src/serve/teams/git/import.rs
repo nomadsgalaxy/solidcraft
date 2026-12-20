@@ -152,11 +152,9 @@ impl Teams {
             let tid = id_for(org).ok_or_else(|| bad(format!("`{org}` makes no team id")))?;
             let full = h.orgs(who.token.as_deref()).ok().and_then(|os| os.into_iter().find(|o| o.name == org)).map_or_else(|| org.to_string(), |o| o.full_name);
             let exists = self.dir.lock().map_err(|_| broken())?.teams.contains_key(&tid);
-            if !exists {
-                if let Err(e) = self.team_create(env, c, &json!({"id": tid, "name": full}), None) {
-                    results.push(json!({"org": org, "team": tid, "ok": false, "error": e.message}));
-                    continue;
-                }
+            if !exists && let Err(e) = self.team_create(env, c, &json!({"id": tid, "name": full}), None) {
+                results.push(json!({"org": org, "team": tid, "ok": false, "error": e.message}));
+                continue;
             }
             let linked = self.dir.lock().map_err(|_| broken())?.teams.get(&tid).and_then(|t| t.git.clone());
             match linked {

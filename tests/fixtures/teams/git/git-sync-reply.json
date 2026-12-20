@@ -1,0 +1,31 @@
+{
+  "branch": "main",
+  "can": {
+    "pull": true,
+    "resolve": true,
+    "sync": true
+  },
+  "commit": "6b08c661da0dad8aa7295ab4a8b6669b5a4f1dde",
+  "conflicts": [],
+  "error": null,
+  "host": "cad",
+  "host_name": "CAD Git",
+  "last_pull": 1797730118,
+  "last_sync": 1797730120,
+  "lock_lost": {},
+  "locks": [],
+  "new_conflicts": [],
+  "outgoing": [],
+  "path": "teams/research/gearbox",
+  "push_as": "you",
+  "received": [],
+  "repo": "research/gearbox",
+  "review": null,
+  "reviews": [],
+  "sent": [
+    "lid.solidcraft"
+  ],
+  "skipped": {},
+  "synced": "6b08c661da0dad8aa7295ab4a8b6669b5a4f1dde",
+  "url": "http://localhost:3300/research/gearbox"
+}

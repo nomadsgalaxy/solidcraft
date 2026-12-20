@@ -1,0 +1,12 @@
+[
+  {
+    "id": "cad",
+    "kind": "forgejo",
+    "lfs": true,
+    "login": null,
+    "name": "CAD Git",
+    "service": true,
+    "token": false,
+    "url": "http://localhost:3300"
+  }
+]

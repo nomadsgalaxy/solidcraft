@@ -147,7 +147,7 @@ fn read_index(root: &Path) -> Index {
             read += 1;
             let Ok(rel) = path.strip_prefix(root) else { continue };
             let rel = rel.to_string_lossy().replace('\\', "/");
-            let items = references(&path);
+            let items = references(&path, &rel);
             if !items.is_empty() {
                 out.insert(rel, items);
             }
@@ -156,8 +156,10 @@ fn read_index(root: &Path) -> Index {
     out
 }
 
-/// The team files the design at `path` inserts, with the revisions each reference names.
-fn references(path: &Path) -> BTreeMap<String, BTreeSet<String>> {
+/// The team files the design at `path` (`rel` under `--dir`) inserts, with the revisions each
+/// reference names. A link made outside the Hub (a design saved in a Git checkout, say) names its
+/// file by a path relative to the design's folder; that counts too, with no revision.
+fn references(path: &Path, rel: &str) -> BTreeMap<String, BTreeSet<String>> {
     let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_DESIGN_BYTES);
     let Some(doc) = small.then(|| std::fs::read(path).ok()).flatten().and_then(|bytes| solidcraft_engine::io::read_design(&bytes).ok()) else {
         return BTreeMap::new();
@@ -169,7 +171,33 @@ fn references(path: &Path) -> BTreeMap<String, BTreeSet<String>> {
             out.entry(item.to_string()).or_default().extend(r.revision.clone());
         }
     }
+    for link in doc.links.values().filter(|l| l.reference.is_none()) {
+        if let Some(item) = beside(rel, &link.path) {
+            out.entry(item).or_default();
+        }
+    }
     out
+}
+
+/// `link` (relative to the folder of the design at `rel`) as a path under `--dir`; `None` when
+/// it's absolute or climbs out.
+fn beside(rel: &str, link: &str) -> Option<String> {
+    let link = link.replace('\\', "/");
+    if link.is_empty() || link.starts_with('/') || link.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    parts.pop();
+    for piece in link.split('/') {
+        match piece {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 impl Teams {
@@ -279,6 +307,18 @@ impl Teams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_link_resolves_beside_its_design_and_never_climbs_out() {
+        let d = "teams/a/p/asm.solidcraft";
+        assert_eq!(beside(d, "arm.solidcraft").as_deref(), Some("teams/a/p/arm.solidcraft"));
+        assert_eq!(beside(d, "./parts\\pin.solidcraft").as_deref(), Some("teams/a/p/parts/pin.solidcraft"));
+        assert_eq!(beside(d, "../q/x.solidcraft").as_deref(), Some("teams/a/q/x.solidcraft"));
+        assert_eq!(beside(d, "../../../../etc/passwd"), None);
+        assert_eq!(beside(d, "/etc/passwd"), None);
+        assert_eq!(beside(d, "C:/parts/x.solidcraft"), None);
+        assert_eq!(beside(d, ""), None);
+    }
 
     #[test]
     fn presence_drops_someone_who_stops_saying_they_are_there() {

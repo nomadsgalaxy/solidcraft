@@ -299,11 +299,31 @@ pub struct Team {
     pub shares: Vec<Share>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitOrg>,
+    /// Days a reservation in this team lasts before the server ends it; 0 never. `None`: the
+    /// default, [`RESERVATION_DAYS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_days: Option<u32>,
+    /// Opening a file to edit reserves it (and takes its LFS lock on a Git-linked project).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserve_on_open: bool,
 }
+
+/// How long a reservation lasts unless the team says otherwise.
+pub const RESERVATION_DAYS: u32 = 7;
+/// The longest a team may set.
+pub const MAX_RESERVATION_DAYS: u32 = 3650;
 
 impl Team {
     pub fn abilities_of(&self, role: TeamRole) -> Vec<Ability> {
         self.abilities.get(&role).cloned().unwrap_or_else(|| default_abilities(role))
+    }
+
+    /// Seconds a reservation lasts here; `None` for ever.
+    pub fn reservation_secs(&self) -> Option<u64> {
+        match self.reservation_days.unwrap_or(RESERVATION_DAYS) {
+            0 => None,
+            d => Some(u64::from(d) * 86_400),
+        }
     }
 }
 

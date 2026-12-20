@@ -6368,6 +6368,7 @@ dependencies = [
  "cad-values",
  "image",
  "log",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6382,6 +6383,7 @@ dependencies = [
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
  "toml 1.1.8+spec-1.1.0",
+ "ureq",
  "wat",
 ]
 

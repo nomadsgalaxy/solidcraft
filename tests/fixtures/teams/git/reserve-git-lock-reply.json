@@ -1,0 +1,44 @@
+{
+  "git": {
+    "conflict": null,
+    "host": "cad",
+    "lock_lost_to": null,
+    "locked_by": null,
+    "repo": "research/bracket",
+    "review": null,
+    "unsent": 0
+  },
+  "path": "teams/research/bracket/hinge.solidcraft",
+  "reserved_by": {
+    "expires": 1798334957,
+    "id": "alice",
+    "mine": true,
+    "name": "Alice Example",
+    "since": 1797730157
+  },
+  "version_can": {
+    "break": false,
+    "list": true,
+    "open": true,
+    "release": true,
+    "reserve": false,
+    "restore": true
+  },
+  "version_count": 1,
+  "versions": [
+    {
+      "author": null,
+      "by": {
+        "id": "alice",
+        "name": "Alice Example"
+      },
+      "commit": "2af300ca8f09539679052f2921f90ddc575d4a24",
+      "current": true,
+      "note": "Hinge, in LFS",
+      "restored_from": null,
+      "size": 3605,
+      "time": 1797700965,
+      "version": 1
+    }
+  ]
+}

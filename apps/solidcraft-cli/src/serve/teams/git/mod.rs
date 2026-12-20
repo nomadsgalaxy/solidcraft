@@ -11,6 +11,7 @@
 
 pub mod host;
 pub mod import;
+mod review;
 pub mod run;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::http::{Body, HttpError, Response};
-use super::directory::{Ability, Directory, GitOrg, GitRepo, TeamRole};
+use super::directory::{Ability, Directory, GitOrg, GitRepo, Level, TeamRole};
 use super::resolve::ItemAction;
 use super::{Caller, Env, Teams, bad, broken, forbidden, line, missing, need, now};
 use host::Host;
@@ -96,6 +97,20 @@ pub struct Review {
     pub files: Vec<String>,
     pub by: String,
     pub since: u64,
+    /// The branch's commit when the change started (approving is blocked if one of its files
+    /// changed there since).
+    #[serde(default)]
+    pub base: Option<String>,
+    /// `waiting` or `sent_back`.
+    #[serde(default = "waiting")]
+    pub state: String,
+    /// Why it was sent back.
+    #[serde(default)]
+    pub note: String,
+}
+
+fn waiting() -> String {
+    "waiting".into()
 }
 
 /// An LFS lock on the host.
@@ -133,6 +148,9 @@ pub struct State {
     /// Whether the host answers LFS lock calls for this repository.
     #[serde(default)]
     pub lockable: bool,
+    /// Files reserved here whose LFS lock someone else took meanwhile, and who.
+    #[serde(default)]
+    pub lock_lost: BTreeMap<String, String>,
 }
 
 /// Who a call to the host is made as.
@@ -305,9 +323,10 @@ impl Teams {
         Ok((tid.to_string(), pid.to_string(), link, inside))
     }
 
-    fn may_at(&self, c: &Caller, path: &str, a: Ability) -> Result<bool, HttpError> {
+    /// Whether `c` reaches `level` at `path` by the resolver (or is an admin).
+    fn may_at(&self, c: &Caller, path: &str, level: Level) -> Result<bool, HttpError> {
         let d = self.dir.lock().map_err(|_| broken())?;
-        Ok(self.is_admin(&d, c) || d.abilities_at(path.trim_matches('/'), &c.id, &c.groups).contains(&a))
+        Ok(self.is_admin(&d, c) || d.access(path.trim_matches('/'), &c.id, &c.groups, now()).level >= level)
     }
 
     /// `GET /api/v1/git/hosts`: the hosts, and whether the caller keeps a token for each.
@@ -349,7 +368,7 @@ impl Teams {
         self.git.tokens.set(&c.id, host, None).map_err(internal)?;
         let mut l = line("git.token.clear", host);
         l.insert("actor".into(), json!(c.id));
-        self.audit.append(l, now()).map_err(internal)
+        self.audit.append(l, now()).map(|_| ()).map_err(internal)
     }
 
     /// `GET /api/v1/git/hosts/{host}/repos?team=&org=`: an organisation's repositories, for the
@@ -486,7 +505,11 @@ impl Teams {
             r.git(&["config", "core.symlinks", "false"]).map_err(internal)?;
             r.git(&["remote", "add", "origin", &h.clone_url(full)]).map_err(internal)?;
             if self.lfs_here() {
-                r.git(&["lfs", "install", "--local"]).map_err(internal)?;
+                // Filters only: no hooks (the server pushes LFS objects itself), and lockable files
+                // stay writable here.
+                r.git(&["lfs", "install", "--local", "--skip-repo"]).map_err(internal)?;
+                r.git(&["config", "lfs.setlockablereadonly", "false"]).map_err(internal)?;
+                r.git(&["config", "lfs.locksverify", "false"]).map_err(internal)?;
             }
             let branch = if branch.is_empty() {
                 let heads = r.long(&["ls-remote", "--symref", "origin", "HEAD"]).map_err(upstream)?;
@@ -570,7 +593,7 @@ impl Teams {
             let abs = r.work.join(&f);
             let info = self.commit_info(r, head, &f).unwrap_or_default();
             if let Ok(s) = self.versions.keep(&abs) {
-                let by = d.by_email(&info.email).map(str::to_string);
+                let by = self.user_for(&d, &info.email);
                 let etag = std::fs::metadata(&abs).ok().map(|m| super::super::files::etag(&m));
                 if let Ok(Some(n)) = self.versions.add(&rel, &s, by.as_deref(), info.time, info.message.clone(), None, etag) {
                     let _ = self.versions.tag(&rel, n, &info.commit, by.is_none().then_some(info.author.as_str()));
@@ -631,6 +654,10 @@ impl Teams {
         let mut st = self.load_state(tid, pid);
         let mut out = Pulled::default();
         let remote = self.fetch(&r, &link.branch)?;
+        let d = self.dir.lock().map_err(|_| broken())?.clone();
+        let t = now();
+        let prefix = format!("{}/{tid}/{pid}", super::directory::TEAMS);
+        let mut lock_error = None;
         if st.lockable {
             match self.lfs_locks(&h, &link.repo, &who) {
                 Ok(mut locks) => {
@@ -638,13 +665,28 @@ impl Teams {
                         l.ours = st.locks.iter().find(|o| o.id == l.id).and_then(|o| o.ours.clone());
                     }
                     st.locks = locks;
+                    // A live reservation whose lock went (a tool that releases old locks, say):
+                    // take it again, or say who has it now.
+                    st.lock_lost.clear();
+                    let inside = format!("{prefix}/");
+                    for rel in self.versions.paths().into_iter().filter(|p| p.starts_with(&inside)) {
+                        let Some(res) = self.standing(&d, &rel, t) else { continue };
+                        let f = rel.get(inside.len()..).unwrap_or("").to_string();
+                        let holder_login = self.git.tokens.get(&res.by, &h.id).and_then(|k| k.login).unwrap_or_else(|| self.who(&res.by, &h).login);
+                        match st.locks.iter().find(|l| l.path == f) {
+                            Some(l) if l.ours.as_deref() == Some(res.by.as_str()) || l.owner == holder_login => {}
+                            Some(l) => {
+                                st.lock_lost.insert(f, l.owner.clone());
+                            }
+                            None => {
+                                let _ = self.lock_op(&mut st, &h, link, &res.by, &f, true, false);
+                            }
+                        }
+                    }
                 }
-                Err(e) => st.error = Some(format!("could not read the locks: {e}")),
+                Err(e) => lock_error = Some(format!("could not read the locks: {e}")),
             }
         }
-        let d = self.dir.lock().map_err(|_| broken())?.clone();
-        let t = now();
-        let prefix = format!("{}/{tid}/{pid}", super::directory::TEAMS);
         let base = st.synced.clone();
         if let Some(remote) = remote.as_ref().filter(|r| Some(*r) != base.as_ref()) {
             let from = match &base {
@@ -724,22 +766,21 @@ impl Teams {
             st.conflicts.retain(|x| x.path != c.path);
             out.received.push(json!({"path": c.path, "commit": c.theirs.as_ref().map(|x| x.commit.clone())}));
         }
-        // Reviews that landed (or whose branch went) are done.
-        let mut kept = Vec::new();
-        for rv in std::mem::take(&mut st.reviews) {
-            let landed = remote.as_ref().is_some_and(|m| r.git(&["merge-base", "--is-ancestor", &rv.head, m]).is_ok());
-            if !landed {
-                kept.push(rv);
-            }
+        // Reviews merged or closed on the host (or that landed some other way) are done.
+        self.reviews_done_on_host(env, &mut st, &h, link, &prefix, &who);
+        let landed: Vec<Review> =
+            st.reviews.iter().filter(|rv| remote.as_ref().is_some_and(|m| r.git(&["merge-base", "--is-ancestor", &rv.head, m]).is_ok())).cloned().collect();
+        for rv in landed {
+            st.reviews.retain(|x| x.branch != rv.branch);
+            self.release_review(env, &mut st, &h, link, &prefix, &rv);
         }
-        st.reviews = kept;
         st.last_pull = t;
-        st.error = None;
+        st.error = lock_error;
         Ok((st, out))
     }
 
     fn git_actor(&self, d: &Directory, info: &Commit) -> String {
-        d.by_email(&info.email).map(str::to_string).unwrap_or_else(|| "git".into())
+        self.user_for(d, &info.email).unwrap_or_else(|| "git".into())
     }
 
     /// Their side of `p` at `remote`, kept in the versions store.
@@ -778,7 +819,7 @@ impl Teams {
         let last = commits.len().saturating_sub(1);
         for (i, c) in commits.iter().enumerate().skip(skip) {
             r.to_file(&["cat-file", "--filters", &format!("{}:{p}", c.commit)], &tmp).map_err(upstream)?;
-            let by = d.by_email(&c.email).map(str::to_string);
+            let by = self.user_for(d, &c.email);
             let author = by.is_none().then_some(c.author.as_str());
             if i < last {
                 let s = self.versions.keep(&tmp)?;
@@ -832,7 +873,7 @@ impl Teams {
                 };
                 let resp = env.store.put_file(env.store.scope(), &rel, &blob, Some(&hook))?;
                 let etag = resp.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("ETag")).map(|(_, v)| v.clone());
-                let by = d.by_email(&theirs.email).map(str::to_string);
+                let by = self.user_for(d, &theirs.email);
                 if let Some(s) = staged.into_inner()
                     && let Some(n) = self.versions.add(&rel, &s, by.as_deref(), theirs.time, theirs.message.clone(), None, etag)?
                 {
@@ -849,7 +890,7 @@ impl Teams {
     /// `POST /api/v1/git/pull/{project}`.
     pub(super) fn git_pull(&self, env: &Env, c: &Caller, path: &str) -> Result<Value, HttpError> {
         let (tid, pid, link, _) = self.linked(path)?;
-        if !self.may_at(c, path, Ability::FilesView)? {
+        if !self.may_at(c, path, Level::View)? {
             return Err(HttpError::new(404, format!("{path}: no such project")));
         }
         let _busy = self.hold(&format!("{tid}/{pid}"))?;
@@ -916,7 +957,7 @@ impl Teams {
     /// `GET /api/v1/git/status/{project}?fetch=1`.
     pub(super) fn git_status(&self, env: &Env, c: &Caller, path: &str, fetch: bool) -> Result<Value, HttpError> {
         let (tid, pid, link, _) = self.linked(path)?;
-        if !self.may_at(c, path, Ability::FilesView)? {
+        if !self.may_at(c, path, Level::View)? {
             return Err(HttpError::new(404, format!("{path}: no such project")));
         }
         let st = self.load_state(&tid, &pid);
@@ -962,7 +1003,7 @@ impl Teams {
                 json!({"path": p, "change": code.trim(), "versions": unsent})
             })
             .collect();
-        let can_sync = self.may_at(c, &prefix, Ability::FilesWrite)?;
+        let can_sync = self.may_at(c, &prefix, Level::Write)?;
         let mine = self.git.tokens.get(&c.id, &h.id);
         Ok(json!({
             "path": prefix, "host": h.id, "host_name": h.name.clone().unwrap_or_else(|| h.hostname().to_string()),
@@ -971,6 +1012,7 @@ impl Teams {
             "outgoing": rows, "conflicts": st.conflicts.iter().map(|c| self.conflict_json(c)).collect::<Vec<_>>(),
             "skipped": st.skipped, "reviews": st.reviews,
             "locks": st.locks.iter().map(|l| json!({"path": l.path, "owner": l.owner, "ours": l.ours.is_some()})).collect::<Vec<_>>(),
+            "lock_lost": st.lock_lost,
             "can": {"sync": can_sync, "pull": true, "resolve": can_sync},
             "push_as": if mine.is_some() { "you" } else if h.service().is_some() { "service" } else { "nobody" },
         }))
@@ -1001,10 +1043,10 @@ impl Teams {
     /// sends theirs for review instead.
     pub(super) fn git_sync(&self, env: &Env, c: &Caller, path: &str, args: &Value) -> Result<Value, HttpError> {
         let (tid, pid, link, _) = self.linked(path)?;
-        if !self.may_at(c, path, Ability::FilesView)? {
+        if !self.may_at(c, path, Level::View)? {
             return Err(HttpError::new(404, format!("{path}: no such project")));
         }
-        if !self.may_at(c, path, Ability::FilesWrite)? {
+        if !self.may_at(c, path, Level::Write)? {
             return Err(forbidden("syncing a project needs files.write in it"));
         }
         let message = super::arg(args, "message").unwrap_or("").trim().to_string();
@@ -1037,7 +1079,9 @@ impl Teams {
             // A manager here may land changes on the branch; anyone else sends them for review
             // when the push goes out as the service account (the host can't tell people apart).
             let manager = self.is_admin(&d, c) || d.team_roles(tid, &c.id, &c.groups).contains(&TeamRole::Manager);
-            let review_first = !who.own && !manager && !h.review_prefix.is_empty() && who.header.is_some();
+            let org = link.repo.split('/').next().unwrap_or("");
+            let everything = h.review_all.iter().any(|o| o == "*" || o.eq_ignore_ascii_case(org));
+            let review_first = !h.review_prefix.is_empty() && who.header.is_some() && (everything || (!who.own && !manager));
             let review_branch = format!("{}{}", h.review_prefix, if who.own { who.login.clone() } else { c.id.clone() });
             let target = if review_first { review_branch.clone() } else { link.branch.clone() };
             let built = self.build(env, &d, c, &r, tid, pid, &h, &st, &target, link, message)?;
@@ -1105,9 +1149,21 @@ impl Teams {
                 let pr = self.open_review(h, link, who, branch, &built.files);
                 let mut files: BTreeSet<String> = st.reviews.iter().filter(|x| &x.branch == branch).flat_map(|x| x.files.clone()).collect();
                 files.extend(built.files.iter().cloned());
-                st.reviews.retain(|x| &x.branch != branch);
                 let (number, url) = pr.unwrap_or((None, None));
-                st.reviews.push(Review { branch: branch.clone(), head: built.head.clone(), number, url, files: files.into_iter().collect(), by: c.id.clone(), since: now() });
+                let base = st.reviews.iter().find(|x| &x.branch == branch).and_then(|x| x.base.clone()).or_else(|| st.synced.clone());
+                st.reviews.retain(|x| &x.branch != branch);
+                st.reviews.push(Review {
+                    branch: branch.clone(),
+                    head: built.head.clone(),
+                    number,
+                    url,
+                    files: files.into_iter().collect(),
+                    by: c.id.clone(),
+                    since: now(),
+                    base,
+                    state: waiting(),
+                    note: String::new(),
+                });
             }
         }
         st.last_sync = now();
@@ -1140,7 +1196,7 @@ impl Teams {
                 let old = p["body"].as_str().unwrap_or("");
                 let merged: BTreeSet<String> = old
                     .split_once("waiting for approval: ")
-                    .map(|(_, l)| l.split(", ").map(str::to_string).collect())
+                    .map(|(_, l)| l.split(", ").map(str::to_string).collect::<Vec<_>>())
                     .unwrap_or_default()
                     .into_iter()
                     .chain(files.iter().cloned())
@@ -1266,7 +1322,8 @@ impl Teams {
             let by = v.by.clone().unwrap_or_else(|| c.id.clone());
             let (an, ae) = self.author_of(d, &by, h);
             let name = f.rsplit('/').next().unwrap_or(&f);
-            let msg = if v.note.is_empty() { format!("Save {name}") } else { format!("Save {name}\n\n{}", v.note) };
+            // What the person said they changed is the message; else today's default.
+            let msg = if v.note.is_empty() { format!("Save {name}") } else { v.note.clone() };
             let next = self.commit(&ix, head.as_deref(), &msg, (&an, &ae, time), (&sync_name, &sync_email))?;
             if Some(&next) != head.as_ref() {
                 tags.push((f.clone(), v.n, next.clone()));
@@ -1327,7 +1384,10 @@ impl Teams {
     }
 
     fn push(&self, r: &Repo, head: &str, branch: &str) -> Result<(), Push> {
-        match r.long(&["push", "--porcelain", "origin", &format!("{head}:refs/heads/{branch}")]) {
+        if self.lfs_here() {
+            r.long(&["lfs", "push", "origin", head]).map_err(|e| Push::Other(format!("the LFS files didn't upload: {e}")))?;
+        }
+        match r.long(&["push", "--no-verify", "--porcelain", "origin", &format!("{head}:refs/heads/{branch}")]) {
             Ok(_) => Ok(()),
             Err(e) => {
                 let low = e.to_lowercase();
@@ -1384,7 +1444,7 @@ impl Teams {
                 };
                 let resp = env.store.put_file(env.store.scope(), &name, &blob, Some(&hook))?;
                 let etag = resp.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("ETag")).map(|(_, v)| v.clone());
-                let by = d.by_email(&theirs.email).map(str::to_string);
+                let by = self.user_for(&d, &theirs.email);
                 if let Some(s) = staged.into_inner() {
                     self.versions.add(&name, &s, by.as_deref().or(Some(c.id.as_str())), theirs.time, theirs.message.clone(), None, etag)?;
                 }
@@ -1446,7 +1506,9 @@ impl Teams {
             "repo": link.repo, "host": link.host,
             "conflict": st.conflicts.iter().find(|c| c.path == inside).map(|c| self.conflict_json(c)),
             "locked_by": st.locks.iter().find(|l| l.path == inside && l.ours.is_none()).map(|l| l.owner.clone()),
+            "lock_lost_to": st.lock_lost.get(&inside),
             "unsent": unsent,
+            "review": st.reviews.iter().find(|r| r.files.contains(&inside)).map(|r| json!({"branch": r.branch, "state": r.state, "number": r.number, "url": r.url, "by": r.by, "note": r.note})),
         })
     }
 
@@ -1467,34 +1529,8 @@ impl Teams {
         let (tid, pid, link, inside) = self.linked(rel).ok()?;
         let _busy = self.hold(&format!("{tid}/{pid}")).ok()?;
         let mut st = self.load_state(&tid, &pid);
-        if !st.lockable {
-            return None;
-        }
         let h = self.git_host(&link.host).ok()?.clone();
-        let who = self.who(&c.id, &h);
-        let url = Self::lfs_url(&h, &link.repo);
-        let media = "application/vnd.git-lfs+json";
-        let said = if take {
-            let body = json!({"path": inside, "ref": {"name": format!("refs/heads/{}", link.branch)}});
-            match h.call("POST", &url, who.header.as_deref(), media, Some(&body)) {
-                Ok((_, v)) => {
-                    let id = v["lock"]["id"].as_str().unwrap_or("").to_string();
-                    st.locks.retain(|l| l.path != inside);
-                    st.locks.push(Lock { id, path: inside, owner: who.login.clone(), ours: Some(c.id.clone()) });
-                    None
-                }
-                Err(e) => Some(format!("the Git lock wasn't taken: {e}")),
-            }
-        } else {
-            let lock = st.locks.iter().find(|l| l.path == inside).cloned()?;
-            match h.call("POST", &format!("{url}/{}/unlock", lock.id), who.header.as_deref(), media, Some(&json!({"force": force || lock.ours.as_deref() != Some(c.id.as_str())}))) {
-                Ok(_) => {
-                    st.locks.retain(|l| l.id != lock.id);
-                    None
-                }
-                Err(e) => Some(format!("the Git lock wasn't released: {e}")),
-            }
-        };
+        let said = self.lock_op(&mut st, &h, &link, &c.id, &inside, take, force);
         let _ = self.save_state(&tid, &pid, &st);
         said
     }

@@ -224,6 +224,8 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("git.resolve", Gate::Path(Ability::FilesWrite), false),
     ("git.import.preview", Gate::Global, true),
     ("git.import.apply", Gate::Global, true),
+    ("git.reviews", Gate::Any, false),
+    ("git.review", Gate::Path(Ability::FilesWrite), false),
 ];
 
 impl Teams {
@@ -470,6 +472,8 @@ impl Teams {
             return Err(forbidden("this needs a personal access token made with admin tools (or a browser sign-in)"));
         }
         let if_match = args.get("_if_match").and_then(Value::as_u64).or_else(|| args.get("version").and_then(Value::as_u64));
+        // Reservations past their team's limit end here, at most once a minute.
+        self.expire_reservations(env, false);
         let ok = |v: Value| Ok((200, v));
         match op {
             "me" => ok(self.me(c)?),
@@ -524,6 +528,9 @@ impl Teams {
             "versions.compare" => ok(self.version_compare(env, c, args)?),
             "compare.status" => ok(self.compare_status(c, need(args, "id")?)?),
             "compare.cancel" => ok(self.compare_cancel(c, need(args, "id")?)?),
+            "reservations.reserve" if matches!(args.get("open"), Some(Value::Bool(true))) || arg(args, "open") == Some("true") => {
+                ok(self.reserve_on_open(env, c, need(args, "path")?)?)
+            }
             "reservations.reserve" => ok(self.reserve(env, c, need(args, "path")?)?),
             "reservations.release" => {
                 let only_mine = matches!(args.get("mine"), Some(Value::Bool(true))) || arg(args, "mine") == Some("true");
@@ -545,6 +552,8 @@ impl Teams {
             "git.resolve" => ok(self.git_resolve(env, c, need(args, "path")?, args)?),
             "git.import.preview" => ok(self.git_import_preview(env, c, args)?),
             "git.import.apply" => ok(self.git_import_apply(env, c, args)?),
+            "git.reviews" => ok(self.git_reviews(env, c)?),
+            "git.review" => ok(self.git_review(env, c, need(args, "path")?, args)?),
             "item" => {
                 let path = need(args, "path")?;
                 let mut item = self.item(env, c, path)?;
@@ -734,6 +743,8 @@ impl Teams {
             "default_role": enum_name(&t.default_role), "abilities": abilities, "link_group": t.link_group,
             "link_role": t.link_role.map(|r| enum_name(&r)), "members": t.members.iter().map(|(u, r)| (u.clone(), enum_name(r))).collect::<BTreeMap<_, _>>(),
             "projects": t.projects, "role": role.map(|r| enum_name(&r)), "effective_abilities": can, "version": d.version, "git": t.git,
+            "reservation_days": t.reservation_days.unwrap_or(directory::RESERVATION_DAYS),
+            "reserve_on_open": t.reserve_on_open,
         })
     }
 
@@ -821,6 +832,19 @@ impl Teams {
             match args.get("link_role") {
                 Some(Value::Null) => t.link_role = None,
                 Some(v) => t.link_role = Some(parse(v, "link_role")?),
+                None => {}
+            }
+            match args.get("reserve_on_open") {
+                Some(Value::Bool(b)) => t.reserve_on_open = *b,
+                Some(_) => return Err(bad("`reserve_on_open` is true or false")),
+                None => {}
+            }
+            match args.get("reservation_days") {
+                Some(Value::Null) => t.reservation_days = None,
+                Some(v) => {
+                    let days = v.as_u64().filter(|d| *d <= u64::from(directory::MAX_RESERVATION_DAYS));
+                    t.reservation_days = Some(days.ok_or_else(|| bad(format!("`reservation_days` is 0 (never) to {}", directory::MAX_RESERVATION_DAYS)))? as u32);
+                }
                 None => {}
             }
             let mut l = line("team.update", &tid);
@@ -1969,6 +1993,11 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
             set("path", path);
             op
         }
+        ("GET", ["git", "reviews"]) => "git.reviews",
+        ("POST", ["git", "review", _, ..]) => {
+            set("path", rest.strip_prefix("git/review/")?);
+            "git.review"
+        }
         ("GET", ["admin", "git", "import"]) => "git.import.preview",
         ("POST", ["admin", "git", "import"]) => "git.import.apply",
         ("GET", ["me"]) => "me",
@@ -2271,7 +2300,7 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ),
     ("compare_status", "compare.status", "How far a compare got {id}; once it's done, what changed (or why it couldn't be compared), given once."),
     ("compare_cancel", "compare.cancel", "Cancel a compare {id}."),
-    ("reservations_reserve", "reservations.reserve", "Reserve a file so nobody else saves over it {path}."),
+    ("reservations_reserve", "reservations.reserve", "Reserve a file so nobody else saves over it {path, open?}; open: true when opening it to edit, which reserves only where the team reserves on open and answers opened: edit or read_only."),
     (
         "reservations_release",
         "reservations.release",
@@ -2370,6 +2399,8 @@ mod tests {
             ("POST", "git/resolve/teams/t/p/a b.sc"),
             ("GET", "admin/git/import"),
             ("POST", "admin/git/import"),
+            ("GET", "git/reviews"),
+            ("POST", "git/review/teams/t/p"),
             ("POST", "versions/teams/t/a.sc:compare"),
             ("GET", "compare/cmp-1"),
             ("DELETE", "compare/cmp-1"),
@@ -2435,6 +2466,7 @@ mod tests {
                 "git.token.clear",
                 "git.status",
                 "git.pull",
+                "git.reviews",
             ],
             "what a Viewer may run changed: decide it here"
         );

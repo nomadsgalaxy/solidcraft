@@ -1,0 +1,36 @@
+{
+  "host": "cad",
+  "org": "research",
+  "repos": [
+    {
+      "archived": false,
+      "default_branch": "main",
+      "description": "",
+      "empty": false,
+      "full_name": "research/bracket",
+      "name": "bracket",
+      "push": true,
+      "size": 26
+    },
+    {
+      "archived": false,
+      "default_branch": "main",
+      "description": "",
+      "empty": true,
+      "full_name": "research/empty-start",
+      "name": "empty-start",
+      "push": true,
+      "size": 22
+    },
+    {
+      "archived": false,
+      "default_branch": "main",
+      "description": "",
+      "empty": false,
+      "full_name": "research/gearbox",
+      "name": "gearbox",
+      "push": true,
+      "size": 24
+    }
+  ]
+}

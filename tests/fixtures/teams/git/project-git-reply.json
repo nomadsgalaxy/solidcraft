@@ -1,0 +1,9 @@
+{
+  "git": {
+    "branch": "main",
+    "host": "cad",
+    "repo": "research/gearbox"
+  },
+  "project": "gearbox",
+  "team": "research"
+}

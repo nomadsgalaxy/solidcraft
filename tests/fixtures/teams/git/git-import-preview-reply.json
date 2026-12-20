@@ -1,0 +1,122 @@
+{
+  "as": "you",
+  "host": "cad",
+  "host_name": "CAD Git",
+  "orgs": [
+    {
+      "description": "",
+      "kind": "org",
+      "name": "Facilities",
+      "org": "facilities",
+      "people": [],
+      "repos": [
+        {
+          "action": "create",
+          "archived": false,
+          "branch": "main",
+          "description": "",
+          "empty": false,
+          "name": "floor-plan",
+          "project": "floor-plan",
+          "project_exists": false,
+          "push": true,
+          "reason": "",
+          "repo": "facilities/floor-plan",
+          "size": 24
+        }
+      ],
+      "team": "facilities",
+      "team_action": "create",
+      "team_exists": false
+    },
+    {
+      "description": "",
+      "kind": "org",
+      "name": "Materials",
+      "org": "materials",
+      "people": [],
+      "repos": [
+        {
+          "action": "create",
+          "archived": false,
+          "branch": "main",
+          "description": "",
+          "empty": false,
+          "name": "resin-tests",
+          "project": "resin-tests",
+          "project_exists": false,
+          "push": true,
+          "reason": "",
+          "repo": "materials/resin-tests",
+          "size": 23
+        }
+      ],
+      "team": "materials",
+      "team_action": "create",
+      "team_exists": false
+    },
+    {
+      "description": "",
+      "kind": "org",
+      "name": "Research",
+      "org": "research",
+      "people": [
+        {
+          "current": null,
+          "host_team": "Editors",
+          "login": "alice",
+          "name": "alice",
+          "role": "worker",
+          "user": "alice"
+        }
+      ],
+      "repos": [
+        {
+          "action": "create",
+          "archived": false,
+          "branch": "main",
+          "description": "",
+          "empty": false,
+          "name": "bracket",
+          "project": "bracket",
+          "project_exists": false,
+          "push": true,
+          "reason": "",
+          "repo": "research/bracket",
+          "size": 26
+        },
+        {
+          "action": "create",
+          "archived": false,
+          "branch": "main",
+          "description": "",
+          "empty": true,
+          "name": "empty-start",
+          "project": "empty-start",
+          "project_exists": false,
+          "push": true,
+          "reason": "",
+          "repo": "research/empty-start",
+          "size": 22
+        },
+        {
+          "action": "linked",
+          "archived": false,
+          "branch": "main",
+          "description": "",
+          "empty": false,
+          "name": "gearbox",
+          "project": "gearbox",
+          "project_exists": true,
+          "push": true,
+          "reason": "already linked to this repository",
+          "repo": "research/gearbox",
+          "size": 44
+        }
+      ],
+      "team": "research",
+      "team_action": "linked",
+      "team_exists": true
+    }
+  ]
+}

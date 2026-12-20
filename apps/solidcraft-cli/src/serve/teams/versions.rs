@@ -115,6 +115,8 @@ pub struct Versions {
     by_path: Mutex<BTreeMap<String, Record>>,
     /// When every file was last pruned.
     swept: AtomicU64,
+    /// When reservations were last checked for expiry.
+    expired: AtomicU64,
     compares: Mutex<BTreeMap<String, Arc<Job>>>,
     running: Arc<AtomicUsize>,
     serial: AtomicU64,
@@ -181,6 +183,7 @@ impl Versions {
             blobs,
             by_path: Mutex::new(by_path),
             swept: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
             compares: Mutex::new(BTreeMap::new()),
             running: Arc::new(AtomicUsize::new(0)),
             serial: AtomicU64::new(0),
@@ -296,7 +299,7 @@ impl Versions {
     }
 
     /// The files with versions.
-    fn paths(&self) -> Vec<String> {
+    pub(super) fn paths(&self) -> Vec<String> {
         self.by_path.lock().map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }
 
@@ -360,11 +363,11 @@ impl Versions {
         blob.is_file().then_some((v, blob))
     }
 
-    fn reservation(&self, rel: &str) -> Option<Reservation> {
+    pub(super) fn reservation(&self, rel: &str) -> Option<Reservation> {
         self.get(rel).reservation
     }
 
-    fn set_reservation(&self, rel: &str, r: Option<Reservation>) -> Result<(), HttpError> {
+    pub(super) fn set_reservation(&self, rel: &str, r: Option<Reservation>) -> Result<(), HttpError> {
         self.change(rel, |rec| {
             rec.reservation = r;
             Ok(())
@@ -492,7 +495,52 @@ impl Teams {
             return json!({"since": r.since, "mine": false, "hidden": true});
         }
         let name = d.users.get(&r.by).and_then(|u| u.name.clone());
-        json!({"id": r.by, "name": name, "since": r.since, "mine": r.by == c.id})
+        json!({"id": r.by, "name": name, "since": r.since, "mine": r.by == c.id, "expires": Self::expires(d, rel, r)})
+    }
+
+    /// When the reservation `r` on `rel` ends by its team's setting; `None`: it doesn't.
+    fn expires(d: &Directory, rel: &str, r: &Reservation) -> Option<u64> {
+        let team = d.teams.get(Directory::team_of(rel)?)?;
+        team.reservation_secs().map(|s| r.since.saturating_add(s))
+    }
+
+    /// Ends every reservation past its team's limit (docs/teams-api.md, "Reservations and LFS
+    /// locks"), except one on a file whose change waits in a review. Audited; the holder is told.
+    /// Runs at most once a minute unless `force`.
+    pub(super) fn expire_reservations(&self, env: &Env, force: bool) {
+        let t = now();
+        let last = self.versions.expired.load(Ordering::Relaxed);
+        if !force && t.saturating_sub(last) < 60 {
+            return;
+        }
+        if self.versions.expired.compare_exchange(last, t, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let Ok(d) = self.dir.lock().map(|d| d.clone()) else { return };
+        let held: Vec<(String, Reservation)> = self
+            .versions
+            .by_path
+            .lock()
+            .map(|m| m.iter().filter_map(|(p, r)| r.reservation.clone().map(|x| (p.clone(), x))).collect())
+            .unwrap_or_default();
+        for (rel, r) in held {
+            if Self::expires(&d, &rel, &r).is_none_or(|e| e > t) || self.git_in_review(&rel, &r.by) {
+                continue;
+            }
+            if self.versions.reservation(&rel).as_ref() != Some(&r) || self.versions.set_reservation(&rel, None).is_err() {
+                continue;
+            }
+            let mut l = line("reservation.expire", &rel);
+            if let Some(team) = Directory::team_of(&rel) {
+                l.insert("team".into(), json!(team));
+            }
+            l.insert("actor".into(), json!("expiry"));
+            l.insert("via".into(), json!("expiry"));
+            l.insert("before".into(), json!({"by": r.by, "since": r.since}));
+            let _ = self.audit.append(l, t);
+            self.act("expiry", "reservation.expire", &rel, None, json!({"holder": r.by, "since": r.since}), vec![r.by.clone()]);
+            self.git_unlock_for(env, &rel, &r.by);
+        }
     }
 
     /// Refuses to change `rel` while someone other than `c` holds it.
@@ -544,6 +592,7 @@ impl Teams {
     /// After the save `before_save` staged (the file's ETag now `etag`): the version it made,
     /// retention applied, and the caller's reservation let go when they asked (`?release=true`).
     /// Answers the version's number (`None`: no change).
+    #[allow(clippy::too_many_arguments)]
     pub fn after_save(
         &self,
         root: &Path,
@@ -552,9 +601,11 @@ impl Teams {
         staged: &Staged,
         etag: Option<String>,
         release: bool,
+        note: &str,
     ) -> Result<Option<u64>, HttpError> {
         let rel = rel.trim_matches('/');
-        let n = self.versions.add(rel, staged, Some(&c.id), now(), String::new(), None, etag)?;
+        let note: String = note.trim().chars().filter(|c| !c.is_control()).take(MAX_NOTE).collect();
+        let n = self.versions.add(rel, staged, Some(&c.id), now(), note, None, etag)?;
         if release && self.versions.reservation(rel).is_some_and(|r| r.by == c.id) {
             self.versions.set_reservation(rel, None)?;
             self.act(&c.id, "release", rel, None, Value::Null, Vec::new());
@@ -679,6 +730,8 @@ impl Teams {
     /// What `GET /item` adds for a file: its versions, its reservation, and what the caller may do
     /// with both.
     pub(super) fn item_versions(&self, c: &Caller, rel: &str) -> Result<Value, HttpError> {
+        // Before the directory lock: the Git state takes it itself.
+        let git = self.git_item(rel);
         let d = self.dir.lock().map_err(|_| broken())?;
         let t = now();
         let list = self.may_item(&d, c, rel, ItemAction::ListVersions, t);
@@ -697,7 +750,7 @@ impl Teams {
                 "release": mine,
                 "break": standing.is_some() && !mine && (self.is_admin(&d, c) || d.may_release(rel, &c.id, &c.groups, standing.as_ref().map_or("", |r| r.by.as_str()), t)),
             },
-            "git": self.git_item(rel),
+            "git": git,
         }))
     }
 
@@ -789,10 +842,12 @@ impl Teams {
             u64::from(d.settings.versions.compare_seconds)
         };
         env.store.resolve(&c.scope, &rel, false, false)?;
-        // `theirs` (0 here): the incoming side of a Git conflict.
+        // `theirs` (the incoming side of a Git conflict), `main` (the file on its project's branch)
+        // and `review:BRANCH` (on a review branch) come from Git; they're 0 in the job.
+        let git_side = |k: &str| args.get(k).and_then(Value::as_str).filter(|s| matches!(*s, "theirs" | "main") || s.starts_with("review:"));
         let number = |k: &str| -> Result<u64, HttpError> {
             let v = args.get(k);
-            if v.and_then(Value::as_str) == Some("theirs") {
+            if git_side(k).is_some() {
                 return Ok(0);
             }
             v.and_then(Value::as_u64)
@@ -808,10 +863,9 @@ impl Teams {
                     .ok_or_else(|| super::bad("`tolerance` is 0.001 to 10 mm"))?,
             ),
         };
-        let read = |n: u64| -> Result<Vec<u8>, HttpError> {
-            if n == 0 {
-                let blob = self.git_theirs_blob(&rel).ok_or_else(|| HttpError::new(404, format!("{rel}: no incoming version")))?;
-                return std::fs::read(blob).map_err(|e| HttpError::new(500, format!("{rel}: their version: {e}")));
+        let read = |k: &str, n: u64| -> Result<Vec<u8>, HttpError> {
+            if let Some(side) = git_side(k) {
+                return self.git_bytes(env, &rel, side);
             }
             let (v, blob) = self.versions.find(&rel, n).ok_or_else(|| HttpError::new(404, format!("{rel}: no version {n}")))?;
             if v.size > MAX_COMPARED {
@@ -820,7 +874,7 @@ impl Teams {
             std::fs::read(blob).map_err(|e| HttpError::new(500, format!("{rel}: version {n}: {e}")))
         };
         let (a, b) = (number("a")?, number("b")?);
-        let (bytes_a, bytes_b) = (read(a)?, read(b)?);
+        let (bytes_a, bytes_b) = (read("a", a)?, read("b", b)?);
         let busy = || HttpError::new(503, "the server is comparing other versions right now; try again in a moment").with_code("busy");
         let mut jobs = self.versions.compares.lock().map_err(|_| broken())?;
         jobs.retain(|_, j| j.outcome.lock().ok().and_then(|o| o.as_ref().map(|(_, at)| at.elapsed().as_secs() < KEEP_DONE)).unwrap_or(true));
@@ -904,6 +958,37 @@ impl Teams {
             jobs.remove(id);
         }
         Ok(json!({"job": id, "state": "cancelled", "path": job.path, "a": job.a, "b": job.b}))
+    }
+
+    /// `POST /reservations/{path}?open=true`: the caller is opening the file to edit. When its
+    /// team reserves on open, it's reserved as by [`Self::reserve`]; reserved by someone else (or
+    /// not theirs to change), it opens read-only. `opened` says which: `edit` or `read_only`.
+    pub(super) fn reserve_on_open(&self, env: &Env, c: &Caller, path: &str) -> Result<Value, HttpError> {
+        let rel = self.seen_file(env, c, path)?;
+        let t = now();
+        let (on, may) = {
+            let d = self.dir.lock().map_err(|_| broken())?;
+            let on = Directory::team_of(&rel).and_then(|tid| d.teams.get(tid)).is_some_and(|tm| tm.reserve_on_open);
+            (on, self.may_item(&d, c, &rel, ItemAction::Save, t))
+        };
+        let mut held = false;
+        let mut out = if may && on {
+            match self.reserve(env, c, &rel) {
+                Ok(v) => v,
+                Err(e) if matches!(e.code, Some("reserved" | "locked")) => {
+                    held = true;
+                    self.item_versions(c, &rel)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.item_versions(c, &rel)?
+        };
+        let theirs = held || out["reserved_by"].get("mine").is_some_and(|m| m == false);
+        out["path"] = json!(rel);
+        out["reserve_on_open"] = json!(on);
+        out["opened"] = json!(if may && !theirs { "edit" } else { "read_only" });
+        Ok(out)
     }
 
     /// `POST /reservations/{path}`: the caller reserves the file (again, when it's theirs).

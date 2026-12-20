@@ -298,6 +298,57 @@ while you hold the open file's reservation and off until you turn it on. After t
 `DELETE /api/v1/reservations/{path}?mine=true`, which only ever ends your own reservation, never
 breaks someone else's.
 
+## Git hosts
+
+A team server can keep linked projects in Git repositories on a Forgejo or Gitea host. Teams stays
+the file manager and decides who may do what. The host is where a linked project's history lives.
+[docs/design/hub-sources.md](design/hub-sources.md#git-behind-the-team-server) has the whole
+picture, and [docs/teams-api.md](teams-api.md#git-behind-the-team-server) has the calls. This is
+the part an operator sets up.
+
+Start the server with `--git FILE` (it needs Teams on: `--auth proxy` and `--state`). The file is
+TOML:
+
+```toml
+pull_minutes = 10          # how often every linked project pulls; 0: only on demand and by webhook
+git = "git"                # the git program; git lfs is used when it's installed
+
+[[host]]
+id = "work"                            # used in links and the API: a-z, 0-9 and -
+url = "https://git.example.org"
+kind = "forgejo"                       # or "gitea"
+name = "Company Git"
+service_user = "solidcraft"            # pushes for people who keep no token of their own
+service_token_file = "/run/secrets/git-service-token"
+webhook_secret_file = "/run/secrets/git-webhook-secret"
+template = "/etc/solidcraft/git-template"  # first commit of an empty repository
+template_message = "New CAD project"
+review_prefix = "work/"                # sync goes to work/<login> when main is protected
+review_all = []                        # organisations (or "*") where every change goes to review
+[host.roles]                           # host teams to Teams roles, for import
+Approvers = "manager"
+Editors = "worker"
+Owners = "manager"
+```
+
+The file names where secrets are, never the secrets: the token and webhook secret are read from
+their files each time they're needed, so rotating one is a file write. People's own tokens are kept
+in `--state/git-tokens.json` (mode 0600). They go to Git only as an `http.extraHeader`, through
+the environment, never in a URL or a config file.
+
+Each linked project's Git metadata lives in `--state/git/<team>/<project>/`, and its working tree
+is the project folder itself, so nothing extra appears in the project or the repository. Server
+copies install no Git hooks and keep lockable files writable.
+
+**Webhook.** Point the host's push webhook at `POST /api/v1/git/hook/<host id>` with the secret
+from `webhook_secret_file`. The server checks the signature (`X-Forgejo-Signature`,
+`X-Gitea-Signature` or `X-Hub-Signature-256`) and pulls the project the push was to. Without a
+webhook, the timer and the Pull button still bring changes in.
+
+**Template.** For a host whose repositories use LFS locking, put a `.gitattributes` in the
+template that marks CAD and image files as `filter=lfs diff=lfs merge=lfs -text lockable`, and a
+README. Linking a project to an empty repository commits the template first.
+
 ## The browser app with a server
 
 For browsing and desktop sign-in, see [Hub panel](hub.md).

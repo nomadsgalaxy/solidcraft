@@ -1,0 +1,48 @@
+{
+  "host": "cad",
+  "results": [
+    {
+      "created": false,
+      "ok": true,
+      "org": "research",
+      "team": "research"
+    },
+    {
+      "created": true,
+      "error": null,
+      "ok": true,
+      "project": "bracket",
+      "repo": "research/bracket",
+      "team": "research"
+    },
+    {
+      "created": true,
+      "error": null,
+      "ok": true,
+      "project": "empty-start",
+      "repo": "research/empty-start",
+      "team": "research"
+    },
+    {
+      "already": true,
+      "ok": true,
+      "project": "gearbox",
+      "repo": "research/gearbox",
+      "team": "research"
+    },
+    {
+      "created": true,
+      "ok": true,
+      "org": "facilities",
+      "team": "facilities"
+    },
+    {
+      "created": true,
+      "error": null,
+      "ok": true,
+      "project": "floor-plan",
+      "repo": "facilities/floor-plan",
+      "team": "facilities"
+    }
+  ]
+}

@@ -658,6 +658,18 @@ a part file (`.scprt`), an assembly file (`.scasm`) that links part files, and a
 - **Elsewhere:** part and assembly files.
 - **For translators:** "linked" as a component link is linked: the files point to each other.
 
+### linked project
+
+A team project whose files are also kept in one Git repository, on one branch, that the team
+server reads from and writes to when someone syncs.
+
+- **In SolidCraft:** `projects.git`, `PUT /api/v1/teams/{team}/projects/{project}/git`, the
+  project's `git` key (`host`, `repo`, `branch`).
+- **Don't use:** Git project, repo project, mirrored project.
+- **Elsewhere:** vault linked to a repository.
+- **For translators:** not a *linked design* or a *linked subassembly*; nothing is inserted.
+
+
 ### linked subassembly
 
 A linked component whose link keeps the components of the linked design as components inside it.
@@ -976,6 +988,21 @@ the feature follows its edges when the part changes.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
   distance is a length, not a reference value for light or material.
 
+### reservation
+
+A claim one person holds on a team file so that nobody else saves over it until they release it,
+someone allowed breaks it, or it ends after the team's number of days.
+
+On a linked project with Git LFS locking, the reservation and the file's LFS lock are kept the
+same.
+
+- **In SolidCraft:** `reservations.reserve`, `reservations.release`, `reserved_by`,
+  `reservation_days`, `reserve_on_open`.
+- **Don't use:** lock (that's the Git host's), checkout, check-out.
+- **Elsewhere:** check-out, lock, reservation.
+- **For translators:** not booking a time; it's holding a file.
+
+
 ### restore state
 
 The unsuppress mode in which unsuppressing a feature in the 2D Timeline leaves suppressed the
@@ -986,6 +1013,18 @@ dependents that were suppressed separately there in the same session.
 - **Don't use:** restore, undo suppression.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
+
+### review (of a change)
+
+A set of saved changes to a linked project that waits on its own branch for someone allowed to
+approve it, who approves it, sends it back with a note, or sees it withdrawn by its author.
+
+- **In SolidCraft:** `git.reviews`, `git.review` (`approve`, `send_back`, `withdraw`), the
+  host's `review_prefix` and `review_all`.
+- **Don't use:** merge request, change request, pull request (that's the host's record of it).
+- **Elsewhere:** pull request, merge request, approval.
+- **For translators:** not a *design review* or a *model note*.
+
 
 ### rigid occurrence
 
@@ -1197,6 +1236,17 @@ parameters and a production-process symbol.
   standard, parameter limits, lay, process note and all-round intent.
 - **Don't use:** appearance, render material.
 - **For translators:** describes manufactured geometry and acceptance requirements.
+
+### sync (of a linked project)
+
+Sending the saved changes of a linked project to its Git repository as commits, after bringing in
+what changed there, only when someone asks for it.
+
+- **In SolidCraft:** `git.sync`, `git.pull` (bringing in only), `POST /api/v1/git/sync/{project}`.
+- **Don't use:** push (that's one step of it), publish, upload, check-in.
+- **Elsewhere:** check-in, synchronise, commit and push.
+- **For translators:** not syncing settings or a cloud drive.
+
 
 ### tab and slot
 

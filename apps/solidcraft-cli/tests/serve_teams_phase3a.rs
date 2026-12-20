@@ -53,6 +53,10 @@ fn start(root: &Path) -> Server {
 const SERVER_TOKEN: &str = "0123456789abcdef0123456789abcdef-test-token";
 
 fn start_with(root: &Path, token: Option<&str>) -> Server {
+    start_args(root, token, &[])
+}
+
+fn start_args(root: &Path, token: Option<&str>, extra: &[&str]) -> Server {
     std::fs::write(root.join("access.toml"), "admins = [\"boss@example.com\"]\n").unwrap();
     std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
@@ -65,6 +69,7 @@ fn start_with(root: &Path, token: Option<&str>) -> Server {
         .arg(root.join("state"))
         .arg("--proxy-secret-file")
         .arg(root.join("proxy-secret"))
+        .args(extra)
         .env_remove("SOLIDCRAFT_SERVE_TOKEN")
         .envs(token.map(|t| ("SOLIDCRAFT_SERVE_TOKEN", t)))
         .env("SOLIDCRAFT_GPU", "cpu")
@@ -726,7 +731,20 @@ fn the_hub_sees_who_has_a_file_open_and_which_designs_use_it() {
     let guest = call(a, "gus", "GET", &format!("/api/v1/item/{guest_file}"), Value::Null).json();
     assert_eq!((guest["opened_by"].clone(), guest["opened_by_hidden"].clone()), (json!([]), json!(1)), "{guest}");
 
+    // A design saved outside the Hub (in a Git checkout, say) links its parts by a path next to
+    // it: that resolves from where the design is on the server.
+    let mut beside: Value = serde_json::from_str(&design_inserting(bracket)).unwrap();
+    for link in beside["links"].as_object_mut().unwrap().values_mut() {
+        link.as_object_mut().unwrap().remove("reference");
+        link["path"] = json!("../bracket.solidcraft");
+    }
+    ok(&call(a, "boss", "POST", "/api/v1/teams/alpha/projects", json!({"id": "sub", "name": "Sub", "private": false})), "sub");
+    put("teams/alpha/sub/frame-git.solidcraft", &beside.to_string());
+    let frame = call(a, "cat", "GET", "/api/v1/item/teams/alpha/sub/frame-git.solidcraft", Value::Null).json();
+    assert_eq!(frame["uses"][0]["path"], json!(bracket), "{frame}");
+
     // A save that drops the insert takes the frame out of Used in.
+    put("teams/alpha/sub/frame-git.solidcraft", &part.doc.to_json_checked().unwrap());
     put("teams/alpha/frame.solidcraft", &part.doc.to_json_checked().unwrap());
     let cat = call(a, "cat", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
     assert_eq!((cat["used_in"].clone(), cat["used_in_hidden"].clone()), (json!([]), json!(1)), "{cat}");
@@ -973,6 +991,190 @@ fn saves_keep_versions_and_a_reservation_keeps_others_from_saving_over_it() {
     pinned_reply("compare-no-preview-reply.json", &failed);
     let info = call(a, "ann", "GET", "/api/v1/info", Value::Null).json();
     assert_eq!((info["capabilities"]["reservations"].clone(), info["capabilities"]["versions"]["compare"].clone()), (json!(true), json!(true)));
+}
+
+/// The server's `versions.json`, wherever under `--state` it lives.
+fn versions_file(dir: &Path) -> PathBuf {
+    fn find(d: &Path) -> Option<PathBuf> {
+        for e in std::fs::read_dir(d).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if let Some(f) = find(&p) {
+                    return Some(f);
+                }
+            } else if p.file_name().is_some_and(|n| n == "versions.json") {
+                return Some(p);
+            }
+        }
+        None
+    }
+    find(&dir.join("state")).expect("versions.json under the state folder")
+}
+
+#[test]
+fn opening_to_edit_reserves_where_the_team_says_and_old_reservations_end() {
+    let dir = TempDir::new("reserve-open");
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    people(a);
+    ok(&call(a, "boss", "POST", "/api/v1/admin/users", json!({"id": "dan", "name": "DAN", "emails": ["dan@example.com"]})), "dan");
+    ok(&call(a, "boss", "PUT", "/api/v1/teams/alpha/members/dan", json!({"role": "worker"})), "worker");
+    let bracket = "teams/alpha/bracket.solidcraft";
+    let open = |user: &str| call(a, user, "POST", &format!("/api/v1/reservations/{bracket}?open=true"), Value::Null);
+
+    // A save with a note: the note is the version's.
+    let saved = as_person(a, "ann", "PUT", &format!("/api/v1/files/{bracket}?note=Thicker%20flange"), &saved_box(5.0), "application/octet-stream");
+    ok(&saved, "save with a note");
+    let list = call(a, "ann", "GET", &format!("/api/v1/versions/{bracket}"), Value::Null).json();
+    assert_eq!(list["versions"][0]["note"], json!("Thicker flange"), "{list}");
+
+    // Off by default: opening reserves nothing.
+    let team = call(a, "ann", "GET", "/api/v1/teams/alpha", Value::Null).json();
+    assert_eq!((team["reserve_on_open"].clone(), team["reservation_days"].clone()), (json!(false), json!(7)), "{team}");
+    let first = open("ann").json();
+    assert_eq!((first["opened"].clone(), first["reserved_by"].clone(), first["reserve_on_open"].clone()), (json!("edit"), Value::Null, json!(false)), "{first}");
+
+    // On: opening to edit reserves; someone else then opens it read-only, told who has it.
+    assert_eq!(call(a, "ann", "PATCH", "/api/v1/teams/alpha", json!({"reserve_on_open": true})).status, 403, "a worker can't change it");
+    ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha", json!({"reserve_on_open": true})), "turn it on");
+    assert_eq!(call(a, "boss", "PATCH", "/api/v1/teams/alpha", json!({"reserve_on_open": "yes"})).status, 400);
+    let mine = open("ann").json();
+    assert_eq!((mine["opened"].clone(), mine["reserved_by"]["mine"].clone()), (json!("edit"), json!(true)), "{mine}");
+    let theirs = open("dan").json();
+    assert_eq!((theirs["opened"].clone(), theirs["reserved_by"]["name"].clone()), (json!("read_only"), json!("ANN")), "{theirs}");
+    pinned_reply("reserve-on-open-reply.json", &theirs);
+    // A viewer opens read-only and reserves nothing.
+    assert_eq!(open("cat").json()["opened"], json!("read_only"));
+    // Closing lets it go (what the app sends on close); then Dan gets it.
+    ok(&call(a, "ann", "DELETE", &format!("/api/v1/reservations/{bracket}?mine=true"), Value::Null), "close");
+    assert_eq!(open("dan").json()["reserved_by"]["mine"], json!(true));
+
+    // Expiry: a reservation older than the team's days ends on the next call, audited, and the
+    // holder is told; 0 keeps it for good.
+    let set_since = |since: u64| {
+        let f = versions_file(&dir.0);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v[bracket]["reservation"]["since"] = json!(since);
+        std::fs::write(&f, v.to_string()).unwrap();
+    };
+    let expires = open("dan").json()["reserved_by"]["expires"].clone();
+    assert!(expires.as_u64().is_some(), "the holder sees when it ends: {expires}");
+    drop(s);
+    set_since(1000);
+    let s = start(&dir.0);
+    let a = s.addr.as_str();
+    let item = call(a, "ann", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
+    assert_eq!(item["reserved_by"], Value::Null, "8 days on, it's gone: {item}");
+    let audit = call(a, "boss", "GET", "/api/v1/admin/audit?action=reservation.expire", Value::Null).json();
+    assert_eq!(audit.as_array().map(Vec::len), Some(1), "{audit}");
+    assert_eq!((audit[0]["target"].clone(), audit[0]["before"]["by"].clone()), (json!(bracket), json!("dan")), "{audit}");
+    let told = call(a, "dan", "GET", "/api/v1/notifications", Value::Null).json();
+    assert!(told.to_string().contains("reservation.expire"), "{told}");
+    pinned_reply("reservation-expired-notifications-reply.json", &told);
+    // 0 days: never.
+    ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha", json!({"reservation_days": 0})), "never");
+    assert_eq!(call(a, "boss", "PATCH", "/api/v1/teams/alpha", json!({"reservation_days": 99999})).status, 400);
+    ok(&call(a, "dan", "POST", &format!("/api/v1/reservations/{bracket}"), Value::Null), "dan reserves");
+    drop(s);
+    set_since(1000);
+    let s = start(&dir.0);
+    let item = call(&s.addr, "ann", "GET", &format!("/api/v1/item/{bracket}"), Value::Null).json();
+    assert_eq!((item["reserved_by"]["id"].clone(), item["reserved_by"]["expires"].clone()), (json!("dan"), Value::Null), "{item}");
+}
+
+/// Runs `git` in `dir` with a fixed identity and no user or system config.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Ann Example")
+        .env("GIT_AUTHOR_EMAIL", "ann@example.com")
+        .env("GIT_COMMITTER_NAME", "Ann Example")
+        .env("GIT_COMMITTER_EMAIL", "ann@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_linked_project_syncs_with_plain_git_and_keeps_both_sides_of_a_conflict() {
+    let dir = TempDir::new("git-file");
+    // A host that's a folder of bare repositories: plain Git, no API, no LFS locks.
+    let host = dir.0.join("host");
+    let bare = host.join("acme/widget.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    let tool = dir.0.join("tool");
+    git(&dir.0, &["clone", "-q", bare.to_str().unwrap(), tool.to_str().unwrap()]);
+    let (one, two, three) = (saved_box(5.0), saved_box(8.0), saved_box(11.0));
+    std::fs::write(tool.join("plate.solidcraft"), &one).unwrap();
+    git(&tool, &["add", "."]);
+    git(&tool, &["commit", "-qm", "Plate"]);
+    git(&tool, &["push", "-q", "origin", "main"]);
+    std::fs::write(
+        dir.0.join("git.toml"),
+        format!("pull_minutes = 0\n[[host]]\nid = \"local\"\nurl = \"file://{}\"\nname = \"Local Git\"\n", host.display()),
+    )
+    .unwrap();
+    let git_toml = dir.0.join("git.toml");
+    let s = start_args(&dir.0, None, &["--git", git_toml.to_str().unwrap()]);
+    let a = s.addr.as_str();
+    people(a);
+    ok(&call(a, "boss", "POST", "/api/v1/teams/alpha/projects", json!({"id": "widget", "name": "Widget", "private": false})), "project");
+    let linked = call(a, "boss", "PUT", "/api/v1/teams/alpha/projects/widget/git", json!({"host": "local", "repo": "acme/widget"}));
+    ok(&linked, "link");
+    assert_eq!(linked.json()["git"]["branch"], json!("main"), "{}", linked.text());
+    let plate = "teams/alpha/widget/plate.solidcraft";
+
+    // Linking brought the file in as a version with its commit, by the matching Teams user.
+    let v = call(a, "ann", "GET", &format!("/api/v1/versions/{plate}"), Value::Null).json();
+    assert_eq!((v["versions"][0]["by"]["id"].clone(), v["versions"][0]["commit"].is_string()), (json!("ann"), true), "{v}");
+    assert_eq!(as_person(a, "ann", "GET", &format!("/api/v1/files/{plate}"), b"", "").body, one);
+
+    // A save is not a push; Sync sends it, with the note as the message and the saver as author.
+    ok(&as_person(a, "ann", "PUT", &format!("/api/v1/files/{plate}?note=Taller%20plate"), &two, "application/octet-stream"), "save");
+    git(&tool, &["fetch", "-q"]);
+    assert_eq!(git(&tool, &["rev-list", "--count", "origin/main"]).trim(), "1", "saving pushes nothing");
+    let status = call(a, "ann", "GET", "/api/v1/git/status/teams/alpha/widget", Value::Null).json();
+    assert_eq!(status["outgoing"][0]["path"], json!("plate.solidcraft"), "{status}");
+    assert_eq!(call(a, "cat", "POST", "/api/v1/git/sync/teams/alpha/widget", json!({})).status, 403, "a viewer can't sync");
+    ok(&call(a, "ann", "POST", "/api/v1/git/sync/teams/alpha/widget", json!({})), "sync");
+    git(&tool, &["pull", "-q", "--ff-only"]);
+    assert_eq!(git(&tool, &["log", "-1", "--format=%an <%ae>|%s", "--", "plate.solidcraft"]).trim(), "ANN <ann@example.com>|Taller plate");
+    assert_eq!(std::fs::read(tool.join("plate.solidcraft")).unwrap(), two);
+
+    // Someone pushes with plain Git: a pull makes it a version, with no conflict.
+    std::fs::write(tool.join("plate.solidcraft"), &three).unwrap();
+    std::fs::write(tool.join("plate.step"), b"ISO-10303-21;\n").unwrap();
+    git(&tool, &["add", "."]);
+    git(&tool, &["commit", "-qm", "Even taller"]);
+    git(&tool, &["push", "-q", "origin", "main"]);
+    ok(&call(a, "ann", "POST", "/api/v1/git/pull/teams/alpha/widget", json!({})), "pull");
+    assert_eq!(as_person(a, "ann", "GET", &format!("/api/v1/files/{plate}"), b"", "").body, three);
+    let v = call(a, "ann", "GET", &format!("/api/v1/versions/{plate}"), Value::Null).json();
+    assert_eq!(v["versions"][0]["note"], json!("Even taller"), "{v}");
+    assert!(dir.0.join("data/teams/alpha/widget/plate.step").is_file(), "the other tool's file comes along");
+
+    // Both sides change it: the sync keeps both and marks a conflict; nothing is merged.
+    ok(&as_person(a, "ann", "PUT", &format!("/api/v1/files/{plate}"), &one, "application/octet-stream"), "save again");
+    std::fs::write(tool.join("plate.solidcraft"), &two).unwrap();
+    git(&tool, &["commit", "-qam", "Back to eight"]);
+    git(&tool, &["push", "-q", "origin", "main"]);
+    let synced = call(a, "ann", "POST", "/api/v1/git/sync/teams/alpha/widget", json!({})).json();
+    assert_eq!(synced["new_conflicts"], json!(["plate.solidcraft"]), "{synced}");
+    assert_eq!(as_person(a, "ann", "GET", &format!("/api/v1/files/{plate}?version=theirs"), b"", "").body, two);
+    assert_eq!(as_person(a, "ann", "GET", &format!("/api/v1/files/{plate}"), b"", "").body, one, "ours untouched");
+    // Keep both: theirs lands next to ours, and both go out at the next sync.
+    ok(&call(a, "ann", "POST", &format!("/api/v1/git/resolve/{plate}"), json!({"choice": "both"})), "keep both");
+    ok(&call(a, "ann", "POST", "/api/v1/git/sync/teams/alpha/widget", json!({})), "sync both");
+    git(&tool, &["pull", "-q", "--ff-only"]);
+    assert_eq!(std::fs::read(tool.join("plate.solidcraft")).unwrap(), one);
+    let names = git(&tool, &["ls-files"]);
+    assert!(names.lines().any(|n| n.starts_with("plate (conflict") && n.ends_with(".solidcraft")), "{names}");
+    assert_eq!(git(&tool, &["log", "-1", "--format=%P"]).split_whitespace().count(), 1, "no merge commits");
 }
 
 #[test]

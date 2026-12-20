@@ -1,0 +1,30 @@
+{
+  "reviews": [
+    {
+      "base": "0dd9f14e6da4aad67448d3e1851241a14229a2c2",
+      "blocked": null,
+      "branch": "work/alice",
+      "by": {
+        "id": "alice",
+        "name": "Alice Example"
+      },
+      "can": {
+        "approve": true,
+        "send_back": true,
+        "withdraw": false
+      },
+      "files": [
+        "arm.solidcraft"
+      ],
+      "head": "315692577971947303ee4f90d1a10b9e0ed17a39",
+      "note": "",
+      "number": 1,
+      "project": "teams/research/gearbox",
+      "project_name": "Gearbox",
+      "repo": "research/gearbox",
+      "since": 1797730133,
+      "state": "waiting",
+      "url": "http://localhost:3300/research/gearbox/pulls/1"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "notifications": [
+    {
+      "actor": "expiry",
+      "detail": {
+        "holder": "dan",
+        "since": 1000
+      },
+      "kind": "reservation.expire",
+      "path": "teams/alpha/bracket.solidcraft",
+      "seq": 6,
+      "team": "alpha",
+      "time": 1797728414,
+      "to": null,
+      "unread": true
+    }
+  ],
+  "unread": 1
+}

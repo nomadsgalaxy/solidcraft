@@ -1,0 +1,25 @@
+{
+  "branch": "main",
+  "can": {
+    "pull": true,
+    "resolve": true,
+    "sync": true
+  },
+  "conflicts": [],
+  "error": null,
+  "host": "cad",
+  "host_name": "CAD Git",
+  "incoming": [],
+  "last_pull": 1797730117,
+  "last_sync": 0,
+  "lock_lost": {},
+  "locks": [],
+  "outgoing": [],
+  "path": "teams/research/gearbox",
+  "push_as": "you",
+  "repo": "research/gearbox",
+  "reviews": [],
+  "skipped": {},
+  "synced": "7945dd36d2026a2b9be5a68b39382ff8f9a07576",
+  "url": "http://localhost:3300/research/gearbox"
+}

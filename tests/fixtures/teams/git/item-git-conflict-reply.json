@@ -1,0 +1,91 @@
+{
+  "can": {
+    "comment": true,
+    "delete": true,
+    "download": true,
+    "edit": true,
+    "link_download": true,
+    "link_view": true,
+    "manage_comments": true,
+    "move": true,
+    "share_needs_approval": false,
+    "share_read": true,
+    "share_view": true,
+    "share_write": true,
+    "transfer_owner": true,
+    "view": true
+  },
+  "git": {
+    "conflict": {
+      "deleted_here": false,
+      "deleted_there": false,
+      "kind": "changed",
+      "path": "housing.solidcraft",
+      "since": 1797730124,
+      "theirs": {
+        "author": "Bob Example",
+        "commit": "6419a5da21a90d4be4935cd14af7f2b18a4237e4",
+        "message": "Thicker wall",
+        "time": 1797730123
+      }
+    },
+    "host": "cad",
+    "lock_lost_to": null,
+    "locked_by": null,
+    "repo": "research/gearbox",
+    "review": null,
+    "unsent": 1
+  },
+  "kind": "file",
+  "links": [],
+  "name": "housing.solidcraft",
+  "opened_by": [],
+  "opened_by_hidden": 0,
+  "owner": null,
+  "path": "teams/research/gearbox/housing.solidcraft",
+  "reserved_by": null,
+  "team": "research",
+  "used_in": [],
+  "used_in_hidden": 0,
+  "uses": [],
+  "uses_hidden": 0,
+  "version_can": {
+    "break": false,
+    "list": true,
+    "open": true,
+    "release": false,
+    "reserve": true,
+    "restore": true
+  },
+  "version_count": 2,
+  "versions": [
+    {
+      "author": null,
+      "by": {
+        "id": "alice",
+        "name": "Alice Example"
+      },
+      "commit": null,
+      "current": true,
+      "note": "",
+      "restored_from": null,
+      "size": 3883,
+      "time": 1797730123,
+      "version": 2
+    },
+    {
+      "author": null,
+      "by": {
+        "id": "alice",
+        "name": "Alice Example"
+      },
+      "commit": "7945dd36d2026a2b9be5a68b39382ff8f9a07576",
+      "current": false,
+      "note": "Housing and arm from the old project",
+      "restored_from": null,
+      "size": 3881,
+      "time": 1797700962,
+      "version": 1
+    }
+  ]
+}

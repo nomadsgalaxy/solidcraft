@@ -1,0 +1,38 @@
+{
+  "git": null,
+  "opened": "read_only",
+  "path": "teams/alpha/bracket.solidcraft",
+  "reserve_on_open": true,
+  "reserved_by": {
+    "expires": 1798333214,
+    "id": "ann",
+    "mine": false,
+    "name": "ANN",
+    "since": 1797728414
+  },
+  "version_can": {
+    "break": false,
+    "list": true,
+    "open": true,
+    "release": false,
+    "reserve": false,
+    "restore": false
+  },
+  "version_count": 1,
+  "versions": [
+    {
+      "author": null,
+      "by": {
+        "id": "ann",
+        "name": "ANN"
+      },
+      "commit": null,
+      "current": true,
+      "note": "Thicker flange",
+      "restored_from": null,
+      "size": 32023,
+      "time": 1797728414,
+      "version": 1
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "branch": "main",
+  "can": {
+    "pull": true,
+    "resolve": true,
+    "sync": true
+  },
+  "conflicts": [
+    {
+      "deleted_here": false,
+      "deleted_there": false,
+      "kind": "changed",
+      "path": "housing.solidcraft",
+      "since": 1797730124,
+      "theirs": {
+        "author": "Bob Example",
+        "commit": "6419a5da21a90d4be4935cd14af7f2b18a4237e4",
+        "message": "Thicker wall",
+        "time": 1797730123
+      }
+    }
+  ],
+  "error": null,
+  "host": "cad",
+  "host_name": "CAD Git",
+  "last_pull": 1797730124,
+  "last_sync": 1797730124,
+  "lock_lost": {},
+  "locks": [],
+  "new_conflicts": [
+    "housing.solidcraft"
+  ],
+  "outgoing": [],
+  "path": "teams/research/gearbox",
+  "push_as": "you",
+  "received": [],
+  "repo": "research/gearbox",
+  "reviews": [],
+  "sent": [],
+  "skipped": {},
+  "synced": "6419a5da21a90d4be4935cd14af7f2b18a4237e4",
+  "url": "http://localhost:3300/research/gearbox"
+}
