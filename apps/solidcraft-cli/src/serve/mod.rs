@@ -50,7 +50,7 @@ const DEFAULT_MAX_UPLOAD: u64 = 256 << 20;
 /// The largest JSON body of a token call.
 const MAX_SMALL_BODY: u64 = 4096;
 
-pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --pdm on --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] [--public-origin URL] ...\n      (the PDM, off unless --pdm on or SOLIDCRAFT_PDM=on: several people sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
+pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --pdm on --auth oidc --dir FOLDER --state DIR --public-origin URL --oidc-issuer URL --oidc-client-id ID\n                      [--oidc-client-secret-file FILE] [--oidc-scope SCOPE]... [--oidc-groups-claim groups] [--trusted-proxy IP]... ...\n      (the PDM with the built-in sign-in: serve signs people in itself through an OpenID Connect provider, which sends\n       them back to URL/auth/callback; people are kept in Teams, linked to who they are at the provider)\n  solidcraft-cli serve --pdm on --auth proxy --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] [--public-origin URL] ...\n      (the PDM, off unless --pdm on or SOLIDCRAFT_PDM=on: several people sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
 
 const OPTIONS: &[&str] = &[
     "--dir",
@@ -73,6 +73,11 @@ const OPTIONS: &[&str] = &[
     "--user-sessions",
     "--pdm",
     "--public-origin",
+    "--oidc-issuer",
+    "--oidc-client-id",
+    "--oidc-client-secret-file",
+    "--oidc-scope",
+    "--oidc-groups-claim",
 ];
 /// The PDM switch's environment variable: `on` or `off`, like `--pdm`.
 pub const PDM_ENV: &str = "SOLIDCRAFT_PDM";
@@ -81,9 +86,15 @@ const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no
 #[cfg(feature = "teams")]
 const MAX_TEAMS_BODY: u64 = 1 << 20;
 
-/// Several people (`--auth proxy`).
+/// Several people (`--auth oidc` or `--auth proxy`).
 struct People {
-    proxy: auth::Proxy,
+    /// `--auth proxy`: how the proxy in front is believed.
+    proxy: Option<auth::Proxy>,
+    /// `--auth oidc`: the provider serve signs people in with.
+    #[cfg(feature = "teams")]
+    oidc: Option<auth::oidc::Oidc>,
+    /// `--trusted-proxy`: the reverse proxies whose `X-Forwarded-For` is believed.
+    trusted: Vec<std::net::IpAddr>,
     access: access::Access,
     tokens: auth::Tokens,
     /// `--state DIR/audit.log`: one JSON line per change anyone makes.
@@ -175,14 +186,29 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("on") => true,
         Some(other) => return Err(format!("serve: --pdm {other}: `on` or `off` (or {PDM_ENV})")),
     };
-    let proxy_mode = match (one("--auth")?, pdm) {
+    // Without --auth, the PDM signs people in through the provider --oidc-issuer names, else
+    // behind the proxy, as before there was a choice.
+    let oidc_flags = ["--oidc-issuer", "--oidc-client-id", "--oidc-client-secret-file", "--oidc-scope", "--oidc-groups-claim"];
+    let given_oidc = oidc_flags.iter().find(|f| args.iter().any(|a| a == *f));
+    let (proxy_mode, oidc_mode) = match (one("--auth")?, pdm) {
         (Some("token"), true) => return Err("serve: --pdm on is several people signing in: leave out --auth token".into()),
-        (Some("proxy"), false) => {
-            return Err("serve: the PDM is off: --auth proxy is part of it, so add --pdm on (or SOLIDCRAFT_PDM=on)".into());
+        (Some(a @ ("proxy" | "oidc")), false) => {
+            return Err(format!("serve: the PDM is off: --auth {a} is part of it, so add --pdm on (or SOLIDCRAFT_PDM=on)"));
         }
-        (None | Some("token" | "proxy"), on) => on,
-        (Some(other), _) => return Err(format!("serve: --auth {other}: `token` (one token, the default) or `proxy` (several people)")),
+        (Some("oidc"), true) => (true, true),
+        (None, true) => (true, given_oidc.is_some()),
+        (None | Some("token" | "proxy"), on) => (on, false),
+        (Some(other), _) => {
+            return Err(format!(
+                "serve: --auth {other}: `token` (one token, the default), `oidc` (several people, signed in by serve) or `proxy` (several people, signed in by a proxy in front)"
+            ));
+        }
     };
+    if let Some(f) = given_oidc
+        && !oidc_mode
+    {
+        return Err(format!("serve: {f} is for --auth oidc (with --pdm on)"));
+    }
     if pdm && !cfg!(feature = "teams") {
         return Err("serve: this build has no PDM (the `teams` cargo feature)".into());
     }
@@ -200,9 +226,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !proxy_mode && let Some(f) = people_flags.iter().find(|f| args.iter().any(|a| a == *f)) {
         return Err(format!("serve: {f} is for several people, part of the PDM: add --pdm on"));
     }
+    if oidc_mode {
+        if let Some(f) = ["--proxy-secret-file", "--user-header", "--groups-header"].iter().find(|f| args.iter().any(|a| a == *f)) {
+            return Err(format!("serve: {f} is for --auth proxy; with --auth oidc serve signs people in itself"));
+        }
+        if !teams_on {
+            return Err("serve: --auth oidc keeps people in Teams: leave out --no-teams".into());
+        }
+    }
     let token = if proxy_mode {
         if args.iter().any(|a| a == "--no-token") {
-            return Err("serve: --no-token and --auth proxy: people sign in at the proxy, so there is no token to leave out".into());
+            return Err("serve: --no-token with several people: they sign in, so there is no token to leave out".into());
         }
         // Optional here: an admin token for the operator's own agents.
         if one("--token-file")?.is_some() || std::env::var(TOKEN_ENV).is_ok_and(|t| !t.is_empty()) {
@@ -243,10 +277,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let max_sessions = number("--max-sessions", 4, 256)? as usize;
     let per_user = if proxy_mode { number("--user-sessions", 2, 256)? as usize } else { max_sessions };
+    let public_origin = one("--public-origin")?.map(public_origin_of).transpose()?;
     let people = if proxy_mode {
-        let need = |name: &str| one(name)?.ok_or_else(|| format!("serve: --auth proxy needs {name}"));
-        let secret = read_secret(need("--proxy-secret-file")?)?;
-        let trusted = match crate::flags(args, "--trusted-proxy") {
+        let mode = if oidc_mode { "oidc" } else { "proxy" };
+        let need = |name: &str| one(name)?.ok_or_else(|| format!("serve: --auth {mode} needs {name}"));
+        let proxy_secret = if oidc_mode { None } else { Some(read_secret("--proxy-secret-file", need("--proxy-secret-file")?, MIN_TOKEN)?) };
+        let trusted: Vec<std::net::IpAddr> = match crate::flags(args, "--trusted-proxy") {
             t if t.is_empty() => vec![std::net::Ipv4Addr::LOCALHOST.into(), std::net::Ipv6Addr::LOCALHOST.into()],
             t => t.iter().map(|ip| ip.parse().map_err(|_| format!("serve: --trusted-proxy {ip}: an IP address"))).collect::<Result<_, String>>()?,
         };
@@ -265,13 +301,40 @@ pub fn run(args: &[String]) -> Result<(), String> {
         };
         let tokens = auth::Tokens::open(&state).map_err(|e| format!("serve: {e}"))?;
         tokens.resolve_users(|user| access.resolve(user));
-        Some(People {
-            proxy: auth::Proxy {
+        let proxy = match proxy_secret {
+            None => None,
+            Some(secret) => Some(auth::Proxy {
                 secret: digest(&secret),
                 user_header: header("--user-header", auth::DEFAULT_USER_HEADER)?,
                 groups_header: header("--groups-header", auth::DEFAULT_GROUPS_HEADER)?,
-                trusted,
-            },
+                trusted: trusted.clone(),
+            }),
+        };
+        #[cfg(feature = "teams")]
+        let oidc = if oidc_mode {
+            let origin =
+                public_origin.clone().ok_or("serve: --auth oidc needs --public-origin: the provider sends people back to <it>/auth/callback")?;
+            let scopes: Vec<String> = match crate::flags(args, "--oidc-scope") {
+                s if s.is_empty() => auth::oidc::DEFAULT_SCOPES.iter().map(|s| s.to_string()).collect(),
+                s => s.iter().map(|s| s.to_string()).collect(),
+            };
+            let settings = auth::oidc::Settings {
+                issuer: need("--oidc-issuer")?.to_string(),
+                client_id: need("--oidc-client-id")?.to_string(),
+                client_secret: one("--oidc-client-secret-file")?.map(|f| read_secret("--oidc-client-secret-file", f, 1)).transpose()?,
+                origin,
+                groups_claim: one("--oidc-groups-claim")?.unwrap_or(auth::oidc::DEFAULT_GROUPS_CLAIM).to_string(),
+                scopes,
+            };
+            Some(auth::oidc::Oidc::new(settings, &state).map_err(|e| format!("serve: {e}"))?)
+        } else {
+            None
+        };
+        Some(People {
+            proxy,
+            #[cfg(feature = "teams")]
+            oidc,
+            trusted,
             access,
             tokens,
             audit: state.join(AUDIT_FILE),
@@ -287,7 +350,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some(v) => solidcraft_engine::io::limits::parse_flag(v).map_err(|e| format!("serve: --max-upload: {e}"))?,
     };
     let allow_origins: Vec<String> = crate::flags(args, "--allow-origin").into_iter().map(|o| o.trim_end_matches('/').to_ascii_lowercase()).collect();
-    let public_origin = one("--public-origin")?.map(public_origin_of).transpose()?;
     let plugins = args.iter().any(|a| a == "--allow-plugins");
     if !plugins {
         // No plugins folder is read: none can load, from a design or a call.
@@ -358,6 +420,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         config.store.root().display(),
         config.open.as_deref().map(|n| format!(", opening {n}")).unwrap_or_default(),
         match (&config.people, config.token_digest) {
+            (Some(p), _) if p.proxy.is_none() => ", several people (--auth oidc), Teams at /teams",
             (Some(_), _) if config.teams_on() => ", several people (--auth proxy), Teams at /teams",
             (Some(_), _) => ", several people (--auth proxy)",
             (None, None) => ", no token: this computer only",
@@ -420,13 +483,18 @@ fn read_token(file: Option<&str>) -> Result<String, String> {
     Ok(token)
 }
 
-/// The proxy's shared secret from `path`: its first line, at least [`MIN_TOKEN`] characters.
-fn read_secret(path: &str) -> Result<String, String> {
-    let bytes = solidcraft_engine::io::vfs::read(path, 64 << 10).map_err(|e| format!("serve: --proxy-secret-file {path}: {e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("serve: --proxy-secret-file {path}: not text"))?;
+/// A secret from file `path` (given as `flag`): its first line, at least `min` characters. The
+/// proxy's secret is ours to choose; a provider's client secret is whatever the provider issued.
+fn read_secret(flag: &str, path: &str, min: usize) -> Result<String, String> {
+    let bytes = solidcraft_engine::io::vfs::read(path, 64 << 10).map_err(|e| format!("serve: {flag} {path}: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("serve: {flag} {path}: not text"))?;
     let secret = text.lines().next().unwrap_or("").trim().to_string();
-    if secret.chars().count() < MIN_TOKEN || secret.len() > MAX_TOKEN || secret.chars().any(|c| c.is_control() || c == ' ') {
-        return Err(format!("serve: --proxy-secret-file {path}: at least {MIN_TOKEN} visible characters, such as `openssl rand -hex 32`"));
+    if secret.chars().count() < min || secret.len() > MAX_TOKEN || secret.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(if min > 1 {
+            format!("serve: {flag} {path}: at least {min} visible characters, such as `openssl rand -hex 32`")
+        } else {
+            format!("serve: {flag} {path}: one line of visible characters")
+        });
     }
     Ok(secret)
 }
@@ -442,7 +510,11 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
         let Some(want) = &config.token_digest else {
             // `--no-token` listens on loopback only; a page that reached it through a rebound DNS
             // name still sends that name as Host, so only this computer's own names pass.
-            return if head.header("host").is_some_and(loopback_host) { Ok((Identity::owner(), auth::Grant::default())) } else { Err(unauthorized()) };
+            return if head.header("host").is_some_and(loopback_host) {
+                Ok((Identity::owner(), auth::Grant::default()))
+            } else {
+                Err(unauthorized())
+            };
         };
         return match bearer {
             Some(token) if auth::same(&digest(token), want) => Ok((Identity::owner(), auth::Grant::default())),
@@ -473,7 +545,16 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
             "agents send a personal access token as `Authorization: Bearer TOKEN` (make one in the app's Files on this server)",
         ));
     }
-    let mut who = people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
+    #[cfg(feature = "teams")]
+    if let (Some(o), Some(t)) = (&people.oidc, &config.teams) {
+        // A browser session: its person is who the provider sign-in is linked to, with the groups
+        // last confirmed for them.
+        let (id, email) = o.person(head).ok_or_else(|| HttpError::new(401, "sign in at /auth/login"))?;
+        let groups = t.session_user(&id)?;
+        return Ok((Identity { id, email, source: Source::Proxy, groups }, auth::Grant::default()));
+    }
+    let proxy = people.proxy.as_ref().ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
+    let mut who = proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
     #[cfg(feature = "teams")]
     if let Some(t) = &config.teams {
         who.id = t.sign_in(config.store.root(), &who.id, &who.groups)?;
@@ -550,7 +631,11 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     let method = head.method.as_str();
     if path == "/api/v1/health" {
         // Says nothing else with one token; with several people, the app needs to know not to ask.
-        let health = if config.people.is_some() { json!({"ok": true, "auth": "proxy"}) } else { json!({"ok": true}) };
+        let health = match &config.people {
+            Some(p) if p.proxy.is_none() => json!({"ok": true, "auth": "proxy", "sign_in": "oidc"}),
+            Some(_) => json!({"ok": true, "auth": "proxy"}),
+            None => json!({"ok": true}),
+        };
         return match method {
             "GET" | "HEAD" => Ok(Response::json(200, &health)),
             _ => Err(HttpError::new(405, "GET only")),
@@ -573,8 +658,22 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     {
         return Ok(native_sign_in(config, people, head, peer, stream));
     }
+    // The built-in sign-in's own pages (`--auth oidc`).
+    #[cfg(feature = "teams")]
+    if let Some(o) = oidc_of(config)
+        && let Some(r) = oidc_pages(config, o, head)
+    {
+        return Ok(r);
+    }
     let api = path == "/mcp" || path.starts_with("/mcp/") || path == "/api" || path.starts_with("/api/");
     if !api {
+        // Pages need a sign-in, as they do behind a proxy; it comes back here after.
+        #[cfg(feature = "teams")]
+        if let Some(o) = oidc_of(config)
+            && o.person(head).is_none()
+        {
+            return Ok(to_sign_in(head));
+        }
         if config.teams_on() && (path == "/teams" || path.starts_with("/teams/")) {
             return match (method, &config.site) {
                 ("GET" | "HEAD", Some(site)) => site.teams_index(),
@@ -1077,7 +1176,7 @@ fn device_audit(config: &Config, people: &People, action: &str, user: &str, devi
 /// browser's, behind sign-in; `token` and `revoke` are the app's, with no sign-in.
 fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Response {
     let (method, path) = (head.method.as_str(), head.path.as_str());
-    let client = client_address(head, peer, &people.proxy.trusted);
+    let client = client_address(head, peer, &people.trusted);
     // A blocked app, or under `listed` one an admin hasn't listed, can't start a sign-in.
     let refused_app = |client: &str| client != oauth::CLIENT_ID && !app_standing(config, client).0;
     match (method, path) {
@@ -1134,6 +1233,8 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
             let o = config.public_origin.as_deref().unwrap_or("");
             oauth::refusal(&HttpError::new(400, format!("open this page at {o}")).with_code("origin"))
         }
+        #[cfg(feature = "teams")]
+        ("GET", "/oauth/device" | "/oauth/authorize") if people.oidc.as_ref().is_some_and(|o| o.person(head).is_none()) => to_sign_in(head),
         ("GET", "/oauth/device") => oauth::device_entry_page(200, ""),
         ("POST", "/oauth/device") => {
             let who = match identify(config, head, peer, false) {
@@ -1433,7 +1534,8 @@ fn admin_grant(args: &[String]) -> Result<(), String> {
         "POST /api/v1/admin/admins HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("serve admin grant: {addr}: {e} (is serve running there?)"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("serve admin grant: {addr}: {e} (is serve running there?)"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     stream.write_all(request.as_bytes()).map_err(|e| format!("serve admin grant: {e}"))?;
     let mut answer = Vec::new();
@@ -1465,13 +1567,24 @@ fn first_admin(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mu
     if !(same_site || head.header("origin").is_some()) {
         return Err(HttpError::new(403, "a change from a browser must come from this server's own pages (Origin)").with_code("origin"));
     }
-    let who = people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
+    let signed_out = || HttpError::new(401, "sign in through this server's address");
+    // The session's person, or the proxy's: someone waiting for approval counts.
+    let session = people.oidc.as_ref().map(|o| o.person(head).map(|(id, _)| id).ok_or_else(signed_out)).transpose()?;
+    let proxied = match (&session, &people.proxy) {
+        (None, Some(proxy)) => Some(proxy.person(head, peer)?.ok_or_else(signed_out)?),
+        _ => None,
+    };
     let body = head.read_body(stream, MAX_SMALL_BODY)?;
     let code = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.get("code").and_then(serde_json::Value::as_str).map(str::to_string))
         .ok_or_else(|| HttpError::new(400, "send {\"code\": \"…\"}"))?;
-    let id = match t.claim_first_admin(config.store.root(), &who.id, &who.groups, &code) {
+    let person = || match (session, proxied) {
+        (Some(id), _) => Ok(id),
+        (None, Some(who)) => t.proxy_person(config.store.root(), &who.id, &who.groups),
+        (None, None) => Err(signed_out()),
+    };
+    let id = match t.claim_first_admin(&code, person) {
         Ok(id) => id,
         Err(e) => {
             std::thread::sleep(REFUSAL_WAIT);
@@ -1690,7 +1803,7 @@ fn share_link(config: &Config, t: &teams::Teams, head: &Head, peer: std::net::Ip
         (Some(site), _, "") if head.method == "GET" || head.method == "HEAD" => site.index_at("/s/_app/").unwrap_or_else(|e| Response::error(&e)),
         (_, _, "") => Response::error(&HttpError::new(404, "this server has no browser app (start it with --web DIR)")),
         (_, _, what) => {
-            let trusted = config.people.as_ref().map(|p| p.proxy.trusted.as_slice()).unwrap_or(&[]);
+            let trusted = config.people.as_ref().map(|p| p.trusted.as_slice()).unwrap_or(&[]);
             t.public(config.store.root(), &config.store, head, token, what, &client_address(head, peer, trusted))
         }
     };
@@ -1700,6 +1813,62 @@ fn share_link(config: &Config, t: &teams::Teams, head: &Head, peer: std::net::Ip
     let mut answer = answer;
     answer.headers.retain(|(n, _)| !n.eq_ignore_ascii_case("cache-control"));
     answer.with("Cache-Control", "no-store")
+}
+
+/// The built-in sign-in, with `--auth oidc`.
+#[cfg(feature = "teams")]
+fn oidc_of(config: &Config) -> Option<&auth::oidc::Oidc> {
+    config.people.as_ref().and_then(|p| p.oidc.as_ref())
+}
+
+/// Off to sign in, then back to the page asked for.
+#[cfg(feature = "teams")]
+fn to_sign_in(head: &Head) -> Response {
+    let mut back = head.path.clone();
+    if !head.query.is_empty() {
+        let q: Vec<String> = head.query.iter().map(|(k, v)| format!("{}={}", oauth::query_value(k), oauth::query_value(v))).collect();
+        back = format!("{back}?{}", q.join("&"));
+    }
+    Response::empty(302).with("Location", format!("/auth/login?rd={}", oauth::query_value(&back))).with("Cache-Control", "no-store")
+}
+
+/// `/auth/*`: the built-in sign-in's pages (`None`: not one of them). `/oauth2/sign_out`, where the
+/// browser app sends people to sign out at a proxy, asks the same as `/auth/logout`.
+#[cfg(feature = "teams")]
+fn oidc_pages(config: &Config, o: &auth::oidc::Oidc, head: &Head) -> Option<Response> {
+    let not_in = |e: &HttpError| oauth::page(e.status, "Not signed in", &format!("<p>{}</p>", oauth::esc(&e.message)));
+    let answer = match (head.method.as_str(), head.path.as_str()) {
+        ("GET", "/auth/login") => o.login(head).unwrap_or_else(|e| not_in(&e)),
+        ("GET", "/auth/callback") => {
+            let t = config.teams.as_ref()?;
+            let started = o.callback(head).and_then(|s| {
+                let login = teams::directory::Login { issuer: s.issuer.clone(), sub: s.sub.clone() };
+                let id = t.login(config.store.root(), &login, s.email.as_deref(), s.email_verified, &s.groups)?;
+                o.start_session(&id, s.email, &s.back)
+            });
+            started.unwrap_or_else(|e| {
+                std::thread::sleep(REFUSAL_WAIT);
+                not_in(&e)
+            })
+        }
+        ("GET", "/auth/logout" | "/oauth2/sign_out") => oauth::page(
+            200,
+            "Sign out",
+            "<form method=\"post\" action=\"/auth/logout\"><p>Sign out of SolidCraft on this server?</p>\
+             <button type=\"submit\">Sign out</button></form>",
+        ),
+        ("POST", "/auth/logout") => {
+            // Only this server's own page signs someone out.
+            let same_site = head.header("sec-fetch-site") == Some("same-origin");
+            if !(same_site || (head.header("origin").is_some() && origin_allowed(config, head))) {
+                return Some(oauth::page(403, "Not signed out", "<p>Signing out must come from this server's own page.</p>"));
+            }
+            o.logout(head).unwrap_or_else(|e| Response::error(&e))
+        }
+        (_, "/auth/login" | "/auth/callback" | "/auth/logout" | "/oauth2/sign_out") => Response::error(&HttpError::new(405, "not with that method")),
+        _ => return None,
+    };
+    Some(answer)
 }
 
 /// Who a request is from, for rate limits: the connection's address, or behind `trusted`

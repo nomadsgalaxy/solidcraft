@@ -1,8 +1,9 @@
 //! Who a request is (docs/server-edition.md "Several people"). With `--auth token` (the default)
-//! everyone with the server's token is one person, the owner. With `--auth proxy` people sign in
-//! at a reverse proxy in front (oauth2-proxy and the like), which names them in a header; that
-//! header is believed only from a trusted proxy address that also sends the shared secret. Agents
-//! can't follow a browser sign-in, so a signed-in person makes personal access tokens for them.
+//! everyone with the server's token is one person, the owner. With `--auth oidc` serve signs people
+//! in itself through an OpenID Connect provider ([`oidc`]). With `--auth proxy` people sign in at a
+//! reverse proxy in front (oauth2-proxy and the like), which names them in a header; that header is
+//! believed only from a trusted proxy address that also sends the shared secret. Agents can't
+//! follow a browser sign-in, so a signed-in person makes personal access tokens for them.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -13,6 +14,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::http::{Head, HttpError};
+
+#[cfg(feature = "teams")]
+pub mod oidc;
 
 /// The header a trusted proxy proves itself with.
 pub const SECRET_HEADER: &str = "x-serve-proxy-secret";
@@ -46,7 +50,7 @@ const LAST_USED_EVERY: u64 = 3600;
 pub enum Source {
     /// The server's own token (`--auth token`, or the admin token with `--auth proxy`).
     Token,
-    /// Signed in at the proxy.
+    /// Signed in in a browser: at the proxy, or through the provider with `--auth oidc`.
     Proxy,
     /// A personal access token.
     Pat,
@@ -433,9 +437,8 @@ impl Tokens {
         let given = digest(token);
         let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
         let hit = |h: &str| unhex(h).is_some_and(|x| same(&x, &given));
-        let Some(i) = list
-            .iter()
-            .position(|p| p.device.as_ref().is_some_and(|d| hit(&p.digest) || hit(&d.refresh) || d.previous.as_deref().is_some_and(hit)))
+        let Some(i) =
+            list.iter().position(|p| p.device.as_ref().is_some_and(|d| hit(&p.digest) || hit(&d.refresh) || d.previous.as_deref().is_some_and(hit)))
         else {
             return Ok(None);
         };
@@ -537,30 +540,36 @@ impl Tokens {
         self.save(&list)
     }
 
-    /// The list written whole, readable by this account only, through a temporary file that is
-    /// on the disk before it replaces the old one.
+    /// The list written whole, readable by this account only (see [`write_private`]).
     fn save(&self, list: &[Pat]) -> Result<(), HttpError> {
-        use std::io::Write as _;
-        let fail = |e: std::io::Error| HttpError::new(500, format!("could not keep the tokens: {e}"));
         let text = serde_json::to_vec_pretty(list).map_err(|e| HttpError::new(500, e.to_string()))?;
-        let tmp = self.file.with_extension("json.tmp");
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        let mut f = open.open(&tmp).map_err(fail)?;
-        // A file left by an older serve keeps its mode when opened: set it again.
-        #[cfg(unix)]
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(fail)?;
-        f.write_all(&text).map_err(fail)?;
-        f.sync_all().map_err(fail)?;
-        std::fs::rename(&tmp, &self.file).map_err(fail)?;
-        // The rename itself, kept: best effort, since not every system opens a folder.
-        if let Ok(dir) = std::fs::File::open(self.dir()) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        write_private(&self.file, &text).map_err(|e| HttpError::new(500, format!("could not keep the tokens: {e}")))
     }
+}
+
+/// `bytes` written whole to `file`, readable by this account only, through a temporary file that
+/// is on the disk before it replaces the old one.
+fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = file.with_extension("json.tmp");
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let mut f = open.open(&tmp)?;
+    // A file left by an older serve keeps its mode when opened: set it again.
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, file)?;
+    // The rename itself, kept: best effort, since not every system opens a folder.
+    if let Some(dir) = file.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

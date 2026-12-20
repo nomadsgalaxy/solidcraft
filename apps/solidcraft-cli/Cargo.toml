@@ -29,9 +29,10 @@ path = "src/bundle_stub.rs"
 
 [features]
 default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore", "teams"]
-# SolidCraft Teams in `serve --auth proxy` (docs/teams-api.md): users, teams, shares, the trash and
-# the audit log. Off: serve keeps the access file only.
-teams = []
+# SolidCraft Teams in `serve --pdm on` (docs/teams-api.md): users, teams, shares, the trash, the
+# audit log and the built-in OpenID Connect sign-in (`--auth oidc`). Off: serve keeps the access
+# file and the sign-in proxy only.
+teams = ["dep:openidconnect", "dep:ureq", "dep:rustls"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-engine/solidcore"]
@@ -78,6 +79,11 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+# `serve --auth oidc`: the OpenID Connect client (MIT), without its own HTTP client:
+# calls go through ureq, already in the tree through the engine, which follows no redirects here.
+openidconnect = { version = "4.1", default-features = false, optional = true }
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 
 # The Windows launcher (src/bundle_stub.rs) leaves Ctrl+C to the app through a safe API (already in
 # the tree through the app).
@@ -90,6 +96,10 @@ image = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
 wat = "1"
+# serve --auth oidc's tests: the mock provider makes RSA keys and signs ID tokens with expiry times.
+rsa = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+base64 = "0.22"
 
 # Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
 # a module: every test binary links this crate and everything below it, which took minutes and about

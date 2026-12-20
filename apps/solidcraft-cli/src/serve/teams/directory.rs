@@ -61,6 +61,28 @@ pub struct User {
     /// The sign-in groups of their last browser sign-in, for their tokens' group-linked roles.
     #[serde(default)]
     pub last_groups: Vec<String>,
+    /// The provider sign-ins that are this person (`--auth oidc`): who they are at the provider,
+    /// whatever email it names later. Last, so the TOML tables come after the values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<Login>,
+}
+
+/// One person at an OpenID Connect provider: its issuer and their subject there.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    pub issuer: String,
+    pub sub: String,
+}
+
+/// Provider sign-ins linked to one person, at most.
+pub const MAX_LOGINS: usize = 16;
+
+impl Login {
+    /// Whether it can be kept: both parts 1 to 512 characters, none of them a control character.
+    pub fn valid(&self) -> bool {
+        [&self.issuer, &self.sub].iter().all(|p| !p.is_empty() && p.len() <= 512 && !p.chars().any(char::is_control))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -561,7 +583,19 @@ impl Directory {
         }
         self.settings.versions.check()?;
         let mut seen = BTreeMap::new();
+        let mut linked = BTreeMap::new();
         for (id, u) in &self.users {
+            if u.logins.len() > MAX_LOGINS {
+                return Err(format!("user `{id}`: at most {MAX_LOGINS} linked sign-ins"));
+            }
+            for l in &u.logins {
+                if !l.valid() {
+                    return Err(format!("user `{id}`: a linked sign-in needs an issuer and a subject"));
+                }
+                if let Some(other) = linked.insert((l.issuer.clone(), l.sub.clone()), id.clone()) {
+                    return Err(format!("the sign-in `{}` at `{}` is linked to user `{other}` and user `{id}`", l.sub, l.issuer));
+                }
+            }
             if access::user_id(id).as_deref() != Some(id.as_str()) {
                 return Err(format!("user `{id}`: not a user id"));
             }
@@ -615,6 +649,11 @@ impl Directory {
     pub fn by_email(&self, email: &str) -> Option<&str> {
         let email = email.to_lowercase();
         self.users.iter().find(|(_, u)| u.emails.contains(&email)).map(|(id, _)| id.as_str())
+    }
+
+    /// The user a provider sign-in is linked to.
+    pub fn by_login(&self, login: &Login) -> Option<&str> {
+        self.users.iter().find(|(_, u)| u.logins.contains(login)).map(|(id, _)| id.as_str())
     }
 
     /// An unused id made from `email`'s local part (`ann.lee@x` → `ann.lee`, then `ann.lee2`…).
@@ -936,5 +975,28 @@ mod tests {
         let d = dir();
         assert_eq!(d.id_for_email("ann@x.com"), "ann2");
         assert_eq!(d.id_for_email("...@x.com"), "user");
+    }
+
+    #[test]
+    fn linked_sign_ins_are_kept_and_belong_to_one_person() {
+        // A directory from before sign-ins were linked still reads.
+        let old =
+            Directory::parse("version = 3\n[users.ann]\nemails = [\"ann@example.org\"]\nhome = \"users/ann\"\nlast_groups = [\"cad\"]\n").unwrap();
+        assert!(old.users["ann"].logins.is_empty());
+        let mut d = dir();
+        let login = Login { issuer: "https://id.example.org".into(), sub: "248289761001".into() };
+        d.users.get_mut("ann").unwrap().logins.push(login.clone());
+        d.users.get_mut("ann").unwrap().last_groups = vec!["cad".into()];
+        let text = toml::to_string_pretty(&d).unwrap();
+        let back = Directory::parse(&text).unwrap();
+        assert_eq!(back.by_login(&login), Some("ann"), "{text}");
+        assert_eq!(back.by_login(&Login { sub: "other".into(), ..login.clone() }), None);
+        // One sign-in, two people: refused.
+        let mut two = back.clone();
+        two.users.get_mut("bob").unwrap().logins.push(login);
+        assert!(two.check().unwrap_err().contains("linked to user `ann` and user `bob`"));
+        let mut empty = back;
+        empty.users.get_mut("bob").unwrap().logins.push(Login { issuer: "https://id.example.org".into(), sub: String::new() });
+        assert!(empty.check().is_err());
     }
 }

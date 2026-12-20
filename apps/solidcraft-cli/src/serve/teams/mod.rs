@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 
 use super::access::{self, Reach};
 use super::http::HttpError;
-use directory::{Ability, Directory, GlobalRole, Level, Share, SharePolicy, ShareState, TeamRole, UserState};
+use directory::{Ability, Directory, GlobalRole, Level, Login, Share, SharePolicy, ShareState, TeamRole, UserState};
 
 const DIRECTORY: &str = "directory.toml";
 const OWNERS: &str = "owners.json";
@@ -295,19 +295,29 @@ impl Teams {
     /// while pending, disabled or deleted.
     /// `root` is the data folder: a folder `users/<email>/` from before Teams becomes their home.
     pub fn sign_in(&self, root: &Path, email: &str, groups: &[String]) -> Result<String, HttpError> {
-        let t = now();
         let mut d = self.dir.lock().map_err(|_| broken())?;
+        let (id, state) = self.enrol(&mut d, root, email, groups, None)?;
+        state_ok(state)?;
+        Ok(id)
+    }
+
+    /// The person `email` is, whatever their state, made on first sign-in by the sign-up rules
+    /// (already linked to `login`, when given); an active person's groups are noted.
+    fn enrol(&self, d: &mut Directory, root: &Path, email: &str, groups: &[String], login: Option<Login>) -> Result<(String, UserState), HttpError> {
+        let t = now();
         if let Some(id) = d.by_email(email).map(str::to_string) {
             let Some(u) = d.users.get_mut(&id) else { return Err(broken()) };
-            state_ok(u.state)?;
+            if u.state != UserState::Active {
+                return Ok((id, u.state));
+            }
             let changed = u.last_groups != groups || t.saturating_sub(u.last_seen) > SEEN_EVERY;
             u.last_seen = t;
             u.last_groups = groups.to_vec();
             if changed {
                 // Not an admin change: no new version, no audit line.
-                let _ = save(&self.state, &d);
+                let _ = save(&self.state, d);
             }
-            return Ok(id);
+            return Ok((id, UserState::Active));
         }
         let Some(email) = directory::email(email) else {
             return Err(HttpError::new(403, "the proxy named an email this server can't use").with_code("closed"));
@@ -334,6 +344,7 @@ impl Teams {
             created_by: "sign-in".into(),
             last_seen: t,
             last_groups: groups.to_vec(),
+            logins: login.iter().cloned().collect(),
             ..directory::User::default()
         };
         let mut next = d.clone();
@@ -342,10 +353,106 @@ impl Teams {
         let mut l = line("user.signup", &id);
         l.insert("actor".into(), json!(id));
         l.insert("via".into(), json!("web"));
-        l.insert("after".into(), json!({"state": enum_name(&state), "email": email}));
+        let mut after = json!({"state": enum_name(&state), "email": email});
+        if let Some(login) = &login {
+            after["login"] = json!(login);
+        }
+        l.insert("after".into(), after);
+        self.keep(d, next, l, t)?;
+        Ok((id, state))
+    }
+
+    /// The person a provider sign-in is (`--auth oidc`, docs/server-edition.md "Linking sign-ins"):
+    /// the user linked to `(issuer, sub)`; else, when the provider vouches for the email and one
+    /// active user who has no sign-in at this provider yet has it, that user, linked now; else, when
+    /// no one has the email, a new user by the sign-up rules, linked. Anything else waits for an
+    /// admin to link it. Someone waiting for approval is let through: their pages say so, and the
+    /// first admin claims the role signed in.
+    pub fn login(&self, root: &Path, login: &Login, email: Option<&str>, verified: Option<bool>, groups: &[String]) -> Result<String, HttpError> {
+        let t = now();
+        let mut d = self.dir.lock().map_err(|_| broken())?;
+        if let Some(id) = d.by_login(login).map(str::to_string) {
+            let Some(u) = d.users.get_mut(&id) else { return Err(broken()) };
+            if matches!(u.state, UserState::Disabled | UserState::Deleted) {
+                state_ok(u.state)?;
+            }
+            u.last_seen = t;
+            u.last_groups = groups.to_vec();
+            // Not an admin change: no new version, no audit line.
+            let _ = save(&self.state, &d);
+            return Ok(id);
+        }
+        let Some(email) = email.and_then(directory::email) else {
+            return Err(HttpError::new(
+                403,
+                "your sign-in provider didn't give an email, so this server can't tell who you are; ask an admin to link your sign-in",
+            )
+            .with_code("link_needed"));
+        };
+        let holders: Vec<String> = d.users.iter().filter(|(_, u)| u.emails.contains(&email)).map(|(id, _)| id.clone()).collect();
+        let vouched = verified == Some(true);
+        if holders.is_empty() {
+            if !vouched {
+                return Err(HttpError::new(403, "your sign-in provider hasn't confirmed your email, so this server can't make you an account")
+                    .with_code("email_unverified"));
+            }
+            let (id, state) = self.enrol(&mut d, root, &email, groups, Some(login.clone()))?;
+            if matches!(state, UserState::Disabled | UserState::Deleted) {
+                state_ok(state)?;
+            }
+            return Ok(id);
+        }
+        // One active person with the email, not linked to another sign-in at this provider:
+        // a provider that hands an old address to someone new can't give them its old owner.
+        let one = match holders.as_slice() {
+            [id] => d.users.get(id).filter(|u| {
+                vouched
+                    && u.state == UserState::Active
+                    && u.logins.len() < directory::MAX_LOGINS
+                    && !u.logins.iter().any(|l| l.issuer == login.issuer)
+            }),
+            _ => None,
+        };
+        let Some(id) = one.and(holders.first()).cloned() else {
+            let mut l = line("user.link_refused", &email);
+            l.insert("actor".into(), json!(email));
+            l.insert("via".into(), json!("web"));
+            l.insert("after".into(), json!({"login": login, "email_verified": verified, "users": holders}));
+            self.audit.append(l, t).map_err(|e| HttpError::new(500, e))?;
+            return Err(HttpError::new(
+                403,
+                format!(
+                    "an account here already has the email {email}, and this server won't link your sign-in to it by itself; ask an admin to link it"
+                ),
+            )
+            .with_code("link_needed"));
+        };
+        let mut next = d.clone();
+        let Some(u) = next.users.get_mut(&id) else { return Err(broken()) };
+        u.logins.push(login.clone());
+        u.last_seen = t;
+        u.last_groups = groups.to_vec();
+        next.version += 1;
+        let mut l = line("user.link", &id);
+        l.insert("actor".into(), json!(id));
+        l.insert("via".into(), json!("web"));
+        l.insert("after".into(), json!({"login": login, "email": email}));
         self.keep(&mut d, next, l, t)?;
-        state_ok(state)?;
         Ok(id)
+    }
+
+    /// A browser session's person (`--auth oidc`): active, with the groups last confirmed for them.
+    pub fn session_user(&self, id: &str) -> Result<Vec<String>, HttpError> {
+        let t = now();
+        let mut d = self.dir.lock().map_err(|_| broken())?;
+        let u = d.users.get_mut(id).ok_or_else(|| HttpError::new(401, "your account no longer exists; sign in again"))?;
+        state_ok(u.state)?;
+        let groups = u.last_groups.clone();
+        if t.saturating_sub(u.last_seen) > SEEN_EVERY {
+            u.last_seen = t;
+            let _ = save(&self.state, &d);
+        }
+        Ok(groups)
     }
 
     /// A new one-time code that makes the first admin, for `serve` to print at start; `None` once
@@ -359,10 +466,17 @@ impl Teams {
         Some(code)
     }
 
-    /// `email`, signed in at the proxy, becomes the first admin by giving the code `serve`
+    /// The person signed in at the proxy as `email`, made if it's their first visit, whatever
+    /// their state: for the first-admin code, which lets in someone still waiting for approval.
+    pub fn proxy_person(&self, root: &Path, email: &str, groups: &[String]) -> Result<String, HttpError> {
+        let mut d = self.dir.lock().map_err(|_| broken())?;
+        self.enrol(&mut d, root, email, groups, None).map(|(id, _)| id)
+    }
+
+    /// The signed-in person `person` names becomes the first admin by giving the code `serve`
     /// printed. Someone still waiting for approval is let in. Only while no one is an admin, and
     /// the code works once.
-    pub fn claim_first_admin(&self, root: &Path, email: &str, groups: &[String], code: &str) -> Result<String, HttpError> {
+    pub fn claim_first_admin(&self, code: &str, person: impl FnOnce() -> Result<String, HttpError>) -> Result<String, HttpError> {
         let given = super::auth::digest(code.trim());
         let kept = {
             let mut kept = self.first_admin.lock().map_err(|_| broken())?;
@@ -371,7 +485,7 @@ impl Teams {
             }
             kept.take()
         };
-        let claimed = self.claim(root, email, groups);
+        let claimed = person().and_then(|id| self.claim(&id));
         if claimed.is_err()
             && let Ok(mut k) = self.first_admin.lock()
         {
@@ -380,31 +494,28 @@ impl Teams {
         claimed
     }
 
-    fn claim(&self, root: &Path, email: &str, groups: &[String]) -> Result<String, HttpError> {
-        // Makes their account if it's their first visit; a pending one is refused here, not below.
-        let signed = self.sign_in(root, email, groups);
+    fn claim(&self, id: &str) -> Result<String, HttpError> {
         let t = now();
         let mut d = self.dir.lock().map_err(|_| broken())?;
-        let Some(id) = d.by_email(email).map(str::to_string) else { return Err(signed.err().unwrap_or_else(broken)) };
         if d.active_admins() > 0 {
             return Err(conflict("this server has an admin already; ask them"));
         }
         let mut next = d.clone();
-        let Some(u) = next.users.get_mut(&id) else { return Err(broken()) };
+        let Some(u) = next.users.get_mut(id) else { return Err(broken()) };
         if !matches!(u.state, UserState::Active | UserState::Pending) {
             return Err(conflict("this account is disabled"));
         }
         let before = json!({"state": enum_name(&u.state), "roles": u.roles});
         u.state = UserState::Active;
         u.roles.push(GlobalRole::Admin);
-        let mut l = line("user.first_admin", &id);
+        let mut l = line("user.first_admin", id);
         l.insert("actor".into(), json!(id));
         l.insert("via".into(), json!("web"));
         l.insert("before".into(), before);
         l.insert("after".into(), json!({"state": "active", "roles": u.roles}));
         next.version += 1;
         self.keep(&mut d, next, l, t)?;
-        Ok(id)
+        Ok(id.to_string())
     }
 
     /// A personal token's person: active, with the groups of their last browser sign-in (for
@@ -1458,7 +1569,7 @@ impl Teams {
 
     fn user_json(id: &str, u: &directory::User) -> Value {
         json!({"id": id, "name": u.name, "emails": u.emails, "roles": u.roles, "state": u.state, "home": u.home,
-               "last_seen": u.last_seen, "created": u.created, "created_by": u.created_by})
+               "last_seen": u.last_seen, "created": u.created, "created_by": u.created_by, "logins": u.logins})
     }
 
     fn users_list(&self, c: &Caller, args: &Value) -> Result<Value, HttpError> {
@@ -1555,6 +1666,31 @@ impl Teams {
         Ok(out)
     }
 
+    /// The provider sign-ins to link to user `id`, checked: an admin's alone to give, since a
+    /// sign-in linked to an account signs in as it.
+    fn logins(&self, d: &Directory, c: &Caller, id: &str, v: &Value) -> Result<Vec<Login>, HttpError> {
+        if !self.is_admin(d, c) {
+            return Err(forbidden("only an admin may link sign-ins to an account"));
+        }
+        let list: Vec<Login> = parse(v, "logins")?;
+        if list.len() > directory::MAX_LOGINS {
+            return Err(bad(format!("at most {} linked sign-ins", directory::MAX_LOGINS)));
+        }
+        let mut out: Vec<Login> = Vec::new();
+        for l in list {
+            if !l.valid() {
+                return Err(bad("a linked sign-in is {\"issuer\", \"sub\"}, each 1 to 512 characters"));
+            }
+            if let Some(other) = d.by_login(&l).filter(|o| *o != id) {
+                return Err(conflict(format!("that sign-in is linked to user `{other}`")));
+            }
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+        Ok(out)
+    }
+
     /// Team roles to give with a new or approved user, checked.
     fn initial_teams(&self, d: &Directory, c: &Caller, id: &str, v: Option<&Value>) -> Result<BTreeMap<String, TeamRole>, HttpError> {
         let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(BTreeMap::new()) };
@@ -1625,7 +1761,10 @@ impl Teams {
                     }
                     let id = d.id_for_email(&email);
                     let home = format!("{}/{id}", access::USERS);
-                    d.users.insert(id.clone(), directory::User { emails: vec![email], home, created: now(), created_by: c.id.clone(), ..directory::User::default() });
+                    d.users.insert(
+                        id.clone(),
+                        directory::User { emails: vec![email], home, created: now(), created_by: c.id.clone(), ..directory::User::default() },
+                    );
                     id
                 }
             };
@@ -1647,7 +1786,7 @@ impl Teams {
 
     fn user_update(&self, c: &Caller, args: &Value, if_match: Option<u64>) -> Result<Value, HttpError> {
         let id = need(args, "id")?.to_string();
-        let (emails, roles) = {
+        let (emails, roles, logins) = {
             let d = self.dir.lock().map_err(|_| broken())?;
             let u = d.users.get(&id).filter(|u| u.state != UserState::Deleted).ok_or_else(|| missing("user", &id))?;
             self.may_manage(&d, c, &id)?;
@@ -1656,12 +1795,13 @@ impl Teams {
             if let Some(r) = &roles {
                 self.may_set_roles(&d, c, &id, &u.roles, r)?;
             }
-            (emails, roles)
+            let logins = args.get("logins").map(|v| self.logins(&d, c, &id, v)).transpose()?;
+            (emails, roles, logins)
         };
         let name = arg(args, "name").map(|n| directory::display_name(n).ok_or_else(|| bad("a name is 1 to 256 visible characters"))).transpose()?;
         self.write(c, if_match, |d| {
             let u = d.users.get_mut(&id).ok_or_else(|| missing("user", &id))?;
-            let before = json!({"name": u.name, "emails": u.emails, "roles": u.roles});
+            let before = json!({"name": u.name, "emails": u.emails, "roles": u.roles, "logins": u.logins});
             if let Some(n) = name {
                 u.name = Some(n);
             }
@@ -1671,9 +1811,12 @@ impl Teams {
             if let Some(r) = roles {
                 u.roles = r;
             }
+            if let Some(l) = logins {
+                u.logins = l;
+            }
             let mut l = line("user.update", &id);
             l.insert("before".into(), before);
-            l.insert("after".into(), json!({"name": u.name, "emails": u.emails, "roles": u.roles}));
+            l.insert("after".into(), json!({"name": u.name, "emails": u.emails, "roles": u.roles, "logins": u.logins}));
             Ok((Teams::user_json(&id, u), l))
         })
     }
@@ -2298,7 +2441,7 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ("users_list", "users.list", "Users {state?, role?, q?} (admin, user-manager)."),
     ("users_get", "users.get", "One user {id}."),
     ("users_create", "users.create", "Add a user {id, name?, emails, roles?, teams?}."),
-    ("users_update", "users.update", "Change a user {id, name?, emails?, roles?}."),
+    ("users_update", "users.update", "Change a user {id, name?, emails?, roles?, logins?}."),
     ("users_approve", "users.approve", "Let a pending user in {id, new_id?, roles?, teams?}."),
     ("users_disable", "users.disable", "Disable a user and revoke their tokens, sessions and shares {id}."),
     ("users_enable", "users.enable", "Enable a disabled user's login {id}."),
