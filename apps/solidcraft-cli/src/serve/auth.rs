@@ -326,30 +326,44 @@ impl Tokens {
     }
 
     /// New tokens for the device whose refresh token is `refresh`; the old ones stop working.
-    /// `active` says whether its person may still sign in.
+    /// `active` says whether its person may still sign in. It's asked without the token table
+    /// held: it reads the directory, and Disable holds the directory while it revokes tokens, so
+    /// the two would otherwise wait on each other for ever.
     pub fn refresh(&self, refresh: &str, active: impl Fn(&str) -> bool) -> Result<Issued, Refused> {
         let given = digest(refresh);
+        let holder = |list: &[Pat]| {
+            let (mut current, mut reused) = (None, None);
+            for (i, p) in list.iter().enumerate() {
+                let Some(d) = &p.device else { continue };
+                if unhex(&d.refresh).is_some_and(|x| same(&x, &given)) {
+                    current = Some(i);
+                }
+                if d.previous.as_deref().and_then(unhex).is_some_and(|x| same(&x, &given)) {
+                    reused = Some(i);
+                }
+            }
+            (current, reused)
+        };
+        let user = {
+            let mut list = self.list.lock().map_err(|_| Refused::Unknown)?;
+            match holder(&list) {
+                (_, Some(i)) => {
+                    let p = list.remove(i);
+                    let _ = self.save(&list);
+                    return Err(Refused::Reused(p.user, p.id));
+                }
+                (Some(i), None) => list.get(i).map(|p| p.user.clone()).ok_or(Refused::Unknown)?,
+                (None, None) => return Err(Refused::Unknown),
+            }
+        };
+        let active = active(&user);
         let mut list = self.list.lock().map_err(|_| Refused::Unknown)?;
+        // Looked up again: the table may have changed while the directory was asked.
+        let (Some(i), None) = holder(&list) else { return Err(Refused::Unknown) };
         let t = now();
-        let (mut current, mut reused) = (None, None);
-        for (i, p) in list.iter().enumerate() {
-            let Some(d) = &p.device else { continue };
-            if unhex(&d.refresh).is_some_and(|x| same(&x, &given)) {
-                current = Some(i);
-            }
-            if d.previous.as_deref().and_then(unhex).is_some_and(|x| same(&x, &given)) {
-                reused = Some(i);
-            }
-        }
-        if let Some(i) = reused {
-            let p = list.remove(i);
-            let _ = self.save(&list);
-            return Err(Refused::Reused(p.user, p.id));
-        }
-        let i = current.ok_or(Refused::Unknown)?;
         let p = list.get_mut(i).ok_or(Refused::Unknown)?;
         let signed_in = p.device.as_ref().map_or(0, |d| d.signed_in);
-        if p.expires <= t || !active(&p.user) {
+        if p.expires <= t || !active || p.user != user {
             list.remove(i);
             let _ = self.save(&list);
             return Err(Refused::Unknown);

@@ -2128,6 +2128,9 @@ pub fn tool_definitions() -> Vec<Value> {
 }
 
 #[cfg(test)]
+mod sign_in_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
