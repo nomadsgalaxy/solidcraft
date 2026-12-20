@@ -23,13 +23,19 @@
     {
       "id": "ann",
       "name": "ANN",
-      "since": 1797728413
+      "since": 1797751788
     }
   ],
   "opened_by_hidden": 0,
   "owner": "boss",
   "path": "teams/alpha/bracket.solidcraft",
   "reserved_by": null,
+  "step": {
+    "error": null,
+    "path": "teams/alpha/bracket.step",
+    "state": "pending",
+    "version": 1
+  },
   "team": "alpha",
   "used_in": [
     {
@@ -49,10 +55,10 @@
         "transfer_owner": false,
         "view": true
       },
-      "etag": "\"70c1-18f2d077b020dcc6\"",
+      "etag": "\"70c1-18f2e5b9f72e6686\"",
       "id": "teams/alpha/frame.solidcraft",
       "kind": "file",
-      "modified": 1797728413748,
+      "modified": 1797751788152,
       "name": "frame.solidcraft",
       "owner": "boss",
       "path": "teams/alpha/frame.solidcraft",
@@ -83,7 +89,7 @@
       "note": "",
       "restored_from": null,
       "size": 663,
-      "time": 1797728413,
+      "time": 1797751788,
       "version": 1
     }
   ]

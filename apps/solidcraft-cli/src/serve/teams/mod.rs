@@ -16,6 +16,7 @@ pub mod links;
 mod presence;
 mod public;
 pub mod resolve;
+mod step;
 pub mod trash;
 mod versions;
 
@@ -83,6 +84,7 @@ pub struct Teams {
     presence: presence::Presence,
     versions: versions::Versions,
     git: git::Git,
+    steps: step::Steps,
 }
 
 fn bad(msg: impl Into<String>) -> HttpError {
@@ -282,6 +284,7 @@ impl Teams {
             presence: presence::Presence::default(),
             versions: versions::Versions::open(state)?,
             git: git::Git::open(state),
+            steps: step::Steps::default(),
         })
     }
 
@@ -474,6 +477,7 @@ impl Teams {
         let if_match = args.get("_if_match").and_then(Value::as_u64).or_else(|| args.get("version").and_then(Value::as_u64));
         // Reservations past their team's limit end here, at most once a minute.
         self.expire_reservations(env, false);
+        self.step_tick(env);
         let ok = |v: Value| Ok((200, v));
         match op {
             "me" => ok(self.me(c)?),
@@ -611,6 +615,8 @@ impl Teams {
                 self.need_user_admin(c)?;
                 let d = self.dir.lock().map_err(|_| broken())?;
                 let mut v = serde_json::to_value(&d.settings).unwrap_or_default();
+                // Left out of the file at its default, but always in the reply.
+                v["versions"] = serde_json::to_value(&d.settings.versions).unwrap_or_default();
                 v["version"] = json!(d.version);
                 ok(v)
             }
@@ -745,6 +751,7 @@ impl Teams {
             "projects": t.projects, "role": role.map(|r| enum_name(&r)), "effective_abilities": can, "version": d.version, "git": t.git,
             "reservation_days": t.reservation_days.unwrap_or(directory::RESERVATION_DAYS),
             "reserve_on_open": t.reserve_on_open,
+            "step_beside": t.step_beside.unwrap_or(true),
         })
     }
 
@@ -832,6 +839,12 @@ impl Teams {
             match args.get("link_role") {
                 Some(Value::Null) => t.link_role = None,
                 Some(v) => t.link_role = Some(parse(v, "link_role")?),
+                None => {}
+            }
+            match args.get("step_beside") {
+                // On is the default, and stays out of the file.
+                Some(Value::Bool(b)) => t.step_beside = (!*b).then_some(false),
+                Some(_) => return Err(bad("`step_beside` is true or false")),
                 None => {}
             }
             match args.get("reserve_on_open") {
@@ -1835,6 +1848,7 @@ impl Teams {
             l.insert("before".into(), before);
             l.insert("after".into(), serde_json::to_value(&d.settings).unwrap_or_default());
             let mut v = serde_json::to_value(&d.settings).unwrap_or_default();
+            v["versions"] = serde_json::to_value(&d.settings.versions).unwrap_or_default();
             v["version"] = json!(d.version + 1);
             Ok((v, l))
         })

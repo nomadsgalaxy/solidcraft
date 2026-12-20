@@ -286,8 +286,10 @@ job on a thread of its own and answers `{"job", "state": "running", "progress", 
 `result`, given once, and the job is gone. `DELETE /api/v1/compare/{job}` cancels it. Only the
 person who started a job can see or cancel it. Two compares run at once; a third gets `503` with
 code `busy`. A compare that runs past `compare_seconds` (60 by default, 5 to 600) stops and answers
-`failed` with code `timeout` and a message that says so. A version saved without a preview answers
-code `no_preview`, naming the version and what to do about it. A result over 64 MB, from parts
+`failed` with code `timeout` and a message that says so. A version saved without a stored preview
+(the app leaves it out of designs over about 100,000 triangles, so big assemblies have none) is
+built on the server instead, which takes longer. Only a version the server can't build at all
+answers code `no_preview`, naming the version and what to do about it. A result over 64 MB, from parts
 with a lot of bodies, answers code `too_large` instead of a reply the app can't read. The app
 shows the progress with a
 Cancel button and opens the result in its own tab.
@@ -566,6 +568,19 @@ and a design saved with it is listed and reads back.
 - **The Docker image** updates with `docker compose pull && docker compose up -d`. MCP sessions
   end on restart; saved designs don't.
 - **Tokens** change by editing the file or env file and restarting the server.
+- **Going back a release.** An older server refuses a `--state/directory.toml` key it doesn't
+  know, and won't start. New settings stay out of the file until someone changes them, so going back
+  usually just works. If an admin changed one, stop the server, take a copy of `directory.toml`,
+  and delete the newer keys before starting the older release:
+
+  | Key | Came in |
+  |---|---|
+  | `[settings.versions]` | versions and retention |
+  | `reservation_days`, `reserve_on_open`, `step_beside` and `[teams.<team>.git]` under a team | Git, reservations and STEP files |
+  | `[teams.<team>.projects.<project>.git]` | Git |
+
+  The older release ignores `--state/versions/`, `--state/steps/` and `--state/git/`, and keeps working with the
+  files as they are. Put the copy back when you upgrade again, and the settings come back with it.
 
 ## Open questions for the owner
 

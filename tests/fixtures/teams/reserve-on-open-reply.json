@@ -4,11 +4,17 @@
   "path": "teams/alpha/bracket.solidcraft",
   "reserve_on_open": true,
   "reserved_by": {
-    "expires": 1798333214,
+    "expires": 1798356588,
     "id": "ann",
     "mine": false,
     "name": "ANN",
-    "since": 1797728414
+    "since": 1797751788
+  },
+  "step": {
+    "error": null,
+    "path": "teams/alpha/bracket.step",
+    "state": "pending",
+    "version": 1
   },
   "version_can": {
     "break": false,
@@ -30,8 +36,8 @@
       "current": true,
       "note": "Thicker flange",
       "restored_from": null,
-      "size": 32023,
-      "time": 1797728414,
+      "size": 32015,
+      "time": 1797751788,
       "version": 1
     }
   ]

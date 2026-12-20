@@ -306,6 +306,9 @@ pub struct Team {
     /// Opening a file to edit reserves it (and takes its LFS lock on a Git-linked project).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reserve_on_open: bool,
+    /// Whether each design keeps a STEP export beside it; `None` is yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_beside: Option<bool>,
 }
 
 /// How long a reservation lasts unless the team says otherwise.
@@ -364,7 +367,8 @@ pub struct Settings {
     #[serde(default = "thirty")]
     pub trash_days: u32,
     /// How many versions each file keeps and for how long, and how long a compare may run.
-    #[serde(default)]
+    /// Left out of the file while it's the default, so an older server still reads the file.
+    #[serde(default, skip_serializing_if = "VersionSettings::is_default")]
     pub versions: VersionSettings,
     /// The SHA-256 of the `access.toml` imported, to notice it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +410,12 @@ fn sixty() -> u32 {
 impl Default for VersionSettings {
     fn default() -> Self {
         VersionSettings { keep: 0, days: 0, compare_seconds: sixty() }
+    }
+}
+
+impl VersionSettings {
+    pub fn is_default(&self) -> bool {
+        *self == VersionSettings::default()
     }
 }
 
@@ -846,6 +856,22 @@ mod tests {
         t.projects.insert("secret".into(), Project { private: true, ..Project::default() });
         d.teams.insert("fixtures".into(), t);
         d
+    }
+
+    #[test]
+    fn settings_left_at_their_defaults_stay_out_of_the_file() {
+        // An older server refuses keys it doesn't know, so a rollback works as long as nobody
+        // changed the newer settings (docs/server-edition.md, "Upgrade path").
+        let mut d = dir();
+        let text = toml::to_string_pretty(&d).unwrap();
+        for newer in ["versions", "reservation_days", "reserve_on_open", "step_beside", "git"] {
+            assert!(!text.contains(newer), "{newer} in:\n{text}");
+        }
+        d.settings.versions.keep = 5;
+        let text = toml::to_string_pretty(&d).unwrap();
+        assert!(text.contains("[settings.versions]"), "{text}");
+        let back: Directory = toml::from_str(&text).unwrap();
+        assert_eq!(back.settings.versions.keep, 5);
     }
 
     #[test]

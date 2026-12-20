@@ -1083,6 +1083,15 @@ approval: FILES`.
 
 A review merged or closed on the host is noticed at the next pull, with the same clean-up.
 
+## A STEP beside every design
+
+The item reply of a design in a team carries `step`: `{"path": "<folder>/<name>.step", "state",
+"version", "error"}`. `state` is `ready` (the newest version's STEP is made), `pending` (waiting or
+running), `missing` (the export failed; `error` says why, and it's tried again later) or `off`
+(the team's `step_beside` is false). `error` also says when a STEP someone else saved sits beside
+the design and was left alone. Download it with `GET /api/v1/files/{path}`. A team's
+`step_beside` (`PATCH /api/v1/teams/{team}`, true by default) turns it on or off.
+
 ## Reservations and LFS locks
 
 On a linked repository with LFS locking, reserving a file takes its LFS lock as the person (or the

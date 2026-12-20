@@ -204,7 +204,7 @@ fn conflict_name(rel: &str, author: &str, time: u64) -> String {
 }
 
 /// Days since 1970-01-01 to a calendar date (Howard Hinnant's algorithm).
-fn civil(z: i64) -> (i64, u32, u32) {
+pub(super) fn civil(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1319,6 +1319,17 @@ impl Teams {
             }
             let blob = ix.line(&["hash-object", "-w", &format!("--path={f}"), "--", &blob_file.to_string_lossy()]).map_err(internal)?;
             ix.git(&["update-index", "--add", "--cacheinfo", &format!("{},{blob},{f}", self.mode(&ix, &f))]).map_err(internal)?;
+            // The STEP made from this version goes in the same commit, when it's what sits beside
+            // the design now.
+            if let Some(hash) = v.step.as_ref().and_then(|s| s.hash.as_deref())
+                && let Some(side) = super::step::beside(&f)
+                && changed.iter().any(|(_, c)| *c == side)
+                && self.versions.blob_path(hash).is_file()
+            {
+                let step = self.versions.blob_path(hash);
+                let blob = ix.line(&["hash-object", "-w", &format!("--path={side}"), "--", &step.to_string_lossy()]).map_err(internal)?;
+                ix.git(&["update-index", "--add", "--cacheinfo", &format!("{},{blob},{side}", self.mode(&ix, &side))]).map_err(internal)?;
+            }
             let by = v.by.clone().unwrap_or_else(|| c.id.clone());
             let (an, ae) = self.author_of(d, &by, h);
             let name = f.rsplit('/').next().unwrap_or(&f);

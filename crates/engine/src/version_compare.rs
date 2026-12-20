@@ -468,14 +468,52 @@ pub fn compare_design_bytes(a: &[u8], b: &[u8], tolerance: Option<f64>) -> Resul
 
 /// [`compare_design_bytes`] under a [`Watch`].
 pub fn compare_design_bytes_watched(a: &[u8], b: &[u8], tolerance: Option<f64>, watch: &Watch) -> Result<VersionCompare, CompareError> {
-    let pa = crate::io::read_design_preview(a).ok_or(CompareError::NoPreview(Side::A))?;
-    let pb = crate::io::read_design_preview(b).ok_or(CompareError::NoPreview(Side::B))?;
-    compare_watched(&pa.meshes, &pb.meshes, tolerance, watch)
+    let meshes = |bytes: &[u8], side: Side| -> Result<Vec<MeshData>, CompareError> {
+        if let Some(p) = crate::io::read_design_preview(bytes) {
+            return Ok(p.meshes);
+        }
+        if (watch.stop)() {
+            return Err(CompareError::Stopped);
+        }
+        evaluated_meshes(bytes).ok_or(CompareError::NoPreview(side))
+    };
+    let pa = meshes(a, Side::A)?;
+    let pb = meshes(b, Side::B)?;
+    compare_watched(&pa, &pb, tolerance, watch)
+}
+
+/// A design's bodies meshed by evaluating it, for a version saved without a stored preview (a
+/// design too big for one, or saved before its meshes were ready). `None` when it can't be read or
+/// has no bodies.
+/// shortcut: the evaluation itself can't be stopped part way; the compare's time limit is checked
+/// before and after it. Upgrade if big designs make compares overrun their limit.
+pub fn evaluated_meshes(bytes: &[u8]) -> Option<Vec<MeshData>> {
+    let s = crate::Session::new(crate::io::read_design(bytes).ok()?);
+    let world = s.world_state().ok()?;
+    (!world.bodies.is_empty()).then(|| world.bodies.iter().map(|b| crate::cmd::mesh_data(&s.doc, b, &b.mesh())).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_saved_without_a_preview_is_compared_by_evaluating_it() {
+        let design = |height: f64| {
+            let mut s = crate::Session::default();
+            s.execute("solid.box", &serde_json::json!({"length": 10, "width": 20, "height": height})).unwrap();
+            crate::io::write_design_container(&s.doc).unwrap()
+        };
+        let (low, tall) = (design(5.0), design(8.0));
+        assert!(crate::io::read_design_preview(&low).is_none(), "no preview stored");
+        let same = compare_design_bytes(&low, &low, None).unwrap();
+        assert_eq!(same.bodies.len(), 1);
+        assert_eq!(same.bodies[0].change, Change::Unchanged);
+        let grew = compare_design_bytes(&low, &tall, None).unwrap();
+        assert_eq!(grew.bodies[0].change, Change::Changed);
+        // Something that isn't a design still says it has nothing to compare.
+        assert!(matches!(compare_design_bytes_watched(b"not a design", &low, None, &Watch::none()), Err(CompareError::NoPreview(Side::A))));
+    }
 
     /// A mesh from polygons (corners counter-clockwise seen from outside), fanned, corners unshared.
     fn mesh(name: &str, polys: &[Vec<[f64; 3]>]) -> MeshData {

@@ -78,6 +78,9 @@ pub struct Version {
     /// Who made it on the Git side, when they aren't a Teams user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// The STEP made from it (docs/design/hub-sources.md, "A STEP beside every design").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<super::step::Step>,
 }
 
 /// Whether an insert reference's `revision` names version `v`: the file's ETag after that save, or
@@ -146,7 +149,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 of the file at `path` and its size.
-fn digest(path: &Path) -> Result<(String, u64), HttpError> {
+pub(super) fn digest(path: &Path) -> Result<(String, u64), HttpError> {
     use sha2::Digest as _;
     let fail = |e: std::io::Error| HttpError::new(500, format!("could not read the saved bytes: {e}"));
     let mut f = std::fs::File::open(path).map_err(fail)?;
@@ -273,6 +276,7 @@ impl Versions {
                 etag,
                 commit: None,
                 author: None,
+                step: None,
             });
             Ok(Some(n))
         })
@@ -306,7 +310,11 @@ impl Versions {
     /// Deletes kept bytes no version names any more and that weren't kept just now.
     fn sweep_bytes(&self) {
         let Ok(m) = self.by_path.lock() else { return };
-        let named: BTreeSet<&str> = m.values().flat_map(|r| r.versions.iter().map(|v| v.hash.as_str())).collect();
+        // A version's STEP is kept the same way, and goes with it.
+        let named: BTreeSet<&str> = m
+            .values()
+            .flat_map(|r| r.versions.iter().flat_map(|v| std::iter::once(v.hash.as_str()).chain(v.step.as_ref().and_then(|s| s.hash.as_deref()))))
+            .collect();
         let Ok(entries) = std::fs::read_dir(&self.blobs) else { return };
         let old = |e: &std::fs::DirEntry| {
             e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() >= UNUSED_AFTER)
@@ -325,6 +333,16 @@ impl Versions {
     }
 
     /// Version `n` of `rel` is Git commit `commit` (by `author` on the Git side, if not a user).
+    /// Changes what's known of version `n`'s STEP.
+    pub(super) fn set_step(&self, rel: &str, n: u64, f: impl FnOnce(&mut super::step::Step)) -> Result<(), HttpError> {
+        self.change(rel, |r| {
+            if let Some(v) = r.versions.iter_mut().find(|v| v.n == n) {
+                f(v.step.get_or_insert_with(Default::default));
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn tag(&self, rel: &str, n: u64, commit: &str, author: Option<&str>) -> Result<(), HttpError> {
         self.change(rel, |r| {
             if let Some(v) = r.versions.iter_mut().find(|v| v.n == n) {
@@ -555,7 +573,7 @@ impl Teams {
                 } else {
                     "someone you can't see".to_string()
                 };
-                Err(HttpError::new(423, format!("{rel}: reserved by {who} since {}; ask them (or a manager) to release it, or save a copy", r.since))
+                Err(HttpError::new(423, format!("{rel}: reserved by {who} since {}; ask them (or a manager) to release it, or save a copy", utc(r.since)))
                     .with_code("reserved"))
             }
             _ => {
@@ -606,6 +624,9 @@ impl Teams {
         let rel = rel.trim_matches('/');
         let note: String = note.trim().chars().filter(|c| !c.is_control()).take(MAX_NOTE).collect();
         let n = self.versions.add(rel, staged, Some(&c.id), now(), note, None, etag)?;
+        if n.is_some() {
+            self.step_queue(rel);
+        }
         if release && self.versions.reservation(rel).is_some_and(|r| r.by == c.id) {
             self.versions.set_reservation(rel, None)?;
             self.act(&c.id, "release", rel, None, Value::Null, Vec::new());
@@ -751,6 +772,7 @@ impl Teams {
                 "break": standing.is_some() && !mine && (self.is_admin(&d, c) || d.may_release(rel, &c.id, &c.groups, standing.as_ref().map_or("", |r| r.by.as_str()), t)),
             },
             "git": git,
+            "step": self.step_json(&d, rel),
         }))
     }
 
@@ -1056,9 +1078,22 @@ impl Teams {
     }
 }
 
+/// `t` (Unix seconds) as `2026-12-19 14:03 UTC`, for messages people read.
+fn utc(t: u64) -> String {
+    let (y, m, d) = super::git::civil((t / 86_400) as i64);
+    let s = t % 86_400;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", s / 3600, s % 3600 / 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_in_messages_read_as_dates() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(1_797_728_414), "2026-12-20 01:00 UTC");
+    }
 
     #[test]
     fn a_compare_too_big_to_send_says_so() {

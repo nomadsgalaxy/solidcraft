@@ -2,11 +2,17 @@
   "git": null,
   "path": "teams/alpha/bracket.solidcraft",
   "reserved_by": {
-    "expires": 1798333214,
+    "expires": 1798356589,
     "id": "ann",
     "mine": false,
     "name": "ANN",
-    "since": 1797728414
+    "since": 1797751789
+  },
+  "step": {
+    "error": null,
+    "path": "teams/alpha/bracket.step",
+    "state": "pending",
+    "version": 2
   },
   "version_can": {
     "break": false,
@@ -28,8 +34,8 @@
       "current": true,
       "note": "",
       "restored_from": null,
-      "size": 28982,
-      "time": 1797728414,
+      "size": 28975,
+      "time": 1797751789,
       "version": 2
     },
     {
@@ -42,8 +48,8 @@
       "current": false,
       "note": "",
       "restored_from": null,
-      "size": 32019,
-      "time": 1797728414,
+      "size": 32015,
+      "time": 1797751789,
       "version": 1
     }
   ]

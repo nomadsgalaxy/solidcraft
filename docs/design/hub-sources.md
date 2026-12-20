@@ -470,6 +470,25 @@ If someone else holds it, it opens read-only and says who.
 Save has an optional **What did you change?** field, on the desktop and in the browser. It becomes
 the version's note, and on a linked project it's the commit message at the next sync.
 
+#### A STEP beside every design
+
+Every design in a team keeps a STEP export next to it, `<name>.step` in the same folder, so people
+and programs without SolidCraft can open it. When a save makes a new version of a design, the
+server exports it with its own engine (it runs `solidcraft-cli run --in <design> --out <name>.step`
+as a child process), keeps the STEP with that version, and writes it beside the design. On a
+linked project the sync commits it in the same commit as the design.
+
+- Only a new version makes a new STEP. Saving the same bytes again makes neither.
+- One export runs at a time, within the compare time limit (`compare_seconds`). One that runs
+  over is stopped, so a huge design can't stall the server.
+- A failed export never blocks the save. The file's details say **STEP missing** and why, and the
+  server tries again an hour later (three tries at most). Every ten minutes it also looks for
+  designs whose newest version has no STEP yet, such as ones that came in from Git.
+- A different STEP someone else saved beside the design (the dock applet writes one too) is left
+  as it is, and the details say so. The server only replaces a STEP it made itself.
+- A team can turn it off (`step_beside`, on by default).
+- The Hub's details show the STEP's state and offer it for download.
+
 #### Git-friendly design files (#626)
 
 The upstream threads (#626, #18151, #11330) ask for a form of the design that Git tracks well: no

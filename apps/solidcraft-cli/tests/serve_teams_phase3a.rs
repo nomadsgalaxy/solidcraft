@@ -626,7 +626,7 @@ fn pinned_reply(name: &str, reply: &Value) {
                 .map(|(k, v)| {
                     (
                         k.clone(),
-                        if matches!(k.as_str(), "since" | "modified" | "etag" | "size" | "time" | "job" | "elapsed") && !v.is_null() {
+                        if matches!(k.as_str(), "since" | "modified" | "etag" | "size" | "time" | "job" | "elapsed" | "expires") && !v.is_null() {
                             json!(0)
                         } else {
                             steady(v)
@@ -825,7 +825,10 @@ fn saved_box(height: f64) -> Vec<u8> {
 fn saved_box_with(height: f64, preview: bool) -> Vec<u8> {
     let mut part = solidcraft_engine::Session::default();
     part.execute("solid.box", &json!({"length": 10, "width": 20, "height": height})).unwrap();
-    let path = std::env::temp_dir().join(format!("solidcraft-p3a-box-{}-{height}-{preview}.solidcraft", std::process::id()));
+    // Tests run in parallel and may save the same box, so each save gets its own file.
+    static SAVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("solidcraft-p3a-box-{}-{n}.solidcraft", std::process::id()));
     part.execute("file.save", &json!({"path": path, "preview": preview, "cache": preview})).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -982,13 +985,19 @@ fn saves_keep_versions_and_a_reservation_keeps_others_from_saving_over_it() {
     assert_eq!(cancelled.json()["state"], json!("cancelled"));
     assert_eq!(call(a, "ann", "GET", &format!("/api/v1/compare/{job}"), Value::Null).status, 404);
     assert_eq!(call(a, "cat", "POST", moved, json!({"a": 1, "b": 2})).status, 403);
-    // A version saved without a preview: the job says which one and what to do, not a bare error.
-    ok(&put_file(a, "ann", "teams/alpha/moved.solidcraft", &saved_box_with(9.0, false)), "a save with no preview");
+    // A version with nothing to compare (not a design the server can read): the job says which
+    // one and what to do, not a bare error.
+    ok(&put_file(a, "ann", "teams/alpha/moved.solidcraft", b"not a design"), "a save that isn't a design");
     let job = call(a, "ann", "POST", moved, json!({"a": 4, "b": 6})).json()["job"].as_str().unwrap().to_string();
     let failed = until_done(a, "ann", &job);
     assert_eq!((failed["state"].clone(), failed["error"]["code"].clone()), (json!("failed"), json!("no_preview")), "{failed}");
     assert!(failed["error"]["message"].as_str().unwrap().contains("Version 6 was saved without a preview"), "{failed}");
     pinned_reply("compare-no-preview-reply.json", &failed);
+    // A design saved without a preview (too big for one, say) is evaluated on the server instead.
+    ok(&put_file(a, "ann", "teams/alpha/moved.solidcraft", &saved_box_with(9.0, false)), "a save with no preview");
+    let job = call(a, "ann", "POST", moved, json!({"a": 4, "b": 7})).json()["job"].as_str().unwrap().to_string();
+    let done = until_done(a, "ann", &job);
+    assert_eq!((done["state"].clone(), done["result"]["bodies"][0]["change"].clone()), (json!("done"), json!("changed")), "{done}");
     let info = call(a, "ann", "GET", "/api/v1/info", Value::Null).json();
     assert_eq!((info["capabilities"]["reservations"].clone(), info["capabilities"]["versions"]["compare"].clone()), (json!(true), json!(true)));
 }
@@ -1138,12 +1147,20 @@ fn a_linked_project_syncs_with_plain_git_and_keeps_both_sides_of_a_conflict() {
     ok(&as_person(a, "ann", "PUT", &format!("/api/v1/files/{plate}?note=Taller%20plate"), &two, "application/octet-stream"), "save");
     git(&tool, &["fetch", "-q"]);
     assert_eq!(git(&tool, &["rev-list", "--count", "origin/main"]).trim(), "1", "saving pushes nothing");
+    // The server makes a STEP beside the design, with its own engine, and keeps it with the version.
+    let item = step_settled(a, plate);
+    assert_eq!((item["step"]["state"].clone(), item["step"]["path"].clone()), (json!("ready"), json!("teams/alpha/widget/plate.step")), "{item}");
+    let step = std::fs::read(dir.0.join("data/teams/alpha/widget/plate.step")).unwrap();
+    assert!(step.starts_with(b"ISO-10303-21"), "a STEP file");
     let status = call(a, "ann", "GET", "/api/v1/git/status/teams/alpha/widget", Value::Null).json();
-    assert_eq!(status["outgoing"][0]["path"], json!("plate.solidcraft"), "{status}");
+    let out: Vec<&str> = status["outgoing"].as_array().unwrap().iter().filter_map(|o| o["path"].as_str()).collect();
+    assert_eq!(out, ["plate.solidcraft", "plate.step"], "{status}");
     assert_eq!(call(a, "cat", "POST", "/api/v1/git/sync/teams/alpha/widget", json!({})).status, 403, "a viewer can't sync");
     ok(&call(a, "ann", "POST", "/api/v1/git/sync/teams/alpha/widget", json!({})), "sync");
     git(&tool, &["pull", "-q", "--ff-only"]);
     assert_eq!(git(&tool, &["log", "-1", "--format=%an <%ae>|%s", "--", "plate.solidcraft"]).trim(), "ANN <ann@example.com>|Taller plate");
+    let together = git(&tool, &["log", "-1", "--format=", "--name-only", "--full-diff", "--", "plate.solidcraft"]);
+    assert_eq!(together.split_whitespace().collect::<Vec<_>>(), ["plate.solidcraft", "plate.step"], "the STEP goes in the design's commit");
     assert_eq!(std::fs::read(tool.join("plate.solidcraft")).unwrap(), two);
 
     // Someone pushes with plain Git: a pull makes it a version, with no conflict.
@@ -1175,6 +1192,31 @@ fn a_linked_project_syncs_with_plain_git_and_keeps_both_sides_of_a_conflict() {
     let names = git(&tool, &["ls-files"]);
     assert!(names.lines().any(|n| n.starts_with("plate (conflict") && n.ends_with(".solidcraft")), "{names}");
     assert_eq!(git(&tool, &["log", "-1", "--format=%P"]).split_whitespace().count(), 1, "no merge commits");
+    // The other tool's STEP stays: the server never writes over a STEP it didn't make.
+    assert_eq!(std::fs::read(dir.0.join("data/teams/alpha/widget/plate.step")).unwrap(), b"ISO-10303-21;\n");
+
+    // A design that can't be exported still saves; its STEP is missing, and says why.
+    let broken = "teams/alpha/widget/broken.solidcraft";
+    ok(&as_person(a, "ann", "PUT", &format!("/api/v1/files/{broken}"), b"not a design", "application/octet-stream"), "a save that can't export");
+    let item = step_settled(a, broken);
+    assert_eq!(item["step"]["state"], json!("missing"), "{item}");
+    assert!(item["step"]["error"].as_str().is_some_and(|e| !e.is_empty()), "{item}");
+    // A team can turn it off.
+    ok(&call(a, "boss", "PATCH", "/api/v1/teams/alpha", json!({"step_beside": false})), "off");
+    assert_eq!(call(a, "ann", "GET", "/api/v1/teams/alpha", Value::Null).json()["step_beside"], json!(false));
+    assert_eq!(call(a, "ann", "GET", &format!("/api/v1/item/{plate}"), Value::Null).json()["step"]["state"], json!("off"));
+}
+
+/// The item reply for `rel` once its STEP is made or has failed (each call moves the export on).
+fn step_settled(a: &str, rel: &str) -> Value {
+    for _ in 0..240 {
+        let item = call(a, "ann", "GET", &format!("/api/v1/item/{rel}"), Value::Null).json();
+        if item["step"]["state"] != json!("pending") {
+            return item;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    panic!("{rel}: the STEP export never finished");
 }
 
 #[test]
