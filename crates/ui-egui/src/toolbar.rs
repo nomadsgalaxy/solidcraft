@@ -848,6 +848,15 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         release.tip = Some(tr!(app, "hub.release_on_save_tip").into());
         rows.push(release);
     }
+    // A note on the version the next save of a team design makes; it becomes the commit message
+    // when the project is kept in Git.
+    if crate::teams::takes_save_note(app) {
+        let note = crate::teams::save_note(app);
+        let mut noted = row("save_note", &format!("{}…", tr!(app, "hub.save_note_menu")), "", "rename", shown);
+        noted.checked = Some(note.is_some());
+        noted.tip = Some(note.map_or_else(|| tr!(app, "hub.save_note_tip").to_owned(), |note| tr!(app, "hub.save_note_set", note = &note)));
+        rows.push(noted);
+    }
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
@@ -1050,6 +1059,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "drawing.set" => FileAction::Command("drawing.set").run(app),
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
+        "save_note" => app.teams.note_prompt = Some(crate::teams::save_note(app).unwrap_or_default()),
         "release_on_save" => {
             let on = !app.teams.release_on_save.contains(&app.session.uid);
             if let Err(error) = app.run("hub.action", serde_json::json!({"action": "release_on_save", "on": on})) {

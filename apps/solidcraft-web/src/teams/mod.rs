@@ -1723,32 +1723,7 @@ fn sentence(text: &str) -> String {
     out
 }
 
-/// A reservation reply (`POST`/`DELETE /reservations/{path}`, opening to edit too): the file it's
-/// about and who holds it now. `None` for any other reply.
-pub(crate) fn reservation_reply(endpoint: &str, reply: &Value) -> Option<(String, Option<solidcraft_ui_egui::teams::provider::Holder>)> {
-    if !endpoint.starts_with("/reservations/") {
-        return None;
-    }
-    let path = reply.get("path")?.as_str()?.to_owned();
-    let holder = serde_json::from_value(reply.get("reserved_by")?.clone()).ok()?;
-    Some((path, holder))
-}
-
-/// Keeps what the open team file says about its reservation as the server last said it, so the
-/// File menu offers "Release reservation when saving" while it's yours (the binding is opened
-/// with the reservation as it stood then). Only the current file on the same server and account.
-pub(crate) fn take_reservation(
-    binding: &mut solidcraft_ui_egui::teams::provider::DocumentBinding,
-    (origin, account): (&str, &str),
-    path: &str,
-    holder: &Option<solidcraft_ui_egui::teams::provider::Holder>,
-) -> bool {
-    let same = binding.origin == origin && binding.account.0 == account && binding.item.locator == path && binding.item.version.is_none();
-    if same {
-        binding.item.kept.reserved_by.clone_from(holder);
-    }
-    same
-}
+pub(crate) use solidcraft_ui_egui::teams::{reservation_reply, take_reservation};
 
 pub fn form_value(fields: &[(String, String, String)]) -> Result<Value, String> {
     let mut out = json!({});

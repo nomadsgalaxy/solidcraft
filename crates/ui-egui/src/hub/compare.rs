@@ -36,6 +36,13 @@ pub(crate) struct CompareView {
     pub since: f64,
     /// The theme's colours the meshes were painted with: a theme switch paints them again.
     pub colours: [Color32; 3],
+    /// Where the legend was drawn last frame: messages keep out from under it.
+    pub legend: Option<egui::Rect>,
+}
+
+/// The legend over the comparison in the tab shown, for what must keep out from under it.
+pub(crate) fn legend(app: &SolveApp) -> Option<egui::Rect> {
+    app.hub.compare.as_ref().filter(|view| view.uid == app.session.uid).and_then(|view| view.legend)
 }
 
 /// A compare the server is working on, shown with how far it got and a way to stop it.
@@ -123,7 +130,7 @@ pub(crate) fn open(app: &mut SolveApp, title: String, result: VersionCompare) ->
         return Err(tr!("library.unavailable").into());
     }
     app.home.open = false;
-    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout, framed: None, since: app.now, colours: palette() });
+    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout, framed: None, since: app.now, colours: palette(), legend: None });
     Ok(())
 }
 
@@ -224,7 +231,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .collect();
     let limited = view.result.limited;
     let title = view.title.clone();
-    Container::new(ctx, Surface::Popup)
+    let shown = Container::new(ctx, Surface::Popup)
         .area(egui::Id::unique("sc_hub_compare"))
         .anchor(Align2::RIGHT_BOTTOM, vec2(-t.space_16, -t.space_16 - t.control_height * 2.0))
         .show(ctx, |ui| {
@@ -244,10 +251,12 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     }
                 });
-                for (colour, text) in keys {
+                let marks = super::view_state::marks(&keys.iter().map(|key| key.0).collect::<Vec<_>>());
+                for ((colour, text), mark) in keys.into_iter().zip(marks) {
                     ui.horizontal(|ui| {
                         let (swatch, _) = ui.allocate_exact_size(Vec2::splat(t.space_12), Sense::hover());
-                        ui.painter().rect_filled(swatch, t.radius_sm, colour);
+                        crate::scenario::publish_target(&format!("hub:compare_key:{text}"), swatch);
+                        paint_swatch(ui.painter(), swatch, colour, mark);
                         ui.label(text);
                     });
                 }
@@ -271,7 +280,34 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             });
         });
+    if let Some(view) = app.hub.compare.as_mut() {
+        view.legend = Some(shown.response.rect);
+    }
     if let Some(layout) = picked.filter(|picked| *picked != layout) {
         repaint(app, layout);
+    }
+}
+
+/// A legend swatch: filled, or outlined in `colour` and then hatched, or crossed corner to corner,
+/// when another key already has that colour. Kept sparse so each reads apart at swatch size.
+fn paint_swatch(painter: &egui::Painter, rect: egui::Rect, colour: Color32, mark: super::view_state::Mark) {
+    use super::view_state::Mark;
+    let t = Tokens::get();
+    if mark == Mark::Solid {
+        painter.rect_filled(rect, t.radius_sm, colour);
+        return;
+    }
+    let stroke = egui::Stroke::new(1.0, colour);
+    painter.rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.5, colour), egui::StrokeKind::Inside);
+    if mark == Mark::CrossHatched {
+        painter.line_segment([rect.left_top(), rect.right_bottom()], stroke);
+        painter.line_segment([rect.left_bottom(), rect.right_top()], stroke);
+        return;
+    }
+    let clip = painter.with_clip_rect(rect.shrink(1.0));
+    let step = rect.width() / 3.0;
+    for i in -3..=3 {
+        let x = rect.center().x + i as f32 * step;
+        clip.line_segment([egui::pos2(x - rect.height(), rect.bottom()), egui::pos2(x + rect.height(), rect.top())], stroke);
     }
 }

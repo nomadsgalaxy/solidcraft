@@ -91,6 +91,12 @@ pub struct Kept {
     pub versions: Vec<KeptVersion>,
     #[serde(default)]
     pub version_can: VersionCan,
+    /// Where it stands with the Git repository its project is kept in.
+    #[serde(default)]
+    pub git: Option<crate::hub::git::ItemGit>,
+    /// The STEP the server keeps beside a design.
+    #[serde(default)]
+    pub step: Option<solidcraft_engine::schema::hub_git::Step>,
 }
 /// Who holds a reservation: no id or name when the caller may not see them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -103,6 +109,9 @@ pub struct Holder {
     pub since: u64,
     #[serde(default)]
     pub mine: bool,
+    /// When the server ends it (seconds since 1970), if it does.
+    #[serde(default)]
+    pub expires: Option<u64>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct KeptVersion {
@@ -561,6 +570,9 @@ pub struct SourceLocation {
 pub struct ProjectLocation {
     pub location: LocationId,
     pub name: Option<String>,
+    /// The repository it's kept in, if it's linked to one.
+    #[serde(default)]
+    pub git: Option<crate::hub::git::ItemGit>,
 }
 
 /// Exact byte encoding for a query value or one path segment.

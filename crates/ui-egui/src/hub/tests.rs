@@ -16,12 +16,15 @@ fn node(id: NodeId, parent: Option<NodeId>, name: &str, folder: bool) -> Node {
         count: None,
         sync: None,
         versions: vec![],
+        versions_known: true,
         uses: vec![],
         drawings: vec![],
         used_in: vec![],
         opened_by: vec![],
         reservation: None,
         hidden: Default::default(),
+        git: None,
+        step: None,
     }
 }
 fn catalog() -> Hub {
@@ -443,6 +446,293 @@ fn insert_menu_and_drag_pictures() {
             std::fs::create_dir_all(&directory).unwrap();
             let name = format!("hub-insert-{scene}-{}.png", if dark { "dark" } else { "light" });
             image.unwrap().save(std::path::Path::new(&directory).join(name)).unwrap();
+        }
+    }
+    solidcraft_theme::set_dark(previous);
+}
+
+/// The Git pieces of the panel, each set up as the server would leave them: what they show, and
+/// pictures of each, light and dark, into `$SOLIDCRAFT_HUB_CAPTURE_DIR` when that is set.
+#[test]
+fn git_pictures() {
+    use crate::ui_kit::{test_raster, test_textures_update};
+    use git::Linking;
+    use solidcraft_engine::schema::hub_git::{Commit, Conflict, Host, Incoming, ItemGit, Outgoing, Person, Repo, Repos, Review, ReviewCan, Status, StatusCan};
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("en");
+    let directory = std::env::var("SOLIDCRAFT_HUB_CAPTURE_DIR").ok();
+    let previous = solidcraft_theme::is_dark();
+    let themes: &[bool] = if directory.is_some() { &[false, true] } else { &[false] };
+    let link = || ItemGit { repo: "research/gearbox".into(), host: "cad".into(), branch: Some("main".into()), ..Default::default() };
+    for &dark in themes {
+        solidcraft_theme::set_dark(dark);
+        for scene in ["git-link", "git-status", "git-conflict", "save-note", "git-reviews", "reservation-expired"] {
+            let mut app = crate::test_support::sample_app();
+            let ctx = crate::fonts::test_context();
+            fixture(&mut app);
+            app.preferences.theme = if dark { "dark" } else { "light" }.into();
+            app.ui.dark = dark;
+            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            {
+                let catalog = &mut app.hub.hubs[0];
+                catalog.capabilities.git = true;
+                catalog.capabilities.versions = true;
+                catalog.capabilities.compare = true;
+                let project = catalog.nodes.iter_mut().find(|n| n.id == 2).unwrap();
+                project.git = Some(link());
+                project.abilities.link_git = true;
+            }
+            let (handle, expected) = match scene {
+                "git-link" => {
+                    app.hub.folder = Some(2);
+                    app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 2).unwrap().git = None;
+                    app.hub.git.hosts = Some(vec![Host { id: "cad".into(), name: Some("CAD Git".into()), service: true, lfs: true, ..Default::default() }]);
+                    let repo = |name: &str, description: &str, empty: bool| Repo {
+                        name: name.into(),
+                        full_name: format!("research/{name}"),
+                        description: description.into(),
+                        empty,
+                        default_branch: "main".into(),
+                        push: true,
+                        ..Default::default()
+                    };
+                    app.hub.git.repos = Some(Repos {
+                        host: "cad".into(),
+                        org: Some("research".into()),
+                        repos: vec![repo("gearbox", "Gearbox housing and shafts", false), repo("fixture", "", true), repo("bench-rig", "Test bench", false)],
+                    });
+                    app.hub.git.linking = Some(Linking { node: 2, host: Some("cad".into()), repo: Some("research/fixture".into()), branch: String::new() });
+                    ("hub:git_link", tr!("hub.git_link_title", name = "Fixture project"))
+                }
+                "git-status" => {
+                    app.hub.folder = Some(2);
+                    app.hub.git.asked.insert("example-2".into());
+                    let incoming = |path: &str, author: &str, message: &str| Incoming {
+                        path: path.into(),
+                        change: "M".into(),
+                        author: Some(author.into()),
+                        time: 1_797_000_000,
+                        message: Some(message.into()),
+                    };
+                    app.hub.git.statuses.insert(
+                        "example-2".into(),
+                        Status {
+                            repo: "research/gearbox".into(),
+                            host: "cad".into(),
+                            host_name: Some("CAD Git".into()),
+                            branch: Some("main".into()),
+                            last_sync: Some(1_797_000_000),
+                            incoming: vec![incoming("arm.solidcraft", "Bob Example", "Longer arm"), incoming("shaft.solidcraft", "Cleo", "Keyway")],
+                            outgoing: vec![Outgoing { path: "lid.solidcraft".into(), change: "??".into(), versions: 1 }],
+                            can: StatusCan { sync: true, pull: true, resolve: true },
+                            push_as: "you".into(),
+                            ..Default::default()
+                        },
+                    );
+                    ("hub:git_status", tr!("hub.git_incoming", n = "2"))
+                }
+                "git-conflict" | "reservation-expired" => {
+                    let bracket = app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 4).unwrap();
+                    bracket.versions = vec![provider::Version {
+                        id: "3".into(),
+                        label: "3".into(),
+                        author: Some("member".into()),
+                        saved: Some(Saved::Timestamp(1_797_000_000_000)),
+                        note: "Thicker wall".into(),
+                    }];
+                    bracket.abilities.open_version = true;
+                    if scene == "git-conflict" {
+                        bracket.git = Some(ItemGit {
+                            conflict: Some(Conflict {
+                                path: "Bracket.sc".into(),
+                                kind: "changed".into(),
+                                since: 1_797_000_000,
+                                theirs: Some(Commit { author: Some("Bob Example".into()), time: 1_797_000_000, message: Some("Thinner flange".into()), ..Default::default() }),
+                                ..Default::default()
+                            }),
+                            unsent: 2,
+                            ..link()
+                        });
+                    } else {
+                        bracket.reservation = Some(provider::Reservation {
+                            name: Some("Ann".into()),
+                            since: Some(Saved::Timestamp(1_700_000_000_000)),
+                            mine: false,
+                            expires: Some(Saved::Timestamp(1_700_604_800_000)),
+                        });
+                    }
+                    app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary, picked: Vec::new() });
+                    if scene == "git-conflict" {
+                        ("hub:git_conflict", tr!("hub.git_conflict_changed").to_owned())
+                    } else {
+                        ("hub:details", tr!("hub.reservation_ended", name = "Ann", when = &items::saved(Saved::Timestamp(1_700_604_800_000))))
+                    }
+                }
+                "save-note" => {
+                    let path = "/cache/Bracket.sc".to_owned();
+                    app.session.path = Some(path.clone());
+                    let item: crate::parts_library::provider::Entry = serde_json::from_value(json!({"id":"teams/example/fixture/Bracket.sc","path":"teams/example/fixture/Bracket.sc","name":"Bracket.sc","kind":"file","can":{"view":true,"download":true,"edit":true}})).unwrap();
+                    app.teams.bindings.insert(
+                        app.session.uid,
+                        crate::parts_library::provider::DocumentBinding {
+                            origin: "https://cad.example.org".into(),
+                            account: crate::parts_library::provider::AccountId("member".into()),
+                            source: crate::parts_library::provider::SourceId("example".into()),
+                            item,
+                            engine_path: path,
+                        },
+                    );
+                    app.teams.note_prompt = Some("Thicker wall on the left side".into());
+                    ("hub:save_note", tr!("hub.save_note_label").to_owned())
+                }
+                _ => {
+                    app.hub.git.reviews_open = true;
+                    let review = |by: &str, files: Vec<&str>, state: &str, note: Option<&str>, blocked: Option<&str>| Review {
+                        project: "teams/example/fixture".into(),
+                        repo: "research/gearbox".into(),
+                        branch: format!("work/{}", by.to_lowercase()),
+                        by: Person { id: Some(by.to_lowercase()), name: Some(by.into()) },
+                        files: files.into_iter().map(String::from).collect(),
+                        since: 1_797_000_000,
+                        state: state.into(),
+                        note: note.map(String::from),
+                        blocked: blocked.map(String::from),
+                        can: ReviewCan { approve: true, send_back: true, withdraw: false },
+                        ..Default::default()
+                    };
+                    app.hub.git.reviews = Some(vec![
+                        review("Alice", vec!["arm.solidcraft", "lid.solidcraft"], "waiting", None, None),
+                        review("Bob", vec!["housing.solidcraft"], "sent_back", Some("The wall is too thin at the hinge"), Some("housing.solidcraft changed on main since")),
+                    ]);
+                    ("hub:git_reviews", tr!("hub.git_review_by", name = "Alice"))
+                }
+            };
+            let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut textures = HashMap::new();
+            let mut image = None;
+            let mut labels = Vec::new();
+            for frame in 0..20 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                });
+                test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 19 {
+                    labels = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_owned()).collect::<Vec<_>>();
+                    image = Some(test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                }
+            }
+            let shown = crate::scenario::rect_of(handle);
+            assert!(shown.is_some_and(|rect| bounds.contains_rect(rect)), "{scene}: {handle} {shown:?}");
+            assert!(labels.iter().any(|text| text.contains(&expected)), "{scene}: {expected:?} not in {labels:?}");
+            if let Some(directory) = &directory {
+                std::fs::create_dir_all(directory).unwrap();
+                let name = format!("hub-{scene}-{}.png", if dark { "dark" } else { "light" });
+                image.unwrap().save(std::path::Path::new(directory).join(name)).unwrap();
+            }
+        }
+    }
+    solidcraft_theme::set_dark(previous);
+}
+
+/// Pictures of the fixes from the versions staging pass: Break asks first and names the holder,
+/// a refused save names who has the file, the compare legend in 1-bit (every key black) told
+/// apart by its fill with messages kept out from under it, and the Versions tab loading.
+#[test]
+fn staging_pictures() {
+    use crate::ui_kit::{test_raster, test_textures_update};
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("en");
+    let directory = std::env::var("SOLIDCRAFT_HUB_CAPTURE_DIR").ok();
+    let previous = solidcraft_theme::is_dark();
+    let themes: &[bool] = if directory.is_some() { &[false, true] } else { &[false] };
+    for &dark in themes {
+        solidcraft_theme::set_dark(dark);
+        for scene in ["break-confirm", "save-refused", "compare-1bit", "versions-loading", "step-ready", "step-missing"] {
+            let mut app = crate::test_support::sample_app();
+            let ctx = crate::fonts::test_context();
+            fixture(&mut app);
+            let theme = match (scene, dark) {
+                ("compare-1bit", false) => "1-bit",
+                ("compare-1bit", true) => "1-bit-dark",
+                (_, false) => "light",
+                (_, true) => "dark",
+            };
+            app.preferences.theme = theme.into();
+            app.ui.dark = dark;
+            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            app.hub.hubs[0].capabilities.versions = true;
+            app.hub.hubs[0].capabilities.locks = true;
+            let since = 1_797_204_428;
+            let (handle, expected) = match scene {
+                "break-confirm" => {
+                    let bracket = app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 4).unwrap();
+                    bracket.reservation =
+                        Some(provider::Reservation { name: Some("Ann".into()), since: Some(Saved::Timestamp(since * 1000)), mine: false, expires: None });
+                    bracket.abilities.break_reservation = true;
+                    app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary, picked: Vec::new() });
+                    app.hub.breaking = Some(4);
+                    ("hub:break_confirm", "Ann has reserved Bracket.sc since".to_owned())
+                }
+                "save-refused" => {
+                    let holder = crate::parts_library::provider::Holder { id: Some("ann".into()), name: Some("Ann".into()), since, ..Default::default() };
+                    let said = view_state::save_reserved(Some(&holder));
+                    app.status = Some((said, app.status_now_ms(), true));
+                    app.status_sticky_at = app.status.as_ref().map(|s| s.1);
+                    ("toast", "Not saved: Ann has reserved this file".to_owned())
+                }
+                "compare-1bit" => {
+                    let result = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/compare-reply.json")).unwrap();
+                    compare::open(&mut app, "bracket.solidcraft: versions 2 and 4".into(), result).unwrap();
+                    app.status = Some(("Comparison ready".into(), app.status_now_ms(), false));
+                    app.status_sticky_at = app.status.as_ref().map(|s| s.1);
+                    ("hub:compare", tr!("hub.compare_removed").to_owned())
+                }
+                "step-ready" | "step-missing" => {
+                    let bracket = app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 4).unwrap();
+                    let (state, error) = if scene == "step-ready" { ("ready", None) } else { ("missing", Some("the export failed: no solid body to write".to_owned())) };
+                    bracket.step = Some(solidcraft_engine::schema::hub_git::Step { path: "teams/example/Bracket.step".into(), state: state.into(), version: Some(4), error });
+                    app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary, picked: Vec::new() });
+                    if scene == "step-ready" { ("hub:step_download", tr!("hub.step_download").to_owned()) } else { ("hub:step", "STEP missing: the export failed".to_owned()) }
+                }
+                _ => {
+                    let bracket = app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 4).unwrap();
+                    bracket.versions.clear();
+                    bracket.versions_known = false;
+                    app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Versions, picked: Vec::new() });
+                    ("hub:details", tr!("hub.versions_loading").to_owned())
+                }
+            };
+            let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut textures = HashMap::new();
+            let mut image = None;
+            let mut labels = Vec::new();
+            for frame in 0..20 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                });
+                test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 19 {
+                    labels = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_owned()).collect::<Vec<_>>();
+                    image = Some(test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                }
+            }
+            let shown = crate::scenario::rect_of(handle);
+            assert!(shown.is_some_and(|rect| bounds.contains_rect(rect)), "{scene}: {handle} {shown:?}");
+            assert!(labels.iter().any(|text| text.contains(&expected)), "{scene}: {expected:?} not in {labels:?}");
+            if scene == "compare-1bit" {
+                // A message keeps out from under the legend.
+                let (legend, toast) = (crate::scenario::rect_of("hub:compare").unwrap(), crate::scenario::rect_of("toast").unwrap());
+                assert!(!legend.intersects(toast), "{legend:?} {toast:?}");
+            }
+            if let Some(directory) = &directory {
+                std::fs::create_dir_all(directory).unwrap();
+                let name = format!("hub-{scene}-{}.png", if dark { "dark" } else { "light" });
+                image.unwrap().save(std::path::Path::new(directory).join(name)).unwrap();
+            }
         }
     }
     solidcraft_theme::set_dark(previous);

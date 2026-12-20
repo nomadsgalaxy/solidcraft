@@ -91,7 +91,7 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
             let mut inner = body.new_child(UiBuilder::new().id_salt(("sc_hub_details_list", tab as u8)).max_rect(list));
             inner.set_clip_rect(clip);
             act = match tab {
-                Tab::Summary => metadata(&mut inner, node),
+                Tab::Summary => metadata(hub, &mut inner, node),
                 Tab::Versions => versions(hub, &mut inner, node, &mut picked),
                 Tab::Uses => links(hub, &mut inner, &node.uses, node.hidden.uses, tr!("hub.uses_none")),
                 Tab::UsedIn => links(hub, &mut inner, &node.used_in, node.hidden.used_in, tr!("hub.used_in_none")),
@@ -99,7 +99,7 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
             };
         });
     // Reserving, releasing or making a version current keeps the card open: it shows the result.
-    let keep = matches!(act, None | Some(Act::Reserve(_) | Act::Release(_) | Act::Promote(..)));
+    let keep = matches!(act, None | Some(Act::Reserve(_) | Act::Release(_) | Act::Break(_) | Act::StepDownload(..) | Act::Promote(..) | Act::Request(_)));
     match &mut hub.details {
         Some(details) if open && keep => {
             details.tab = tab;
@@ -126,9 +126,10 @@ fn drawings(_hub: &HubState, node: &Node) -> Vec<NodeId> {
     node.drawings.clone()
 }
 
-fn metadata(ui: &mut Ui, node: &Node) -> Option<Act> {
+fn metadata(hub: &HubState, ui: &mut Ui, node: &Node) -> Option<Act> {
     let mut act = None;
     egui::ScrollArea::vertical().id_salt("hub_metadata").show(ui, |ui| {
+        act = super::git::summary(hub, ui, node).or(step_row(ui, node));
         if let Some(owner) = &node.owner {
             ui_kit::value_row(ui, tr!("hub.owner"), owner);
         }
@@ -145,55 +146,58 @@ fn metadata(ui: &mut Ui, node: &Node) -> Option<Act> {
         if let Some(reserved) = super::items::reserved(node) {
             ui_kit::value_row(ui, tr!("hub.reserved_label"), &reserved);
         }
-        act = reservation_buttons(ui, node);
+        act = act.take().or(reservation_buttons(ui, node));
         ui_kit::value_row(ui, tr!("library.access"), &access(node));
     });
     act
 }
 
-/// What this account may do with the item, said plainly: someone else's reservation makes a file
-/// it could write read-only for now.
-pub(crate) fn access(node: &Node) -> String {
-    match &node.reservation {
-        Some(r) if !r.mine && (node.abilities.edit || node.abilities.release || node.abilities.break_reservation) => {
-            let who = r.name.clone().unwrap_or_else(|| tr!("hub.someone").to_owned());
-            tr!("hub.access_reserved", name = &who)
-        }
-        _ if node.abilities.edit => tr!("library.writable").to_owned(),
-        _ if node.abilities.download => tr!("library.read_only").to_owned(),
-        _ => tr!("library.preview_only").to_owned(),
-    }
-}
+pub(crate) use super::view_state::access;
 
 /// Reserve, Release, or, for someone allowed to end another person's reservation, a button that
 /// says plainly that it breaks it and what follows.
 fn reservation_buttons(ui: &mut Ui, node: &Node) -> Option<Act> {
-    let a = node.abilities;
-    if !(a.reserve || a.release || a.break_reservation) {
+    use super::view_state::ReservationChoice as Choice;
+    let choices = super::view_state::reservation_choices(node);
+    if choices.is_empty() {
         return None;
     }
     let mut act = None;
     ui.horizontal_wrapped(|ui| {
-        if a.reserve {
-            let r = ui_kit::button(ui, tr!("hub.reserve"), ui_kit::Button::Small).backing_on_hover_text(tr!("hub.reserve_tip"));
-            crate::scenario::publish_target("hub:reserve", r.rect);
+        for choice in choices {
+            let (label, tip, style, handle, chosen) = match &choice {
+                Choice::Reserve => (tr!("hub.reserve"), tr!("hub.reserve_tip").to_owned(), ui_kit::Button::Small, "hub:reserve", Act::Reserve(node.id)),
+                Choice::Release => (tr!("hub.release"), tr!("hub.release_tip").to_owned(), ui_kit::Button::Small, "hub:release", Act::Release(node.id)),
+                Choice::Break { holder } => (
+                    tr!("hub.break_reservation"),
+                    tr!("hub.break_reservation_tip", name = holder),
+                    ui_kit::Button::DangerOutlined,
+                    "hub:break_reservation",
+                    Act::Break(node.id),
+                ),
+            };
+            let r = ui_kit::button(ui, label, style).backing_on_hover_text(tip);
+            crate::scenario::publish_target(handle, r.rect);
             if r.clicked() {
-                act = Some(Act::Reserve(node.id));
+                act = Some(chosen);
             }
         }
-        if a.release {
-            let r = ui_kit::button(ui, tr!("hub.release"), ui_kit::Button::Small).backing_on_hover_text(tr!("hub.release_tip"));
-            crate::scenario::publish_target("hub:release", r.rect);
+    });
+    act
+}
+
+/// The STEP kept beside a design: ready (with Download), being made, or missing and why.
+fn step_row(ui: &mut Ui, node: &Node) -> Option<Act> {
+    let line = super::view_state::step_line(node)?;
+    let mut act = None;
+    ui.horizontal_wrapped(|ui| {
+        let r = ui.label(egui::RichText::new(line.text).color(super::git::ink(line.tone)));
+        crate::scenario::publish_target("hub:step", r.rect);
+        if let Some(path) = line.download {
+            let r = ui_kit::button(ui, tr!("hub.step_download"), ui_kit::Button::Small).backing_on_hover_text(tr!("hub.step_download_tip"));
+            crate::scenario::publish_target("hub:step_download", r.rect);
             if r.clicked() {
-                act = Some(Act::Release(node.id));
-            }
-        } else if a.break_reservation {
-            let who = node.reservation.as_ref().and_then(|r| r.name.clone()).unwrap_or_else(|| tr!("hub.someone").to_owned());
-            let r = ui_kit::button(ui, tr!("hub.break_reservation"), ui_kit::Button::DangerOutlined)
-                .backing_on_hover_text(tr!("hub.break_reservation_tip", name = &who));
-            crate::scenario::publish_target("hub:break_reservation", r.rect);
-            if r.clicked() {
-                act = Some(Act::Release(node.id));
+                act = Some(Act::StepDownload(node.id, path));
             }
         }
     });
@@ -290,8 +294,7 @@ fn versions(hub: &HubState, ui: &mut Ui, node: &Node, picked: &mut Vec<String>) 
     rows_ui.spacing_mut().item_spacing = Vec2::ZERO;
     let small = FontId::proportional(t.font_small);
     let newest = node.versions.last().map(|v| v.id.clone());
-    if node.versions.is_empty() {
-        let text = if node.abilities.edit { tr!("hub.versions_none_yet") } else { tr!("hub.versions_none") };
+    if let Some(text) = super::view_state::versions_empty(node) {
         rows_ui.painter().text(rows_ui.max_rect().center(), Align2::CENTER_CENTER, text, FontId::proportional(t.font_label), t.text_dim);
     }
     egui::ScrollArea::vertical().id_salt("sc_hub_versions").auto_shrink([false, false]).show_rows(

@@ -1,10 +1,12 @@
 //! A full-height Hub panel beside the workspace. Backend adapters supply its read model.
 pub(crate) mod compare;
 pub(crate) mod details;
+pub(crate) mod git;
 mod items;
 #[cfg(test)]
 mod mock;
 pub mod provider;
+pub mod view_state;
 use crate::SolveApp;
 use crate::ui_kit::{self, BackingTooltipExt as _, Container, Edge, Item, Menu, PartCardSize, Surface};
 use egui::{Align2, Color32, FontId, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
@@ -66,6 +68,8 @@ pub struct HubState {
     places: HashMap<NodeId, Rect>,
     details: Option<details::Details>,
     deleting: Option<NodeId>,
+    /// Someone else's reservation waiting for a confirmed Break.
+    breaking: Option<NodeId>,
     ui_requests: Vec<Request>,
     pub(crate) requests: Vec<Request>,
     pub(crate) visible: HashSet<NodeId>,
@@ -80,6 +84,8 @@ pub struct HubState {
     pub(crate) compare: Option<compare::CompareView>,
     /// A compare the server is still working on.
     pub(crate) comparing: Option<compare::Progress>,
+    /// Projects kept in Git repositories, and the reviews of their changes.
+    pub(crate) git: git::State,
 }
 
 /// What a Hub design carries while it is dragged to the open design.
@@ -106,8 +112,18 @@ enum Act {
     /// Compare two versions.
     Compare(NodeId, String, String),
     Reserve(NodeId),
-    /// Release a reservation, or break someone else's.
+    /// Release this account's own reservation.
     Release(NodeId),
+    /// Ask before ending someone else's reservation.
+    Break(NodeId),
+    /// Ask the hub's adapter for something as it stands.
+    Request(Request),
+    /// Open the window that links a project to a Git repository.
+    LinkGit(NodeId),
+    /// Unlink a project from its repository, keeping both.
+    UnlinkGit(NodeId),
+    /// Save the STEP kept beside a design (its data-folder path) where the person picks.
+    StepDownload(NodeId, String),
 }
 impl HubState {
     pub(crate) fn is_searching(&self) -> bool {
@@ -118,6 +134,10 @@ impl HubState {
     }
     fn hub(&self) -> Option<&Hub> {
         self.hubs.get(self.active)
+    }
+    /// What the hub shown offers (nothing when there's none).
+    pub(crate) fn hub_capabilities(&self) -> provider::Capabilities {
+        self.hub().map(|hub| hub.capabilities).unwrap_or_default()
     }
     pub(crate) fn identity(&self) -> Option<String> {
         self.hub().map(|hub| hub.id.clone())
@@ -151,10 +171,12 @@ impl HubState {
         self.selected = None;
         self.details = None;
         self.deleting = None;
+        self.breaking = None;
         self.edit = None;
         self.query.clear();
         self.unfolded.clear();
         self.deleting = None;
+        self.breaking = None;
         self.rearrange(now);
         self.ui_requests.push(Request::Choose { hub });
     }
@@ -248,6 +270,7 @@ pub fn command(app: &mut SolveApp, value: &serde_json::Value) {
                 app.hub.selected = None;
                 app.hub.details = None;
                 app.hub.deleting = None;
+                app.hub.breaking = None;
                 app.hub.query.clear();
                 app.hub.requests.push(Request::Choose { hub });
             }
@@ -266,6 +289,12 @@ pub fn command(app: &mut SolveApp, value: &serde_json::Value) {
             }
         }
         Request::ReleaseOnSave { on } => crate::teams::set_release_on_save(app, on),
+        Request::SaveNote { note } => crate::teams::set_save_note(app, &note),
+        Request::GitReviews { hub } => {
+            app.hub.git.reviews_open = true;
+            app.hub.details = None;
+            app.hub.requests.push(Request::GitReviews { hub });
+        }
         Request::Search { hub, query } => {
             app.hub.query = query.clone();
             app.hub.searching = !query.is_empty();
@@ -281,7 +310,7 @@ fn name_id() -> Id {
     Id::unique("sc_hub_name")
 }
 pub(crate) fn takes_esc(hub: &HubState, ctx: &egui::Context) -> bool {
-    (ctx.memory(|m| m.has_focus(search_id()) || m.has_focus(name_id())) || hub.details.is_some() || hub.deleting.is_some())
+    (ctx.memory(|m| m.has_focus(search_id()) || m.has_focus(name_id())) || hub.details.is_some() || hub.deleting.is_some() || hub.breaking.is_some())
         && ctx.input(|i| i.key_pressed(egui::Key::Escape))
 }
 fn animated(ctx: &egui::Context) -> bool {
@@ -302,6 +331,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
     if progress <= 0.0 {
         app.hub.details = None;
         app.hub.deleting = None;
+        app.hub.breaking = None;
         return;
     }
     let t = Tokens::get();
@@ -322,6 +352,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
         edge(&mut hub, &inner, body, room);
     });
     confirm_delete(&mut hub, &ctx);
+    confirm_break(&mut hub, &ctx);
+    git::link_window(&mut hub, &ctx);
     let requests = std::mem::take(&mut hub.ui_requests);
     hub.requests.append(&mut app.hub.requests);
     app.hub = hub;
@@ -456,6 +488,22 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         let mut row = band(ui, &mut rest, t.control_height * 2.0, "error");
         row.label(error);
     }
+    if hub.git.reviews_open {
+        let mut view = ui.new_child(UiBuilder::new().id_salt("git_reviews").max_rect(rest.shrink2(vec2(0.0, t.space_4))).layout(egui::Layout::top_down(egui::Align::Min)));
+        git::reviews(hub, &mut view);
+        return;
+    }
+    if let Some(project) = git::linked(hub).cloned() {
+        if hub.git.asked.insert(project.key.clone())
+            && let Some(id) = hub.identity()
+        {
+            hub.ui_requests.push(Request::GitStatus { hub: id, node: project.key.clone() });
+        }
+        rest.min.y += t.space_4;
+        let height = git::height(hub, &project);
+        let mut area = band(ui, &mut rest, height, "git_status");
+        git::status_area(hub, &mut area, &project);
+    }
     rest.min.y = (rest.min.y + t.space_4).min(rest.max.y);
     let mut list = ui.new_child(UiBuilder::new().id_salt("list").max_rect(rest.with_max_x(rest.max.x + items::SCROLL_BAR)));
     match items::show(app, hub, &mut list, now) {
@@ -506,6 +554,33 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
             hub.edit = Some(Edit { node: Some(node), text, error: None, focused: false });
         }
         Some(Act::Delete(node)) => hub.deleting = Some(node),
+        Some(Act::Break(node)) => hub.breaking = Some(node),
+        Some(Act::Request(request)) => hub.ui_requests.push(request),
+        Some(Act::LinkGit(node)) => {
+            hub.git.linking = Some(git::Linking { node, ..Default::default() });
+            hub.git.repos = None;
+            if let Some(id) = hub.identity() {
+                hub.ui_requests.push(Request::GitHosts { hub: id });
+            }
+        }
+        Some(Act::UnlinkGit(node)) => {
+            if let (Some(id), Some(key)) = (hub.identity(), hub.item_key(node)) {
+                hub.ui_requests.push(Request::GitUnlink { hub: id, node: key });
+            }
+        }
+        Some(Act::StepDownload(node, step)) => {
+            if let (Some(hub_id), Some(key)) = (hub.identity(), hub.item_key(node)) {
+                let name = step.rsplit('/').next().unwrap_or(&step).to_owned();
+                app.pick_save(&name, &["step"], move |app, path| {
+                    let Some(path) = path else { return };
+                    if let Ok(value) = serde_json::to_value(Request::StepDownload { hub: hub_id, node: key, path })
+                        && let Err(error) = app.run("hub.action", value)
+                    {
+                        app.set_status(error, true);
+                    }
+                });
+            }
+        }
         Some(act @ (Act::OpenVersion(..) | Act::Promote(..) | Act::Compare(..) | Act::Reserve(_) | Act::Release(_))) => {
             if let Some(request) = version_request(hub, act, app.session.uid) {
                 hub.ui_requests.push(request);
@@ -549,6 +624,7 @@ fn header(hub: &mut HubState, ui: &mut Ui, now: f64) {
     if refresh_button(ui, button(2.0), hub.loading.then_some(now)).clicked()
         && let Some(id) = hub.identity()
     {
+        hub.git.asked.clear();
         hub.ui_requests.push(Request::Refresh { hub: id });
     }
     crate::scenario::publish_target("hub:refresh", button(2.0));
@@ -663,6 +739,16 @@ fn actions(hub: &mut HubState, ui: &mut Ui, now: f64) {
     crate::scenario::publish_target("hub:new_folder", new.rect);
     if new.clicked() {
         hub.edit = Some(Edit { node: None, text: String::new(), error: None, focused: false });
+    }
+    if hub.hub().is_some_and(|h| h.capabilities.git)
+        && let Some(id) = hub.identity()
+    {
+        let reviews = ui_kit::button(ui, tr!("hub.git_reviews_button"), ui_kit::Button::Enabled(!hub.git.reviews_open))
+            .backing_on_hover_text(tr!("hub.git_reviews_tip"));
+        crate::scenario::publish_target("hub:git_reviews_open", reviews.rect);
+        if reviews.clicked() {
+            hub.ui_requests.push(Request::GitReviews { hub: id });
+        }
     }
     ui.horizontal_wrapped(|ui| {
         let mut picked = View::ALL.iter().position(|view| *view == hub.view).unwrap_or(0);
@@ -905,6 +991,29 @@ fn confirm_delete(hub: &mut HubState, ctx: &egui::Context) {
         hub.deleting = None;
     }
 }
+/// Breaking someone else's reservation says whose it is and what follows before it's sent.
+fn confirm_break(hub: &mut HubState, ctx: &egui::Context) {
+    let Some(node_id) = hub.breaking else { return };
+    let Some((id, prompt)) = hub.hub().and_then(|h| h.node(node_id).and_then(view_state::break_prompt).map(|p| (h.id.clone(), p))) else {
+        hub.breaking = None;
+        return;
+    };
+    let (closed, action) = ui_kit::Confirm::new(Id::unique("sc_hub_break"), "close", &prompt.title)
+        .tone(ui_kit::Tone::Danger)
+        .actions(tr!("hub.break_reservation"), tr!("ui.cancel"), None)
+        .show(ctx, true, |ui| {
+            ui.add(egui::Label::new(&prompt.body).wrap());
+            crate::scenario::publish_rect("hub:break_confirm", ui.min_rect());
+        });
+    if action == ui_kit::Action::Ok
+        && let Some(node) = hub.item_key(node_id)
+    {
+        hub.ui_requests.push(Request::Release { hub: id, node });
+    }
+    if closed || action != ui_kit::Action::None {
+        hub.breaking = None;
+    }
+}
 #[cfg(test)]
 mod tests;
 
@@ -929,15 +1038,18 @@ pub(crate) fn install_provider(state: &mut HubState, provider: &str, hubs: Vec<H
         state.selected = None;
         state.details = None;
         state.deleting = None;
+        state.breaking = None;
         state.folder = None;
         state.unfolded.clear();
         state.edit = None;
+        state.git = git::State::default();
     }
     let visible = state
         .hub()
         .map(|hub| hub.nodes.iter().filter(|node| old_keys.get(&node.id) == Some(&node.key)).map(|node| node.id).collect::<HashSet<_>>())
         .unwrap_or_default();
     state.deleting = state.deleting.filter(|id| visible.contains(id));
+    state.breaking = state.breaking.filter(|id| visible.contains(id));
     if state.edit.as_ref().and_then(|edit| edit.node).is_some_and(|id| !visible.contains(&id)) {
         state.edit = None;
     }

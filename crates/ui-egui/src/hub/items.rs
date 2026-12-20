@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
-use super::provider::{Connection, Form, Kind, Node, Request, Saved, Sync};
+use super::provider::{Connection, Form, Kind, Node, Request, Sync};
 use super::{Act, HubState, View, animated, details, name_error, name_field, turning_arrows};
 use crate::SolveApp;
 use crate::ui_kit::{self, BackingTooltipExt as _, Item, Menu, PartCard, PartCardSize, PartFace, PreviewArt};
@@ -198,13 +198,7 @@ pub(super) fn opened_by(node: &Node) -> Option<String> {
 /// Who has it reserved, in a line: by name and since when, "you" for this account, or only that
 /// someone has when this account may not see who. `None` when nobody has.
 pub(super) fn reserved(node: &Node) -> Option<String> {
-    let r = node.reservation.as_ref()?;
-    let when = r.since.map(saved).unwrap_or_default();
-    Some(match (&r.name, r.mine) {
-        (_, true) => tr!("hub.reserved_by_you", when = &when),
-        (Some(name), false) => tr!("hub.reserved_by", name = name, when = &when),
-        (None, false) => tr!("hub.reserved_by_hidden").to_owned(),
-    })
+    super::view_state::reservation_line(node, super::view_state::now_ms())
 }
 
 /// A row's line about people: who has it reserved, then who else has it open.
@@ -217,14 +211,7 @@ pub(super) fn presence(node: &Node) -> Option<String> {
 fn last_saved(node: &Node) -> String {
     node.modified.map(saved).unwrap_or_default()
 }
-pub(super) fn saved(value: Saved) -> String {
-    let Saved::Timestamp(ms) = value;
-    if ms > 253_402_300_799_999 {
-        return "—".into();
-    }
-    let date = solidcraft_engine::crash::utc(ms / 1000);
-    format!("{} UTC", date.get(..16).unwrap_or(&date).replace('T', " "))
-}
+pub(super) use super::view_state::saved;
 
 /// The menu on an item's right button.
 fn menu_items(node: &Node, face: &Face) -> Vec<Item> {
@@ -235,6 +222,14 @@ fn menu_items(node: &Node, face: &Face) -> Vec<Item> {
     let rename = item("hub:menu_rename", tr!("hub.rename"), "rename").off_because((!node.abilities.rename).then(denied).flatten());
     let delete = item("hub:menu_delete", tr!("hub.delete"), "delete").off_because((!node.abilities.delete).then(denied).flatten());
     let mut items = vec![open];
+    if node.is_folder() && node.abilities.link_git {
+        items.push(Item::sep());
+        if node.git.is_some() {
+            items.push(item("hub:menu_git_unlink", tr!("hub.git_unlink"), "close"));
+        } else {
+            items.push(item("hub:menu_git_link", tr!("hub.git_link_menu"), "hub"));
+        }
+    }
     if !node.is_folder() {
         items.push(item("hub:menu_insert", tr!("hub.insert_into_assembly"), "import").off_because(face.no_insert.clone()));
         items.push(item("hub:menu_details", tr!("hub.details"), "document_browser"));
@@ -255,6 +250,8 @@ fn picked(node: &Node, item: Option<Item>) -> Option<Act> {
         "hub:menu_open" if node.abilities.open => Some(Act::Open(node.id)),
         "hub:menu_insert" if node.abilities.insert && matches!(node.kind, Kind::Design { .. }) => Some(Act::Insert(node.id)),
         "hub:menu_details" => Some(Act::Details(node.id)),
+        "hub:menu_git_link" if node.abilities.link_git => Some(Act::LinkGit(node.id)),
+        "hub:menu_git_unlink" if node.abilities.link_git => Some(Act::UnlinkGit(node.id)),
         "hub:menu_rename" if node.abilities.rename => Some(Act::Rename(node.id)),
         "hub:menu_delete" if node.abilities.delete => Some(Act::Delete(node.id)),
         _ => None,
@@ -317,6 +314,9 @@ fn ground(ui: &Ui, hub: &HubState, rect: Rect, node: &Node, selected: bool, rest
 /// How a design stands with the hub: a tick, an arrow up (to send) or down (to receive), or turning
 /// arrows while it is on its way. `backed` sets it on a disc, over a picture.
 fn sync_mark(ui: &Ui, centre: Pos2, node: &Node, face: &Face, backed: bool, now: f64) {
+    if git_mark(ui, centre, node, backed) {
+        return;
+    }
     if node.is_folder() || node.sync.is_none() {
         return;
     }
@@ -347,6 +347,22 @@ fn sync_mark(ui: &Ui, centre: Pos2, node: &Node, face: &Face, backed: bool, now:
     }
     let mark = ui.interact(Rect::from_center_size(centre, Vec2::splat(16.0)), Id::unique(("sc_hub_mark", node.id)), Sense::hover());
     mark.backing_on_hover_text(label);
+}
+
+/// A project kept in Git, or a file in one that needs attention (a conflict, a lock in Git): the
+/// Git mark, with what it means under the pointer. Whether it drew one.
+fn git_mark(ui: &Ui, centre: Pos2, node: &Node, backed: bool) -> bool {
+    let Some((tip, attention)) = super::view_state::git_mark(node) else { return false };
+    let t = Tokens::get();
+    let ink = if attention { t.warning } else { t.accent };
+    if backed {
+        ui.painter().circle_filled(centre, 8.0, t.panel);
+    }
+    super::git::paint_mark(ui.painter(), centre, 14.0, ink);
+    let mark = ui.interact(Rect::from_center_size(centre, Vec2::splat(16.0)), Id::unique(("sc_hub_git_mark", node.id)), Sense::hover());
+    crate::scenario::publish_target(&format!("hub:git_mark:{}", node.name), mark.rect);
+    mark.backing_on_hover_text(tip);
+    true
 }
 
 /// An upload's progress along the bottom of `rect`.
@@ -394,7 +410,7 @@ fn large_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fa
     }
     let more = Rect::from_center_size(pos2(rect.right() - t.space_16, rect.center().y), Vec2::splat(t.form_close_size));
     let mark = pos2(more.left() - t.space_10, rect.center().y);
-    let right = if node.is_folder() { rect.right() - t.space_12 } else { mark.x - t.space_12 };
+    let right = if node.is_folder() && node.git.is_none() { rect.right() - t.space_12 } else { mark.x - t.space_12 };
     let left = thumb.right() + t.space_10;
     let middle = rect.center().y;
     let act = clicks(&response, node, face);
@@ -505,7 +521,7 @@ fn nothing_here(hub: &HubState, ui: &Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::provider::Abilities;
+    use super::super::provider::{Abilities, Saved};
     use super::*;
 
     fn file(kind: Kind, insert: bool) -> Node {
@@ -524,12 +540,15 @@ mod tests {
             count: None,
             sync: None,
             versions: vec![],
+            versions_known: true,
             uses: vec![],
             drawings: vec![],
             used_in: vec![],
             opened_by: vec![],
             reservation: None,
             hidden: Default::default(),
+            git: None,
+            step: None,
         }
     }
 

@@ -2,6 +2,7 @@
 use super::provider::{self, Connection, Entry, Intent, LocationId, Source, SourceId};
 use crate::{SolveApp, hub::provider as view};
 use serde_json::json;
+use solidcraft_engine::schema::hub_git;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 const MAX_NODES: usize = 2_000;
 const MAX_SEARCH_PAGES: usize = 128;
@@ -23,6 +24,8 @@ struct Mutation {
     /// The item whose details are asked for again once it's done (a reservation or a version
     /// changed), with what to say when it went through.
     describe: Option<(Entry, &'static str)>,
+    /// What was asked, so a reservation's answer reaches the open file it's about.
+    endpoint: String,
     answer: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
 }
 /// Two versions being compared on the server: what the view will be called, the job once the
@@ -38,6 +41,31 @@ struct Comparing {
     /// Cancel was pressed before the server named the job: cancel it as soon as it does.
     cancelled: bool,
 }
+/// What a Git call was for, so its answer lands in the right place.
+enum GitAsk {
+    /// A project's status, by its node key.
+    Status(String),
+    /// A pull's or sync's answer, by the project's node key.
+    Outcome(String),
+    Hosts,
+    Repos(String),
+    /// A project linked (with its link) or unlinked (`None`): its node key and location.
+    Linked(String, LocationId, Option<Box<hub_git::ItemGit>>),
+    Token,
+    Resolved(Box<Entry>),
+    Reviews,
+    Reviewed,
+    /// A design's STEP saved where the person picked.
+    StepSaved,
+}
+struct GitCall {
+    hub: String,
+    source: Source,
+    ask: GitAsk,
+    answer: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+}
+/// Git calls under way at once, at most.
+const MAX_GIT_CALLS: usize = 8;
 /// Seconds between two questions about a compare under way.
 const COMPARE_POLL_S: f64 = 0.25;
 #[derive(Default)]
@@ -69,6 +97,9 @@ pub struct Adapter {
     comparing: Option<Comparing>,
     scan: Option<Scan>,
     limited: bool,
+    /// Each team project's repository by (origin, account, location); `None`: not linked.
+    project_git: HashMap<(String, String, String), Option<hub_git::ItemGit>>,
+    git_calls: Vec<GitCall>,
 }
 /// One request to `source`'s server; `None` when this host can't send any.
 fn send(
@@ -174,7 +205,10 @@ impl Adapter {
             name: r.name.clone().or_else(|| r.id.clone()),
             since: Some(view::Saved::Timestamp(r.since.saturating_mul(1000))),
             mine: r.mine,
+            expires: r.expires.map(|at| view::Saved::Timestamp(at.saturating_mul(1000))),
         });
+        let project = self.project_git.get(&(source.origin.clone(), source.account.0.clone(), location.0.clone()));
+        let git = if folder { project.cloned().flatten() } else { kept.git.clone() };
         // Oldest first, as the card lists them from the end.
         let versions = kept
             .versions
@@ -214,6 +248,7 @@ impl Adapter {
                 reserve: ready && may.reserve,
                 release: ready && may.release,
                 break_reservation: ready && may.break_reservation,
+                link_git: ready && folder && project.is_some(),
             },
             owner: entry.as_ref().and_then(|entry| entry.owner.clone()),
             modified: entry.as_ref().and_then(|entry| entry.modified.map(view::Saved::Timestamp)),
@@ -221,6 +256,7 @@ impl Adapter {
             location: entry.as_ref().map(|entry| entry.locator.clone()).unwrap_or_else(|| name_of_location(&location)),
             count: entry.as_ref().and_then(|entry| entry.count),
             sync: None,
+            versions_known: entry.as_ref().is_some_and(|entry| entry.kept.version_can != provider::VersionCan::default() || !entry.kept.versions.is_empty()),
             versions,
             uses,
             drawings: Vec::new(),
@@ -228,9 +264,15 @@ impl Adapter {
             opened_by,
             reservation,
             hidden,
+            git,
+            step: kept.step.clone(),
         };
         if let Some(hub) = self.hubs.get_mut(&key) {
             // A server that keeps versions says what each item allows; an older one says nothing.
+            if node.git.is_some() && !hub.capabilities.git {
+                hub.capabilities.git = true;
+                self.dirty = true;
+            }
             if (may.list || node.reservation.is_some()) && !hub.capabilities.versions {
                 hub.capabilities.versions = true;
                 hub.capabilities.locks = true;
@@ -284,6 +326,12 @@ impl Adapter {
             }
             self.topology = Some(topology);
             self.catalog_revision = app.teams.catalog_revision;
+        }
+        let git: HashMap<_, _> =
+            app.teams.project_git.iter().map(|((origin, account, location), git)| ((origin.clone(), account.0.clone(), location.0.clone()), git.clone())).collect();
+        if git != self.project_git {
+            self.project_git = git;
+            self.relink();
         }
         let live: HashSet<_> = sources.iter().map(identity).collect();
         self.hubs.retain(|key, _| live.contains(key));
@@ -591,17 +639,16 @@ impl Adapter {
             Compare { hub, node, from, to } => {
                 let Some((_, binding)) = self.resolve(&hub, &node) else { return };
                 let Some(entry) = binding.entry.clone().filter(|entry| entry.kept.version_can.open) else { return };
-                let (Ok(a), Ok(b)) = (from.parse::<u64>(), to.parse::<u64>()) else { return };
-                if self.comparing.is_some() || binding.source.connection != Connection::Connected {
-                    return;
-                }
-                // Older first, so additions are what the newer one has.
-                let (a, b) = (a.min(b), a.max(b));
-                let endpoint = format!("/versions/{}:compare", provider::path(&entry.locator));
-                let Some(answer) = send(app, &binding.source, "POST", endpoint, Some(json!({"a": a, "b": b}))) else { return };
-                let title = tr!("hub.compare_title", name = &entry.name, a = &a.to_string(), b = &b.to_string());
-                app.hub.comparing = Some(crate::hub::compare::Progress { title: title.clone(), fraction: 0.0, elapsed: 0, limit: 0 });
-                self.comparing = Some(Comparing { hub, title, source: binding.source, job: None, answer: Some(answer), next: 0.0, cancelled: false });
+                let (a, b, title) = match (from.parse::<u64>(), to.parse::<u64>()) {
+                    (Ok(a), Ok(b)) => {
+                        // Older first, so additions are what the newer one has.
+                        let (a, b) = (a.min(b), a.max(b));
+                        (json!(a), json!(b), tr!("hub.compare_title", name = &entry.name, a = &a.to_string(), b = &b.to_string()))
+                    }
+                    // Git's side of a conflict (`theirs`), the branch (`main`) or a review: the server names them.
+                    _ => (hub_git::version_value(&from), hub_git::version_value(&to), tr!("hub.git_compare_theirs_title", name = &entry.name)),
+                };
+                self.start_compare(app, hub, binding.source, hub_git::compare(&entry.locator, a, b), title);
             }
             CancelCompare { hub } => {
                 let Some(pending) = self.comparing.as_mut().filter(|pending| pending.hub == hub) else { return };
@@ -617,8 +664,256 @@ impl Adapter {
                     None => pending.cancelled = true,
                 }
             }
-            Toggle { .. } | View { .. } | Connect | ReleaseOnSave { .. } => {}
+            GitStatus { hub, node } => self.git_project(app, hub, &node, hub_git::status, GitAsk::Status),
+            GitPull { hub, node } => {
+                if app.hub.git.busy.is_none() {
+                    self.git_project(app, hub, &node, hub_git::pull, GitAsk::Outcome);
+                }
+            }
+            GitSync { hub, node, message } => {
+                if app.hub.git.busy.is_none() {
+                    self.git_project(app, hub, &node, |path| hub_git::sync(path, message.as_deref()), GitAsk::Outcome);
+                    if self.git_calls.iter().any(|call| matches!(&call.ask, GitAsk::Outcome(key) if *key == node)) {
+                        app.hub.git.message.clear();
+                    }
+                }
+            }
+            GitHosts { hub } => {
+                let Some(source) = self.any_source(app, &hub) else { return };
+                self.git_call(app, hub, source, hub_git::hosts(), GitAsk::Hosts);
+            }
+            GitRepos { hub, node, host } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(team) = binding.location.0.strip_prefix("path:").and_then(hub_git::team_of) else { return };
+                let call = hub_git::repos(&host, team);
+                self.git_call(app, hub, binding.source, call, GitAsk::Repos(host));
+            }
+            GitLink { hub, node, host, repo, branch } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(call) = hub_git::link(name_of_location(&binding.location).as_str(), host.as_deref(), &repo, branch.as_deref()) else { return };
+                let link = hub_git::ItemGit { repo, host: host.unwrap_or_default(), branch, ..Default::default() };
+                self.git_call(app, hub, binding.source, call, GitAsk::Linked(node, binding.location, Some(Box::new(link))));
+            }
+            GitUnlink { hub, node } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(call) = hub_git::unlink(&name_of_location(&binding.location)) else { return };
+                self.git_call(app, hub, binding.source, call, GitAsk::Linked(node, binding.location, None));
+            }
+            GitToken { hub, host, forget } => {
+                let Some(source) = self.any_source(app, &hub) else { return };
+                if forget {
+                    self.git_call(app, hub, source, hub_git::token(&host, None), GitAsk::Token);
+                } else {
+                    // The token is what was typed in account settings, for this host only.
+                    let token = std::mem::take(&mut app.hub.git.token);
+                    if token.is_empty() || app.hub.git.token_host.take().as_deref() != Some(host.as_str()) {
+                        return app.set_status(tr!("hub.git_token_type_first"), true);
+                    }
+                    self.git_call(app, hub, source, hub_git::token(&host, Some(&token)), GitAsk::Token);
+                }
+            }
+            GitResolve { hub, node, choice } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(entry) = binding.entry.clone().filter(|entry| entry.can.edit) else { return };
+                let call = hub_git::resolve(&entry.locator, &choice);
+                self.git_call(app, hub, binding.source, call, GitAsk::Resolved(Box::new(entry)));
+            }
+            GitReviews { hub } => {
+                let Some(source) = self.any_source(app, &hub) else { return };
+                self.git_call(app, hub, source, hub_git::reviews(), GitAsk::Reviews);
+            }
+            GitReview { hub, project, branch, decision, note } => {
+                let Some(source) = self.any_source(app, &hub) else { return };
+                let call = hub_git::review(&project, &branch, &decision, note.as_deref());
+                self.git_call(app, hub, source, call, GitAsk::Reviewed);
+            }
+            GitReviewCompare { hub, file, branch } => {
+                let Some(source) = self.any_source(app, &hub) else { return };
+                let name = file.rsplit('/').next().unwrap_or(&file).to_owned();
+                let title = tr!("hub.git_compare_review_title", name = &name, branch = &branch);
+                self.start_compare(app, hub, source, hub_git::compare_review(&file, &branch), title);
+            }
+            StepDownload { hub, node, path } => {
+                let Some((_, binding)) = self.resolve(&hub, &node) else { return };
+                let Some(step) = binding.entry.as_ref().and_then(|entry| entry.kept.step.clone()).filter(|step| step.state == "ready") else {
+                    return app.set_status(tr!("hub.step_not_ready").to_owned(), true);
+                };
+                self.git_call(app, hub, binding.source, hub_git::step_file(&step.path, &path), GitAsk::StepSaved);
+            }
+            Toggle { .. } | View { .. } | Connect | ReleaseOnSave { .. } | SaveNote { .. } => {}
         }
+    }
+    /// Two states of the file at `locator` compared on the server; the result opens as a view.
+    fn start_compare(&mut self, app: &mut SolveApp, hub: String, source: Source, call: hub_git::Call, title: String) {
+        if self.comparing.is_some() || source.connection != Connection::Connected {
+            return;
+        }
+        let Some(answer) = send(app, &source, call.method, call.endpoint, call.body) else { return };
+        app.hub.comparing = Some(crate::hub::compare::Progress { title: title.clone(), fraction: 0.0, elapsed: 0, limit: 0 });
+        self.comparing = Some(Comparing { hub, title, source, job: None, answer: Some(answer), next: 0.0, cancelled: false });
+    }
+    /// A connected source of `hub`, for calls about the hub rather than one of its items.
+    fn any_source(&self, app: &SolveApp, hub: &str) -> Option<Source> {
+        app.teams.provider.sources.iter().find(|source| identity(source) == hub && source.connection == Connection::Connected).cloned()
+    }
+    /// A Git call about the project `node`, built from its path.
+    fn git_project(&mut self, app: &mut SolveApp, hub: String, node: &str, call: impl FnOnce(&str) -> hub_git::Call, ask: impl FnOnce(String) -> GitAsk) {
+        let Some((_, binding)) = self.resolve(&hub, node) else { return };
+        let Some(path) = binding.location.0.strip_prefix("path:").filter(|path| !path.is_empty()) else { return };
+        let call = call(path);
+        let outcome = call.method == "POST";
+        self.git_call(app, hub, binding.source, call, ask(node.to_owned()));
+        if outcome && self.git_calls.iter().any(|call| matches!(&call.ask, GitAsk::Outcome(key) if key == node)) {
+            app.hub.git.busy = Some(node.to_owned());
+        }
+    }
+    fn git_call(&mut self, app: &mut SolveApp, hub: String, source: Source, call: hub_git::Call, ask: GitAsk) {
+        if self.git_calls.len() >= MAX_GIT_CALLS || source.connection != Connection::Connected {
+            return;
+        }
+        let Some(answer) = send(app, &source, call.method, call.endpoint, call.body) else { return };
+        self.git_calls.push(GitCall { hub, source, ask, answer });
+    }
+    /// Projects' Git links changed: every project row says so.
+    fn relink(&mut self) {
+        for hub in self.hubs.values_mut() {
+            for node in &mut hub.nodes {
+                let Some(binding) = self.bindings.get(&(hub.id.clone(), node.id)) else { continue };
+                if binding.entry.as_ref().is_some_and(|entry| entry.kind != "folder") {
+                    continue;
+                }
+                let key = (binding.source.origin.clone(), binding.source.account.0.clone(), binding.location.0.clone());
+                let project = self.project_git.get(&key);
+                let git = project.cloned().flatten();
+                let link = binding.source.connection == Connection::Connected && project.is_some();
+                if node.git != git || node.abilities.link_git != link {
+                    node.git = git;
+                    node.abilities.link_git = link;
+                    self.dirty = true;
+                }
+                if node.git.is_some() && !hub.capabilities.git {
+                    hub.capabilities.git = true;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+    /// What came of the Git calls under way.
+    fn poll_git(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        use crate::hub::git;
+        let mut waiting = Vec::new();
+        for call in std::mem::take(&mut self.git_calls) {
+            let result = match call.answer.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    waiting.push(call);
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tr!("library.unavailable").to_owned()),
+                Ok(result) => result,
+            };
+            if matches!(call.ask, GitAsk::Outcome(_)) {
+                app.hub.git.busy = None;
+            }
+            // An answer for a hub no longer shown has nowhere to go.
+            if self.active.as_deref() != Some(&call.hub) {
+                continue;
+            }
+            let parse = |value: serde_json::Value| serde_json::from_value::<git::Status>(value).map_err(|_| tr!("library.invalid_response").to_owned());
+            match (call.ask, result) {
+                (GitAsk::Status(key), result) => {
+                    let status = result.and_then(parse).unwrap_or_else(|error| git::Status { error: Some(error), ..Default::default() });
+                    app.hub.git.statuses.insert(key, status);
+                }
+                (GitAsk::Outcome(key), Ok(value)) => match parse(value) {
+                    Ok(status) => {
+                        let said = git::outcome(&status);
+                        app.set_status(said.clone(), false);
+                        app.hub.git.results.insert(key.clone(), said);
+                        app.hub.git.statuses.insert(key, status);
+                        // What came in from Git is in the folder's files now.
+                        self.seen = None;
+                        let (hub, folder) = (call.hub.clone(), self.folder);
+                        self.browse(app, &hub, folder);
+                    }
+                    Err(error) => app.set_status(error, true),
+                },
+                (GitAsk::Hosts, Ok(value)) => {
+                    app.hub.git.hosts = Some(serde_json::from_value(value).unwrap_or_default());
+                }
+                (GitAsk::Hosts, Err(error)) => {
+                    app.hub.git.hosts = Some(Vec::new());
+                    app.hub.error = Some(error);
+                }
+                (GitAsk::Repos(host), result) => {
+                    let repos = result.and_then(|value| serde_json::from_value::<git::Repos>(value).map_err(|_| tr!("library.invalid_response").to_owned()));
+                    app.hub.git.repos = Some(repos.unwrap_or_else(|error| {
+                        app.hub.error = Some(error);
+                        git::Repos { host: host.clone(), ..Default::default() }
+                    }));
+                    if let Some(repos) = &mut app.hub.git.repos {
+                        repos.host = host;
+                    }
+                }
+                (GitAsk::Linked(key, location, link), Ok(_)) => {
+                    let link = link.map(|link| *link);
+                    let said = if link.is_some() { tr!("hub.git_linked") } else { tr!("hub.git_unlinked") };
+                    app.set_status(said.to_owned(), false);
+                    let slot = (call.source.origin.clone(), call.source.account.clone(), location.clone());
+                    app.teams.project_git.insert(slot, link.clone());
+                    self.project_git.insert((call.source.origin.clone(), call.source.account.0.clone(), location.0), link);
+                    self.relink();
+                    app.hub.git.asked.remove(&key);
+                    app.hub.git.statuses.remove(&key);
+                    app.hub.git.results.remove(&key);
+                    // An empty project got the repository's files.
+                    app.teams.account_actions.push(super::AccountAction::Refresh(call.source.id.clone()));
+                    self.seen = None;
+                    let (hub, folder) = (call.hub.clone(), self.folder);
+                    self.browse(app, &hub, folder);
+                }
+                (GitAsk::Token, Ok(_)) => {
+                    app.set_status(tr!("hub.git_token_saved").to_owned(), false);
+                    app.hub.git.token.clear();
+                    app.hub.git.token_host = None;
+                    self.git_call(app, call.hub, call.source, hub_git::hosts(), GitAsk::Hosts);
+                }
+                (GitAsk::Resolved(entry), Ok(value)) => {
+                    let said = match value["copy"].as_str() {
+                        Some(copy) => tr!("hub.git_resolved_copy", name = copy.rsplit('/').next().unwrap_or(copy)),
+                        None => tr!("hub.git_resolved").to_owned(),
+                    };
+                    app.set_status(said, false);
+                    app.hub.git.asked.clear();
+                    app.teams.provider.queue(Intent::Describe { item: entry.id, locator: entry.locator });
+                    self.seen = None;
+                    let (hub, folder) = (call.hub.clone(), self.folder);
+                    self.browse(app, &hub, folder);
+                }
+                (GitAsk::Reviews, result) => {
+                    let reviews = result.and_then(|value| serde_json::from_value::<git::Reviews>(value).map_err(|_| tr!("library.invalid_response").to_owned()));
+                    app.hub.git.reviews = Some(reviews.map(|r| r.reviews).unwrap_or_else(|error| {
+                        app.hub.error = Some(error);
+                        Vec::new()
+                    }));
+                }
+                (GitAsk::Reviewed, Ok(_)) => {
+                    app.set_status(tr!("hub.git_review_done").to_owned(), false);
+                    app.hub.git.notes.clear();
+                    app.hub.git.asked.clear();
+                    self.git_call(app, call.hub, call.source, hub_git::reviews(), GitAsk::Reviews);
+                }
+                (GitAsk::StepSaved, Ok(value)) => {
+                    let saved = value["saved"].as_str().unwrap_or_default();
+                    app.set_status(tr!("hub.step_saved", path = saved), false);
+                }
+                (_, Err(error)) => app.set_status(error, true),
+            }
+        }
+        if !waiting.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        waiting.append(&mut self.git_calls);
+        self.git_calls = waiting;
     }
     fn mutate(
         &mut self,
@@ -637,10 +932,10 @@ impl Adapter {
         self.scan = None;
         let (sender, answer) = std::sync::mpsc::channel();
         transport(
-            crate::review_pins::server::Request { origin: source.origin.clone(), account: source.account.clone(), method, endpoint, body },
+            crate::review_pins::server::Request { origin: source.origin.clone(), account: source.account.clone(), method, endpoint: endpoint.clone(), body },
             sender,
         );
-        self.mutation = Some(Mutation { hub, source, target, describe: None, answer });
+        self.mutation = Some(Mutation { hub, source, target, describe: None, endpoint, answer });
     }
     fn poll_mutation(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         let Some(pending) = self.mutation.take() else { return };
@@ -657,7 +952,8 @@ impl Adapter {
                     return;
                 }
                 match result {
-                    Ok(Ok(_)) if pending.describe.is_some() => {
+                    Ok(Ok(value)) if pending.describe.is_some() => {
+                        super::note_reservation(app, (&pending.source.origin, &pending.source.account.0), &pending.endpoint, &value);
                         // The item's card shows its versions and reservation as they are now.
                         if let Some((entry, said)) = pending.describe {
                             app.set_status(said.to_owned(), false);
@@ -804,6 +1100,7 @@ impl Adapter {
                     .collect::<HashSet<_>>();
             self.prune(&identity(&source), parent, &keep);
         }
+        let mut listed = Vec::new();
         for entry in &listing.entries {
             let location =
                 if entry.kind == "folder" { LocationId(format!("path:{}", entry.locator)) } else { LocationId(format!("item:{}", entry.id.0)) };
@@ -814,11 +1111,18 @@ impl Adapter {
                 .cloned()
                 .unwrap_or_else(|| entry.name.clone());
             let node = self.add(&source, location.clone(), parent, name, Some(entry.clone()));
+            listed.extend(node);
             if let (Some(scan), Some(_)) = (&mut self.scan, node)
                 && entry.kind == "folder"
             {
                 scan.queue.push_back((source.clone(), location));
             }
+        }
+        // A file new since the last listing (an upload) takes its place in the server's order.
+        if let Some(hub) = self.hubs.get_mut(&identity(&source))
+            && order_as_listed(&mut hub.nodes, &listed)
+        {
+            self.dirty = true;
         }
         if let Some(scan) = &mut self.scan {
             scan.waiting = false;
@@ -900,6 +1204,7 @@ impl Adapter {
         }
         self.poll_mutation(app, ctx);
         self.poll_compare(app, ctx);
+        self.poll_git(app, ctx);
         if app.teams.provider.listing.is_none()
             && matches!(app.teams.provider.error, Some(provider::Failure::Unavailable | provider::Failure::InvalidResponse))
             && let (Some(source), Some(location)) = (app.teams.provider.source(), app.teams.provider.location.as_ref())
@@ -1000,6 +1305,23 @@ fn version_name(name: &str, n: u64) -> String {
     if extension.is_empty() { named } else { format!("{named}.{extension}") }
 }
 
+/// Puts the nodes `listed` in the order the server listed them, in the places they already take
+/// among the others. Whether anything moved.
+fn order_as_listed(nodes: &mut [view::Node], listed: &[view::NodeId]) -> bool {
+    let rank: HashMap<view::NodeId, usize> = listed.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let slots: Vec<usize> = nodes.iter().enumerate().filter(|(_, node)| rank.contains_key(&node.id)).map(|(i, _)| i).collect();
+    let mut ordered: Vec<view::Node> = slots.iter().map(|&i| nodes[i].clone()).collect();
+    ordered.sort_by_key(|node| rank.get(&node.id).copied().unwrap_or(usize::MAX));
+    let mut moved = false;
+    for (slot, node) in slots.into_iter().zip(ordered) {
+        if nodes[slot].id != node.id {
+            nodes[slot] = node;
+            moved = true;
+        }
+    }
+    moved
+}
+
 fn name_of_location(location: &LocationId) -> String {
     location.0.strip_prefix("path:").unwrap_or(&location.0).to_owned()
 }
@@ -1091,6 +1413,25 @@ mod tests {
         super::super::sign_out_origin(&mut app, "https://cad.example.org");
         adapter.tick(&mut app, &ctx);
         assert!(app.hub.hubs[0].nodes.is_empty());
+    }
+    #[test]
+    fn an_upload_takes_its_place_in_the_listing_and_its_versions_load_first() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        let row = |name: &str| json!({"id": format!("teams/example/fixture/{name}"), "path": format!("teams/example/fixture/{name}"), "name": name, "kind": "file", "modified": 1, "can": {"view": true, "download": true, "edit": true}});
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(&mut app, &ctx, "one", json!([row("Arm.sc"), row("Lid.sc")]));
+        adapter.tick(&mut app, &ctx);
+        // Bracket.sc was uploaded: the server lists it between the two.
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(&mut app, &ctx, "two", json!([row("Arm.sc"), row("Bracket.sc"), row("Lid.sc")]));
+        adapter.tick(&mut app, &ctx);
+        let catalog = &app.hub.hubs[0];
+        let names: Vec<&str> = catalog.children(Some(project)).into_iter().filter_map(|id| catalog.node(id)).map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["Arm.sc", "Bracket.sc", "Lid.sc"]);
+        // A listing row says nothing of versions: the card loads them before it says there are none.
+        assert!(catalog.nodes.iter().filter(|node| node.parent == Some(project)).all(|node| !node.versions_known));
     }
     #[test]
     fn folder_creation_keeps_the_browse_location_and_checks_its_abilities() {
@@ -1558,5 +1899,236 @@ mod tests {
             let badge = h.app.tree.links.get(component).unwrap_or_else(|| panic!("drag {drag}: no link badge"));
             assert!(badge.file.contains(bracket), "drag {drag}: {badge:?}");
         }
+    }
+    type Sent = std::rc::Rc<std::cell::RefCell<Vec<(&'static str, String, Option<serde_json::Value>)>>>;
+    /// A transport that keeps what was sent and answers each call with the next reply.
+    fn answering(app: &mut SolveApp, replies: Vec<Result<serde_json::Value, String>>) -> Sent {
+        let sent: Sent = Default::default();
+        let replies = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from(replies)));
+        let captured = sent.clone();
+        app.services.team_http = Some(Box::new(move |request: crate::review_pins::server::Request, done| {
+            captured.borrow_mut().push((request.method, request.endpoint, request.body));
+            let _ = done.send(replies.borrow_mut().pop_front().unwrap_or_else(|| Ok(json!({}))));
+        }));
+        sent
+    }
+    /// A team whose project is linked to a repository, as the library's sources say.
+    fn linked() -> (SolveApp, Adapter, egui::Context) {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        super::super::install_sources(&mut app, "https://cad.example.org", serde_json::from_value(json!({"account":{"id":"member","name":null},"unread":0,"sources":[{"kind":"team","name":"Example team","location":"path:teams/example","projects":[
+            {"name":"Fixture project","location":"path:teams/example/fixture","git":{"host":"cad","repo":"research/gearbox","branch":"main"}},
+            {"name":"Loose project","location":"path:teams/example/loose","git":null}]}]})).unwrap());
+        let mut adapter = Adapter::default();
+        adapter.tick(&mut app, &ctx);
+        (app, adapter, ctx)
+    }
+    #[test]
+    fn a_linked_project_shows_its_git_mark_status_sync_and_link() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let (mut app, mut adapter, ctx) = linked();
+        let hub = app.hub.hubs[0].id.clone();
+        assert!(app.hub.hubs[0].capabilities.git);
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().clone();
+        assert_eq!(project.git.as_ref().map(|g| g.repo.as_str()), Some("research/gearbox"));
+        assert!(project.abilities.link_git);
+        let loose = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Loose project").unwrap().clone();
+        assert!(loose.git.is_none() && loose.abilities.link_git);
+        let status = json!({"path": "teams/example/fixture", "host": "cad", "repo": "research/gearbox", "branch": "main", "last_sync": 1766102400, "error": null,
+            "outgoing": [], "incoming": [{"path": "arm.solidcraft", "change": "M", "author": "Bob Example", "time": 1766102400, "message": "Longer arm"}],
+            "conflicts": [], "reviews": [], "can": {"sync": true, "pull": true, "resolve": true}, "push_as": "you"});
+        let mut synced = status.clone();
+        synced["incoming"] = json!([]);
+        synced["sent"] = json!(["lid.solidcraft"]);
+        synced["review"] = json!("work/member");
+        let sent = answering(&mut app, vec![Ok(status), Ok(synced), Ok(json!({})), Err("Linking projects needs projects.manage".into())]);
+        adapter.action(&mut app, view::Request::GitStatus { hub: hub.clone(), node: project.key.clone() });
+        adapter.tick(&mut app, &ctx);
+        assert_eq!(sent.borrow()[0].1, "/git/status/teams/example/fixture?fetch=1");
+        assert_eq!(app.hub.git.statuses[&project.key].incoming.len(), 1);
+        app.hub.git.message = "Longer lid".into();
+        adapter.action(&mut app, view::Request::GitSync { hub: hub.clone(), node: project.key.clone(), message: Some("Longer lid".into()) });
+        assert_eq!(app.hub.git.busy.as_deref(), Some(project.key.as_str()));
+        adapter.tick(&mut app, &ctx);
+        assert!(app.hub.git.busy.is_none());
+        assert_eq!(sent.borrow()[1].1, "/git/sync/teams/example/fixture");
+        assert_eq!(sent.borrow()[1].2, Some(json!({"message": "Longer lid"})));
+        assert!(app.hub.git.results[&project.key].contains("sent for review on work/member"), "{:?}", app.hub.git.results);
+        adapter.action(&mut app, view::Request::GitUnlink { hub: hub.clone(), node: project.key.clone() });
+        adapter.tick(&mut app, &ctx);
+        assert!(sent.borrow().iter().any(|(m, e, _)| *m == "DELETE" && e == "/teams/example/projects/fixture/git"));
+        assert!(app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().git.is_none());
+        adapter.action(&mut app, view::Request::GitLink { hub, node: loose.key, host: Some("cad".into()), repo: "research/loose".into(), branch: None });
+        adapter.tick(&mut app, &ctx);
+        let link = sent.borrow().iter().find(|(m, _, _)| *m == "PUT").cloned().unwrap();
+        assert_eq!((link.1.as_str(), link.2), ("/teams/example/projects/loose/git", Some(json!({"repo": "research/loose", "host": "cad", "branch": null}))));
+        assert!(app.hub.hubs[0].nodes.iter().find(|node| node.name == "Loose project").unwrap().git.is_none(), "a refused link changes nothing");
+    }
+    #[test]
+    fn a_conflict_settles_and_compares_with_git_and_reviews_are_decided() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let (mut app, mut adapter, ctx) = fixture();
+        let (hub, bracket) = bracket_with_versions(&mut app, &mut adapter, &ctx);
+        let key = app.hub.hubs[0].nodes.iter().find(|node| node.key == bracket).unwrap().key.clone();
+        // Settling needs the right to save the file.
+        for binding in adapter.bindings.values_mut() {
+            if let Some(entry) = binding.entry.as_mut().filter(|entry| entry.locator == bracket) {
+                entry.can.edit = true;
+            }
+        }
+        let sent = answering(&mut app, vec![Ok(json!({"copy": "teams/alpha/bracket (Git).solidcraft"})), Ok(json!({"state": "running", "job": "j1"}))]);
+        adapter.action(&mut app, view::Request::GitResolve { hub: hub.clone(), node: key.clone(), choice: "both".into() });
+        adapter.tick(&mut app, &ctx);
+        assert_eq!(sent.borrow()[0].1, format!("/git/resolve/{bracket}"));
+        assert_eq!(sent.borrow()[0].2, Some(json!({"choice": "both"})));
+        assert!(app.status.as_ref().is_some_and(|s| s.0.contains("bracket (Git).solidcraft")), "{:?}", app.status);
+        adapter.action(&mut app, view::Request::Compare { hub: hub.clone(), node: key, from: "3".into(), to: "theirs".into() });
+        let compare = sent.borrow().iter().find(|(_, e, _)| e.ends_with(":compare")).cloned().unwrap();
+        assert_eq!(compare.2, Some(json!({"a": 3, "b": "theirs"})));
+        adapter.action(&mut app, view::Request::CancelCompare { hub: hub.clone() });
+        adapter.comparing = None;
+        let sent = answering(&mut app, vec![Ok(json!({})), Ok(json!({"reviews": []}))]);
+        adapter.action(&mut app, view::Request::GitReview { hub: hub.clone(), project: "teams/example/fixture".into(), branch: "work/ann".into(), decision: "send_back".into(), note: Some("Wall too thin".into()) });
+        adapter.tick(&mut app, &ctx);
+        assert_eq!(sent.borrow()[0].1, "/git/review/teams/example/fixture");
+        assert_eq!(sent.borrow()[0].2, Some(json!({"branch": "work/ann", "action": "send_back", "note": "Wall too thin"})));
+        adapter.tick(&mut app, &ctx);
+        assert_eq!(sent.borrow()[1].1, "/git/reviews");
+        assert_eq!(app.hub.git.reviews.as_ref().map(Vec::len), Some(0));
+        let sent = answering(&mut app, vec![]);
+        adapter.action(&mut app, view::Request::GitReviewCompare { hub, file: "teams/example/fixture/arm.solidcraft".into(), branch: "work/ann".into() });
+        let compare = sent.borrow()[0].clone();
+        assert_eq!((compare.1.as_str(), compare.2), ("/versions/teams/example/fixture/arm.solidcraft:compare", Some(json!({"a": "main", "b": "review:work/ann"}))));
+    }
+    #[test]
+    fn an_item_carries_its_git_state_and_when_its_reservation_ends() {
+        let (mut app, mut adapter, ctx) = fixture();
+        let mut reply: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/item-reserved-reply.json")).unwrap();
+        reply["reserved_by"]["expires"] = json!(1797300000);
+        reply["git"] = json!({"repo": "research/gearbox", "host": "cad", "conflict": {"path": "bracket.solidcraft", "kind": "changed", "since": 1, "theirs": {"author": "Bob", "time": 2, "message": "Thicker"}}, "locked_by": "bob", "unsent": 2, "review": null});
+        let bracket = reply["path"].as_str().unwrap().to_owned();
+        // A listing row carries its id; the item reply only its path.
+        reply["id"] = json!(bracket);
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        let step: Option<solidcraft_engine::schema::hub_git::Step> = serde_json::from_value(reply["step"].clone()).unwrap();
+        listing(&mut app, &ctx, "one", json!([reply]));
+        adapter.tick(&mut app, &ctx);
+        let node = app.hub.hubs[0].nodes.iter().find(|node| node.key == bracket).unwrap();
+        let git = node.git.as_ref().unwrap();
+        assert_eq!((git.locked_by.as_deref(), git.unsent), (Some("bob"), 2));
+        assert_eq!(git.conflict.as_ref().map(|c| c.kind.as_str()), Some("changed"));
+        assert_eq!(node.reservation.as_ref().and_then(|r| r.expires), Some(view::Saved::Timestamp(1_797_300_000_000)));
+        // The server's recorded reply carries the STEP beside the design as it was then.
+        assert_eq!(node.step, step);
+        if let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/teams/git/item-git-conflict-reply.json")) {
+            let entry = provider::detail(serde_json::from_str(&text).unwrap()).unwrap();
+            assert!(entry.kept.git.is_some_and(|git| git.conflict.is_some()));
+        }
+    }
+    #[test]
+    fn a_ready_step_beside_a_design_is_saved_where_the_person_picks() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let (mut app, mut adapter, ctx) = fixture();
+        let mut reply: serde_json::Value = serde_json::from_str(include_str!("../../../../tests/fixtures/teams/item-reply.json")).unwrap();
+        let bracket = reply["path"].as_str().unwrap().to_owned();
+        reply["id"] = json!(bracket);
+        reply["step"] = json!({"path": "teams/example/fixture/Bracket.step", "state": "pending", "version": null, "error": null});
+        let hub = app.hub.hubs[0].id.clone();
+        let project = app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().id;
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(&mut app, &ctx, "one", json!([reply.clone()]));
+        adapter.tick(&mut app, &ctx);
+        let node = app.hub.hubs[0].nodes.iter().find(|node| node.key == bracket).unwrap();
+        assert_eq!(node.step.as_ref().map(|step| step.state.as_str()), Some("pending"));
+        let save_to = if cfg!(windows) { "C:\\work\\Bracket.step" } else { "/work/Bracket.step" };
+        // Not made yet: nothing is asked for.
+        let sent = answering(&mut app, vec![]);
+        adapter.action(&mut app, view::Request::StepDownload { hub: hub.clone(), node: bracket.clone(), path: save_to.into() });
+        assert!(sent.borrow().is_empty());
+        assert!(app.status.as_ref().is_some_and(|s| s.2), "{:?}", app.status);
+        reply["step"]["state"] = json!("ready");
+        adapter.browse(&mut app, &hub, Some(project));
+        listing(&mut app, &ctx, "two", json!([reply]));
+        adapter.tick(&mut app, &ctx);
+        let sent = answering(&mut app, vec![Ok(json!({"saved": save_to}))]);
+        adapter.action(&mut app, view::Request::StepDownload { hub, node: bracket, path: save_to.into() });
+        adapter.tick(&mut app, &ctx);
+        assert_eq!(sent.borrow()[0].0, "GET");
+        assert_eq!(sent.borrow()[0].1, "/files/teams/example/fixture/Bracket.step");
+        assert_eq!(sent.borrow()[0].2, Some(json!({"save_to": save_to})));
+        assert!(app.status.as_ref().is_some_and(|s| !s.2 && s.0.contains(save_to)), "{:?}", app.status);
+    }
+    #[test]
+    fn a_file_opened_to_edit_is_reserved_or_opens_read_only_and_is_released_when_closed() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let (mut app, _, ctx) = fixture();
+        let source = app.teams.provider.sources[0].clone();
+        let item: provider::Entry = serde_json::from_value(json!({"id":"teams/example/fixture/Bracket.sc","path":"teams/example/fixture/Bracket.sc","name":"Bracket.sc","kind":"file","can":{"view":true,"download":true,"edit":true}})).unwrap();
+        // Someone else holds it: it opens read-only and says who.
+        let held = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/teams/reserve-on-open-reply.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .filter(|reply| reply["opened"] == "read_only")
+            .unwrap_or_else(|| json!({"path": "teams/example/fixture/Bracket.sc", "opened": "read_only", "reserve_on_open": true, "reserved_by": {"id": "ann", "name": "Ann", "mine": false, "since": 1, "expires": null}}));
+        // Opening a file also tells the server it's recent: that call is answered first.
+        let sent = answering(&mut app, vec![Ok(json!({})), Ok(held.clone())]);
+        app.session.path = Some("/cache/Bracket.sc".into());
+        super::super::bind_document(&mut app, source.clone(), item.clone());
+        super::super::tick(&mut app, &ctx);
+        assert!(sent.borrow().iter().any(|(m, e, _)| *m == "POST" && e == "/reservations/teams/example/fixture/Bracket.sc?open=true"), "{:?}", sent.borrow());
+        assert!(app.session.read_only);
+        let name = held["reserved_by"]["name"].as_str().unwrap_or("Ann");
+        assert!(app.status.as_ref().is_some_and(|s| s.0.contains(name)), "{:?}", app.status);
+        assert!(app.teams.held_on_open.is_empty());
+        // Free, on a team that reserves on open: it's reserved, then released when its tab closes.
+        app.session.read_only = false;
+        app.teams.bindings.clear();
+        let sent = answering(&mut app, vec![Ok(json!({})), Ok(json!({"path": "teams/example/fixture/Bracket.sc", "opened": "edit", "reserve_on_open": true, "reserved_by": {"id": "member", "mine": true, "since": 1, "expires": 1797300000}}))]);
+        super::super::bind_document(&mut app, source, item);
+        super::super::tick(&mut app, &ctx);
+        assert!(!app.session.read_only);
+        assert!(app.teams.held_on_open.contains_key(&app.session.uid));
+        app.teams.bindings.clear();
+        super::super::tick(&mut app, &ctx);
+        assert!(sent.borrow().iter().any(|(m, e, _)| *m == "DELETE" && e == "/reservations/teams/example/fixture/Bracket.sc?mine=true"), "{:?}", sent.borrow());
+        assert!(app.teams.held_on_open.is_empty());
+    }
+    #[test]
+    fn the_open_file_knows_its_reservation_from_each_reservation_reply() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let (mut app, _, ctx) = fixture();
+        let source = app.teams.provider.sources[0].clone();
+        let path = "teams/example/fixture/Bracket.sc";
+        let item: provider::Entry = serde_json::from_value(json!({"id": path, "path": path, "name": "Bracket.sc", "kind": "file", "can": {"view": true, "download": true, "edit": true}})).unwrap();
+        let mine = json!({"path": path, "opened": "edit", "reserve_on_open": true, "reserved_by": {"id": "member", "mine": true, "since": 1, "expires": null}});
+        // Reserved as it opens: the File menu offers to release it on save straight away.
+        answering(&mut app, vec![Ok(json!({})), Ok(mine)]);
+        app.session.path = Some("/cache/Bracket.sc".into());
+        super::super::bind_document(&mut app, source.clone(), item);
+        assert!(!super::super::holds_reservation(&app));
+        super::super::tick(&mut app, &ctx);
+        assert!(super::super::holds_reservation(&app));
+        // Released with the save: it no longer does.
+        answering(&mut app, vec![Ok(json!({"path": path, "reserved_by": null}))]);
+        let uid = app.session.uid;
+        app.teams.release_on_save.insert(uid);
+        super::super::release_after_save(&mut app, uid);
+        super::super::tick(&mut app, &ctx);
+        assert!(!super::super::holds_reservation(&app));
+        // A reply about another file, another account or not about reservations changes nothing.
+        let taken = json!({"path": path, "reserved_by": {"id": "member", "mine": true, "since": 2}});
+        let binding = app.teams.bindings.get_mut(&app.session.uid).unwrap();
+        assert!(!super::super::take_reservation(binding, (&source.origin, "someone-else"), path, &Some(Default::default())));
+        assert!(super::super::reservation_reply("/item/teams/example/fixture/Bracket.sc", &taken).is_none());
+        let (other, holder) = super::super::reservation_reply("/reservations/x", &json!({"path": "teams/example/fixture/Lid.sc", "reserved_by": taken["reserved_by"]})).unwrap();
+        assert!(!super::super::take_reservation(binding, (&source.origin, &source.account.0), &other, &holder));
+        assert!(!super::super::holds_reservation(&app));
     }
 }

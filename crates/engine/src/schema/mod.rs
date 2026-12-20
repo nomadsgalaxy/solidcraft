@@ -124,6 +124,7 @@ pub mod hole_callout;
 pub mod hole_stacks;
 pub mod holes;
 pub mod hub;
+pub mod hub_git;
 pub mod insert_mesh;
 pub mod insert_step;
 pub mod inspect;

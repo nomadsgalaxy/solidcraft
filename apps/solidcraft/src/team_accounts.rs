@@ -2,6 +2,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use solidcraft_engine::schema::hub_git::note_query;
 use solidcraft_ui_egui::agent_chat::backend::Secrets;
 use solidcraft_ui_egui::{
     SolveApp,
@@ -694,13 +695,16 @@ impl Bridge {
             }));
             let save_ctx = ctx.clone();
             let save_events = self.sender.clone();
+            let notes = app.teams.save_notes.clone();
             app.services.persist_remote = Some(Box::new(move |path, bytes| {
                 let ctx = save_ctx.clone();
                 let events = save_events.clone();
                 let (done, receiver) = mpsc::channel();
                 let (vault, files) = (vault.clone(), files.clone());
+                // The note written for this save, if any; it's forgotten once the save went through.
+                let note = notes.lock().ok().and_then(|notes| notes.get(&path).cloned());
                 let _ = std::thread::Builder::new().name("team-save".into()).spawn(move || {
-                    let result = persist(&vault, &files, &path, &bytes, &events);
+                    let result = persist(&vault, &files, &path, &bytes, &events, note.as_deref());
                     let _ = done.send(result);
                     ctx.request_repaint();
                 });
@@ -1177,8 +1181,15 @@ impl Drop for Bridge {
     }
 }
 
-fn persist(vault: &Arc<Mutex<Vault>>, files: &RemoteFiles, path: &str, bytes: &[u8], events: &mpsc::Sender<Event>) -> Result<(), String> {
-    persist_at(vault, files, path, bytes, &files_path()?, Some(events))
+fn persist(
+    vault: &Arc<Mutex<Vault>>,
+    files: &RemoteFiles,
+    path: &str,
+    bytes: &[u8],
+    events: &mpsc::Sender<Event>,
+    note: Option<&str>,
+) -> Result<(), String> {
+    persist_at(vault, files, path, bytes, &files_path()?, Some(events), note)
 }
 fn persist_at(
     vault: &Arc<Mutex<Vault>>,
@@ -1187,6 +1198,7 @@ fn persist_at(
     bytes: &[u8],
     manifest: &std::path::Path,
     events: Option<&mpsc::Sender<Event>>,
+    note: Option<&str>,
 ) -> Result<(), String> {
     let file = files
         .lock()
@@ -1216,7 +1228,7 @@ fn persist_at(
     })?;
     let condition = file.item.etag.as_deref().map(|etag| ("If-Match", etag)).unwrap_or(("If-None-Match", "*"));
     let response = agent()
-        .put(format!("{}/api/v1/files/{}", file.origin, provider::path(&file.item.locator)))
+        .put(format!("{}/api/v1/files/{}{}", file.origin, provider::path(&file.item.locator), note_query(note)))
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/octet-stream")
         .header(condition.0, condition.1)
@@ -1234,7 +1246,11 @@ fn persist_at(
             return Err(solidcraft_ui_egui::tr!("library.signin_save").into());
         }
         412 => return Err(solidcraft_ui_egui::tr!("library.save_conflict").into()),
-        423 => return Err(solidcraft_ui_egui::tr!("hub.save_reserved").into()),
+        // Say whose reservation it is when the server lets this account see them.
+        423 => {
+            let holder = reopened_item(vault, &file).ok().and_then(|item| item.kept.reserved_by);
+            return Err(solidcraft_ui_egui::hub::view_state::save_reserved(holder.as_ref()));
+        }
         _ => return Err(solidcraft_ui_egui::tr!("library.save_refused").into()),
     }
     let etag = response.headers().get("ETag").and_then(|h| h.to_str().ok()).ok_or(solidcraft_ui_egui::tr!("library.save_unacknowledged"))?.to_owned();
@@ -1261,16 +1277,22 @@ fn review_request(
             || (request.method == "POST" && request.endpoint.starts_with("/files/") && request.endpoint.ends_with(":move"))
             || (request.method == "POST" && request.endpoint == "/presence")
             || (request.method == "GET" && request.endpoint.starts_with("/versions/"))
+            // A design's STEP, saved where the person chose.
+            || step_destination(&request).is_some()
             || (request.method == "POST"
                 && request.endpoint.starts_with("/versions/")
                 && (request.endpoint.ends_with(":promote") || request.endpoint.ends_with(":compare")))
             || (matches!(request.method, "GET" | "DELETE") && request.endpoint.starts_with("/compare/"))
             || (matches!(request.method, "POST" | "DELETE") && request.endpoint.starts_with("/reservations/"))
-            || matches!(request.endpoint.as_str(), "/attention" | "/me/recent" | "/notifications" | "/notifications:read"))
+            || matches!(request.endpoint.as_str(), "/attention" | "/me/recent" | "/notifications" | "/notifications:read")
+            // Git behind the team server: status, pull, sync, resolve, reviews, hosts and tokens (never the webhook).
+            || (request.endpoint.starts_with("/git/") && !request.endpoint.starts_with("/git/hook/"))
+            || (matches!(request.method, "PUT" | "DELETE") && request.endpoint.starts_with("/teams/") && request.endpoint.ends_with("/git")))
     {
         return Err(solidcraft_ui_egui::tr!("library.local_request_refused").into());
     }
     let comments = request.endpoint.starts_with("/comments/");
+    let git = request.endpoint.starts_with("/git/") || request.endpoint.ends_with("/git");
     let disconnected =
         if comments { solidcraft_ui_egui::tr!("library.review_disconnected") } else { solidcraft_ui_egui::tr!("library.disconnected") };
     let refused = if comments { solidcraft_ui_egui::tr!("library.review_refused") } else { solidcraft_ui_egui::tr!("library.request_refused") };
@@ -1286,6 +1308,8 @@ fn review_request(
     })?;
     let url = format!("{}/api/v1{}", request.origin, request.endpoint);
     let auth = format!("Bearer {token}");
+    // Where a design's STEP goes: the body says, and isn't sent with the GET.
+    let step_to = step_destination(&request).map(str::to_owned);
     let mut response = match request.method {
         "GET" => agent().get(&url).header("Authorization", &auth).call(),
         "POST" => agent()
@@ -1295,7 +1319,10 @@ fn review_request(
             // No body is an empty object: the server takes only an object, so `null` would be refused.
             .send(request.body.unwrap_or_else(|| serde_json::json!({})).to_string()),
         "DELETE" => agent().delete(&url).header("Authorization", &auth).call(),
-        "PUT" => agent().put(&url).header("Authorization", &auth).send(&[][..]),
+        "PUT" => match request.body {
+            Some(body) => agent().put(&url).header("Authorization", &auth).header("Content-Type", "application/json").send(body.to_string()),
+            None => agent().put(&url).header("Authorization", &auth).send(&[][..]),
+        },
         _ => return Err(solidcraft_ui_egui::tr!("library.local_request_refused").into()),
     }
     .map_err(|_| disconnected)?;
@@ -1312,15 +1339,42 @@ fn review_request(
         return Err(solidcraft_ui_egui::tr!("hub.compare_busy").into());
     }
     if !response.status().is_success() {
+        // Git calls say why in the server's own words (busy, both have files, the host failed).
+        if git {
+            let said = response.body_mut().with_config().limit(64 << 10).read_to_vec().ok().and_then(|bytes| server_error(&bytes));
+            return Err(said.unwrap_or_else(|| refused.into()));
+        }
         return Err(refused.into());
     }
     if response.status() == 204 {
         return Ok(serde_json::Value::Null);
     }
+    if let Some(destination) = step_to {
+        let bytes = response.body_mut().with_config().limit(512 << 20).read_to_vec().map_err(|_| unreadable)?;
+        solidcraft_engine::io::write_atomic(std::path::Path::new(&destination), &bytes, false)
+            .map_err(|_| solidcraft_ui_egui::tr!("hub.step_save_failed"))?;
+        return Ok(serde_json::json!({"saved": destination}));
+    }
     // A finished compare carries both versions' meshes.
     let limit = if request.method == "GET" && request.endpoint.starts_with("/compare/") { 96 << 20 } else { 8 << 20 };
     let bytes = response.body_mut().with_config().limit(limit).read_to_vec().map_err(|_| unreadable)?;
     serde_json::from_slice(&bytes).map_err(|_| invalid.into())
+}
+
+/// Where a `GET /files/{name}.step` saves its bytes: the `.step` file the person picked
+/// (`{"save_to": path}`). `None` for every other request.
+fn step_destination(request: &solidcraft_ui_egui::review_pins::server::Request) -> Option<&str> {
+    let step = |s: &str| s.to_ascii_lowercase().ends_with(".step");
+    (request.method == "GET" && request.endpoint.starts_with("/files/") && step(&request.endpoint))
+        .then(|| request.body.as_ref()?.get("save_to")?.as_str())
+        .flatten()
+        .filter(|path| step(path) && std::path::Path::new(path).is_absolute())
+}
+
+/// The words for a person in an error reply (`{"error": "...", "code": "..."}`), if there are any.
+fn server_error(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    value["error"].as_str().map(str::trim).filter(|said| !said.is_empty()).map(|said| said.chars().take(500).collect())
 }
 
 async fn receive<T>(receiver: mpsc::Receiver<T>, ctx: egui::Context) -> Option<T> {
@@ -1691,6 +1745,66 @@ mod tests {
         assert!(sent.ends_with("\r\n\r\n{}"), "{sent}");
     }
     #[test]
+    fn git_calls_send_their_body_and_say_why_the_server_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let vault = Arc::new(Mutex::new(Vault {
+            credentials: HashMap::from([(
+                origin.clone(),
+                Credential {
+                    account: Account { origin: origin.clone(), user: "dan".into(), device: "test-device".into() },
+                    access: "token".into(),
+                    refresh: "test-refresh".into(),
+                    expires: Instant::now() + Duration::from_secs(300),
+                },
+            )]),
+        }));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                let mut buffer = [0; 1024];
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let reply = r#"{"error":"Another sync of this project is running","code":"busy"}"#;
+            stream.write_all(format!("HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let request = |method: &'static str, endpoint: &str, body: Option<serde_json::Value>| solidcraft_ui_egui::review_pins::server::Request {
+            origin: origin.clone(),
+            account: provider::AccountId("dan".into()),
+            method,
+            endpoint: endpoint.into(),
+            body,
+        };
+        let (events, _) = mpsc::channel();
+        // The webhook is the host's, never the app's.
+        assert!(review_request(&vault, request("POST", "/git/hook/cad", None), &events).is_err());
+        let said = review_request(&vault, request("PUT", "/teams/research/projects/gearbox/git", Some(serde_json::json!({"repo":"research/gearbox"}))), &events);
+        assert_eq!(said, Err("Another sync of this project is running".into()));
+        let sent = server.join().unwrap();
+        assert!(sent.starts_with("PUT /api/v1/teams/research/projects/gearbox/git "), "{sent}");
+        assert!(sent.to_ascii_lowercase().contains("content-type: application/json"), "{sent}");
+        assert!(sent.ends_with(r#"{"repo":"research/gearbox"}"#), "{sent}");
+        assert_eq!(note_query(Some("  ")), "");
+        assert_eq!(note_query(Some("Thicker wall & lid")), "?note=Thicker%20wall%20%26%20lid");
+        assert_eq!(note_query(Some(&"é".repeat(600))).matches("%C3%A9").count(), 500);
+        // A design's STEP is fetched only to an absolute .step file the person picked.
+        let save_to = if cfg!(windows) { "C:\\work\\Bracket.STEP" } else { "/work/Bracket.STEP" };
+        let to = |json: serde_json::Value| Some(serde_json::json!({ "save_to": json }));
+        assert_eq!(step_destination(&request("GET", "/files/teams/a/Bracket.step", to(save_to.into()))), Some(save_to));
+        assert_eq!(step_destination(&request("GET", "/files/teams/a/Bracket.step", to("Bracket.step".into()))), None);
+        assert_eq!(step_destination(&request("GET", "/files/teams/a/Bracket.step", to("/work/Bracket.sh".into()))), None);
+        assert_eq!(step_destination(&request("GET", "/files/teams/a/Bracket.solidcraft", to(save_to.into()))), None);
+        assert_eq!(step_destination(&request("DELETE", "/files/teams/a/Bracket.step", to(save_to.into()))), None);
+        assert_eq!(step_destination(&request("GET", "/files/teams/a/Bracket.step", None)), None);
+    }
+    #[test]
     fn an_acknowledged_save_keeps_cached_bytes_and_version_together() {
         let dir = std::env::temp_dir().join(format!("solidcraft-team-save-{}", random().unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1741,7 +1855,7 @@ mod tests {
             cached.clone(),
             RemoteFile { origin, account: provider::AccountId("reviewer".into()), source: provider::SourceId("example".into()), item },
         )])));
-        persist_at(&vault, &files, &cached, body, &manifest, None).unwrap();
+        persist_at(&vault, &files, &cached, body, &manifest, None, None).unwrap();
         server.join().unwrap();
         assert_eq!(std::fs::read(&cached).unwrap(), body);
         let metadata = std::fs::read(&manifest).unwrap();
@@ -1749,6 +1863,73 @@ mod tests {
         assert!(!String::from_utf8_lossy(&metadata).contains("test-refresh"));
         let stored: HashMap<String, RemoteFile> = serde_json::from_slice(&metadata).unwrap();
         assert_eq!(stored.get(&cached).unwrap().item.etag.as_deref(), Some("\"new\""));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_save_refused_by_a_reservation_names_its_holder() {
+        // The server's real item reply for a file ANN has reserved.
+        let reply = include_str!("../../../tests/fixtures/teams/item-reserved-reply.json");
+        let dir = std::env::temp_dir().join(format!("solidcraft-team-reserved-{}", random().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cached, manifest) = (dir.join("bracket.solidcraft"), dir.join("bindings.json"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let body = b"design bytes";
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in [None, Some(reply)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut buffer = [0; 4096];
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") else { continue };
+                    if answer.is_some() || request.len() >= end + 4 + body.len() {
+                        break;
+                    }
+                }
+                asked.push(String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_owned());
+                let text = match answer {
+                    None => {
+                        let refused = r#"{"error":"reserved","code":"reserved"}"#;
+                        format!("HTTP/1.1 423 Locked\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refused}", refused.len())
+                    }
+                    Some(item) => format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{item}", item.len()),
+                };
+                stream.write_all(text.as_bytes()).unwrap();
+            }
+            asked
+        });
+        let vault = Arc::new(Mutex::new(Vault {
+            credentials: HashMap::from([(
+                origin.clone(),
+                Credential {
+                    account: Account { origin: origin.clone(), user: "dan".into(), device: "test-device".into() },
+                    access: "test-access".into(),
+                    refresh: "test-refresh".into(),
+                    expires: Instant::now() + Duration::from_secs(300),
+                },
+            )]),
+        }));
+        let item: provider::Entry = serde_json::from_value(serde_json::json!({"id":"teams/alpha/bracket.solidcraft","name":"bracket.solidcraft","path":"teams/alpha/bracket.solidcraft","kind":"file","etag":"\"old\"","can":{"view":true,"download":true,"edit":true}})).unwrap();
+        let cached = cached.to_string_lossy().into_owned();
+        let files = Arc::new(Mutex::new(HashMap::from([(
+            cached.clone(),
+            RemoteFile { origin, account: provider::AccountId("dan".into()), source: provider::SourceId("alpha".into()), item },
+        )])));
+        solidcraft_ui_egui::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let said = persist_at(&vault, &files, &cached, body, &manifest, None, None).unwrap_err();
+        let asked = server.join().unwrap();
+        assert!(asked[0].starts_with("PUT /api/v1/files/teams/alpha/bracket.solidcraft ") && asked[1].starts_with("GET /api/v1/item/teams/alpha/bracket.solidcraft "), "{asked:?}");
+        let recorded: serde_json::Value = serde_json::from_str(reply).unwrap();
+        let since = solidcraft_ui_egui::hub::view_state::when(recorded["reserved_by"]["since"].as_u64().unwrap());
+        assert!(said.contains("ANN") && said.contains(&since), "{said}");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

@@ -30,6 +30,8 @@ pub struct Abilities {
     pub release: bool,
     /// End someone else's reservation (a manager's or an admin's right).
     pub break_reservation: bool,
+    /// Link a project to a Git repository, or unlink it (the server checks who may).
+    pub link_git: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
@@ -44,6 +46,8 @@ pub struct Capabilities {
     pub locks: bool,
     /// Two versions can be compared in 3D.
     pub compare: bool,
+    /// Projects can be kept in Git repositories behind the hub.
+    pub git: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Form {
@@ -99,6 +103,9 @@ pub struct Node {
     pub count: Option<usize>,
     pub sync: Option<Sync>,
     pub versions: Vec<Version>,
+    /// Whether the hub has said which versions it keeps: a listing row doesn't, an item's details
+    /// do. Until then the Versions tab is loading rather than empty.
+    pub versions_known: bool,
     pub uses: Vec<NodeId>,
     pub drawings: Vec<NodeId>,
     /// The designs that insert this one.
@@ -109,6 +116,10 @@ pub struct Node {
     pub reservation: Option<Reservation>,
     /// What the hub knows is there but this account may not see.
     pub hidden: Hidden,
+    /// A project's repository, or where a file stands with it.
+    pub git: Option<super::git::ItemGit>,
+    /// The STEP the hub keeps beside a design, when it keeps one.
+    pub step: Option<solidcraft_engine::schema::hub_git::Step>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Opener {
@@ -121,6 +132,8 @@ pub struct Reservation {
     pub name: Option<String>,
     pub since: Option<Saved>,
     pub mine: bool,
+    /// When the server ends it, if it does.
+    pub expires: Option<Saved>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Hidden {

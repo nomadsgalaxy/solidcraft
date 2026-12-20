@@ -2,6 +2,7 @@
 pub use crate::parts_library::provider;
 use crate::{SolveApp, ui_kit};
 use serde_json::json;
+use solidcraft_engine::schema::hub_git;
 use solidcraft_theme::Tokens;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,17 @@ pub struct TeamsState {
     pub changed_accounts: HashSet<(String, provider::AccountId)>,
     pub(crate) team_sources: HashSet<provider::SourceId>,
     pub(crate) project_names: HashMap<(String, provider::AccountId, provider::LocationId), String>,
+    /// Each project's Git repository, from the library's sources (`None`: not linked).
+    pub(crate) project_git: HashMap<(String, provider::AccountId, provider::LocationId), Option<crate::hub::git::ItemGit>>,
+    /// Notes for the version the next save of a team design makes, by the design's engine path.
+    /// Shared with the host's save, which sends them as `?note=`.
+    pub save_notes: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// The note being typed in the File menu's "Note for the next save" prompt.
+    pub note_prompt: Option<String>,
+    /// Team files opened to edit, asking the server whether they may be (`?open=true`), by document.
+    open_pending: Vec<(u64, provider::DocumentBinding, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
+    /// Team files reserved because they were opened to edit: released when their tab closes.
+    pub(crate) held_on_open: HashMap<u64, provider::DocumentBinding>,
     pending_binding: Option<(String, provider::Source, provider::Entry)>,
     pub accounts_open: bool,
     pub settings_menu: Option<(egui::Rect, bool)>,
@@ -48,8 +60,8 @@ pub struct TeamsState {
     /// Documents whose next save also releases this account's reservation of their team file
     /// (File menu, "Release reservation when saving"; off until someone turns it on).
     pub release_on_save: HashSet<u64>,
-    /// Releases sent after a save, waiting for the server.
-    release_pending: Vec<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
+    /// Releases sent after a save, waiting for the server, with the server and account they went to.
+    release_pending: Vec<(String, String, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
 }
 
 /// Seconds between saying again that a team design is still open; the server forgets after 90.
@@ -88,6 +100,107 @@ pub(crate) fn set_release_on_save(app: &mut SolveApp, on: bool) {
     }
 }
 
+/// The open team design the next save goes to, by its engine path, when it may be saved.
+fn saving_path(app: &SolveApp) -> Option<String> {
+    let binding = app.teams.bindings.get(&app.session.uid)?;
+    (binding.item.version.is_none() && binding.item.can.edit && binding.matches_path(app.session.path.as_deref()) && !binding.engine_path.is_empty())
+        .then(|| binding.engine_path.clone())
+}
+
+/// Whether the File menu offers a note for the next save: the open design is a team file.
+pub(crate) fn takes_save_note(app: &SolveApp) -> bool {
+    saving_path(app).is_some()
+}
+
+/// The note the next save of the open team design carries, if one was written.
+pub(crate) fn save_note(app: &SolveApp) -> Option<String> {
+    let path = saving_path(app)?;
+    app.teams.save_notes.lock().ok()?.get(&path).cloned()
+}
+
+/// `hub.action save_note`: the note on the version the next save of the open team design makes.
+/// Empty forgets it; a design that isn't a team file keeps none.
+pub(crate) fn set_save_note(app: &mut SolveApp, note: &str) {
+    let Some(path) = saving_path(app) else { return };
+    let Ok(mut notes) = app.teams.save_notes.lock() else { return };
+    match crate::hub::view_state::save_note(note) {
+        Some(note) => notes.insert(path, note),
+        None => notes.remove(&path),
+    };
+}
+
+/// A save went through: its note is on that version now.
+pub(crate) fn forget_save_note(app: &mut SolveApp, path: Option<&str>) {
+    if let (Some(path), Ok(mut notes)) = (path, app.teams.save_notes.lock()) {
+        notes.remove(path);
+    }
+}
+
+/// The prompt for the note on the next save, while it's open: Save keeps the note through
+/// `hub.action save_note`, Cancel leaves it as it was.
+fn note_prompt(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut text) = app.teams.note_prompt.take() else { return };
+    if !takes_save_note(app) {
+        return;
+    }
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_save_note"), "save", tr!("hub.save_note_title"))
+        .actions(tr!("hub.save_note_keep"), tr!("ui.cancel"), None)
+        .fields()
+        .show(ctx, true, |ui| {
+            ui_kit::text_row(ui, tr!("hub.save_note_label"), &mut text, tr!("hub.save_note_hint"));
+            crate::hub::view_state::bound_note(&mut text);
+            ui.add(egui::Label::new(egui::RichText::new(tr!("hub.save_note_help")).size(Tokens::get().font_small).color(Tokens::get().text_dim)).wrap());
+            crate::scenario::publish_rect("hub:save_note", ui.min_rect());
+        });
+    if action == ui_kit::Action::Ok {
+        if let Err(error) = app.run("hub.action", json!({"action": "save_note", "note": text})) {
+            app.set_status(error, true);
+        }
+    } else if !closed && action == ui_kit::Action::None {
+        app.teams.note_prompt = Some(text);
+    }
+}
+
+/// Your own token for each Git host behind the hub shown, in account settings: who syncs as you,
+/// and a field to keep a token or a button to forget it.
+fn git_tokens(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let Some(hub) = app.hub.identity().filter(|_| app.hub.hub_capabilities().git) else { return };
+    if !app.hub.git.hosts_asked {
+        app.hub.git.hosts_asked = true;
+        let _ = app.run("hub.action", json!({"action": "git_hosts", "hub": hub}));
+    }
+    let Some(hosts) = app.hub.git.hosts.clone().filter(|h| !h.is_empty()) else { return };
+    ui_kit::section_heading(ui, tr!("hub.git_tokens"));
+    for host in hosts {
+        let state = crate::hub::view_state::token_state(&host);
+        ui_kit::value_row(ui, host.label(), &state);
+        let mut asked = None;
+        ui.horizontal(|ui| {
+            if host.token {
+                if ui_kit::button(ui, tr!("hub.git_token_forget"), ui_kit::Button::Normal).clicked() {
+                    asked = Some(true);
+                }
+            } else {
+                let typing = app.hub.git.token_host.as_deref() == Some(host.id.as_str());
+                let mut text = if typing { app.hub.git.token.clone() } else { String::new() };
+                let field = ui_kit::password_field(ui, egui::Id::unique(("sc_git_token", host.id.as_str())), &mut text, tr!("hub.git_token_hint"));
+                if field.changed() {
+                    app.hub.git.token = text.chars().take(4096).collect();
+                    app.hub.git.token_host = Some(host.id.clone());
+                }
+                if ui_kit::button(ui, tr!("hub.git_token_keep"), ui_kit::Button::Enabled(typing && !app.hub.git.token.is_empty())).clicked() {
+                    asked = Some(false);
+                }
+            }
+        });
+        if let Some(forget) = asked
+            && let Err(error) = app.run("hub.action", json!({"action": "git_token", "hub": hub, "host": host.id, "forget": forget}))
+        {
+            app.set_status(error, true);
+        }
+    }
+}
+
 /// After the server acknowledged a save of document `uid`: releases this account's reservation of
 /// it when the person asked for that. Only their own: `?mine=true` never breaks anyone else's.
 pub(crate) fn release_after_save(app: &mut SolveApp, uid: u64) {
@@ -106,14 +219,16 @@ pub(crate) fn release_after_save(app: &mut SolveApp, uid: u64) {
         },
         sender,
     );
-    app.teams.release_pending.push(receiver);
+    let to = (binding.origin.clone(), binding.account.0.clone());
+    app.teams.release_pending.push((to.0, to.1, receiver));
 }
 
 /// What came of the releases sent after a save.
 fn released(app: &mut SolveApp, ctx: &egui::Context) {
     let mut pending = std::mem::take(&mut app.teams.release_pending);
-    pending.retain(|receiver| match receiver.try_recv() {
+    pending.retain(|(origin, account, receiver)| match receiver.try_recv() {
         Ok(Ok(value)) => {
+            note_reservation(app, (origin.as_str(), account.as_str()), "/reservations/", &value);
             if value["reserved_by"].is_null() {
                 app.set_status(tr!("hub.released_on_save").to_owned(), false);
             }
@@ -205,8 +320,12 @@ pub fn install_sources(app: &mut SolveApp, origin: &str, sources: provider::Sour
     app.teams.team_sources.retain(|id| !replaced.contains(id));
     app.teams.provider.sources.retain(|s| s.origin != origin);
     app.teams.project_names.retain(|(server, _, _), _| server != origin);
+    app.teams.project_git.retain(|(server, _, _), _| server != origin);
     for source in sources.sources.into_iter().take(100) {
         for project in source.projects.into_iter().take(provider::MAX_ITEMS) {
+            if source.kind == "team" {
+                app.teams.project_git.insert((origin.to_owned(), account.clone(), project.location.clone()), project.git);
+            }
             if let Some(name) = project.name {
                 app.teams.project_names.insert((origin.to_owned(), account.clone(), project.location), name);
             }
@@ -363,6 +482,7 @@ fn connection_label(connection: &provider::Connection) -> &'static str {
 }
 /// Settings owns the accounts window; hosts implement the asynchronous connect actions.
 pub fn accounts_window(app: &mut SolveApp, ctx: &egui::Context) {
+    note_prompt(app, ctx);
     if let Some((rect, first)) = app.teams.settings_menu {
         let mut accounts = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -436,6 +556,7 @@ pub fn accounts_window(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             });
         }
+        git_tokens(app, ui);
         if cfg!(target_arch = "wasm32") {
             ui.label(tr!("library.web_session"));
             if ui_kit::button(ui, tr!("library.continue_browser"), ui_kit::Button::Primary).clicked() {
@@ -504,9 +625,123 @@ pub fn bind_document(app: &mut SolveApp, source: provider::Source, item: provide
             sender,
         );
     }
-    app.teams.bindings.insert(
-        app.session.uid,
-        provider::DocumentBinding { origin: source.origin, account: source.account, source: source.id, item, engine_path: path },
+    let binding = provider::DocumentBinding { origin: source.origin, account: source.account, source: source.id, item, engine_path: path };
+    // Opened to edit: a team that reserves files when they're opened says whether this one may be.
+    if binding.item.can.edit && binding.item.can.download && binding.item.version.is_none() && !binding.engine_path.is_empty() {
+        reserve_on_open(app, app.session.uid, &binding);
+    }
+    app.teams.bindings.insert(app.session.uid, binding);
+}
+
+/// A `/reservations/…` reply: the file's path and who holds it now (`None` once it's released).
+pub fn reservation_reply(endpoint: &str, reply: &serde_json::Value) -> Option<(String, Option<provider::Holder>)> {
+    if !endpoint.starts_with("/reservations/") {
+        return None;
+    }
+    let path = reply.get("path")?.as_str()?.to_owned();
+    let holder = serde_json::from_value(reply.get("reserved_by")?.clone()).ok()?;
+    Some((path, holder))
+}
+
+/// Keeps what an open team file says about its reservation as the server last said it, so the
+/// File menu offers "Release reservation when saving" while it's yours (the binding is opened
+/// with the reservation as it stood then). Only the current file (not a version) on the same
+/// server and account.
+pub fn take_reservation(binding: &mut provider::DocumentBinding, (origin, account): (&str, &str), path: &str, holder: &Option<provider::Holder>) -> bool {
+    let same = binding.origin == origin && binding.account.0 == account && binding.item.locator == path && binding.item.version.is_none();
+    if same {
+        binding.item.kept.reserved_by.clone_from(holder);
+    }
+    same
+}
+
+/// Every open file a reservation reply is about takes the reservation as it is now.
+pub(crate) fn note_reservation(app: &mut SolveApp, to: (&str, &str), endpoint: &str, reply: &serde_json::Value) {
+    let Some((path, holder)) = reservation_reply(endpoint, reply) else { return };
+    for binding in app.teams.bindings.values_mut() {
+        take_reservation(binding, to, &path, &holder);
+    }
+}
+
+/// `POST /reservations/{path}?open=true` for a team file opened to edit: the server reserves it
+/// when its team asks for that, or says it's held by someone else and must open read-only.
+fn reserve_on_open(app: &mut SolveApp, uid: u64, binding: &provider::DocumentBinding) {
+    let Some(transport) = &app.services.team_http else { return };
+    if app.teams.held_on_open.get(&uid).is_some_and(|held| held.origin == binding.origin && held.item.locator == binding.item.locator) {
+        return;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let call = hub_git::reserve_on_open(&binding.item.locator);
+    transport(
+        crate::review_pins::server::Request { origin: binding.origin.clone(), account: binding.account.clone(), method: call.method, endpoint: call.endpoint, body: call.body },
+        sender,
+    );
+    app.teams.open_pending.push((uid, binding.clone(), receiver));
+}
+
+/// What the server said about files opened to edit, and the releases of those whose tab closed.
+fn opened_for_edit(app: &mut SolveApp, ctx: &egui::Context) {
+    let mut pending = std::mem::take(&mut app.teams.open_pending);
+    pending.retain(|(uid, binding, receiver)| match receiver.try_recv() {
+        Ok(Ok(value)) => {
+            let still = app.teams.bindings.get(uid).is_some_and(|b| b.origin == binding.origin && b.item.locator == binding.item.locator);
+            if still {
+                note_reservation(app, (&binding.origin, &binding.account.0), &hub_git::reserve_on_open(&binding.item.locator).endpoint, &value);
+            }
+            let reply: hub_git::OpenReply = serde_json::from_value(value).unwrap_or_default();
+            if !still {
+                // Closed before the answer came: give back what it took.
+                if reply.holds() {
+                    release_held(app, binding);
+                }
+                return false;
+            }
+            if let Some(said) = crate::hub::view_state::opened_read_only(&reply) {
+                if let Some(bound) = app.teams.bindings.get_mut(uid) {
+                    bound.item.can.edit = false;
+                }
+                if app.session.uid == *uid {
+                    app.session.read_only = true;
+                }
+                app.set_status(said, true);
+            } else if reply.holds() {
+                app.teams.held_on_open.insert(*uid, binding.clone());
+            }
+            false
+        }
+        // An older server or a refused request: the file opens as it did before.
+        Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            true
+        }
+    });
+    app.teams.open_pending.extend(pending);
+    let closed: Vec<u64> = app
+        .teams
+        .held_on_open
+        .iter()
+        .filter(|(uid, held)| {
+            crate::documents::tab_for_uid(app, **uid).is_none()
+                || app.teams.bindings.get(uid).is_none_or(|b| b.origin != held.origin || b.item.locator != held.item.locator)
+        })
+        .map(|(uid, _)| *uid)
+        .collect();
+    for uid in closed {
+        if let Some(held) = app.teams.held_on_open.remove(&uid) {
+            release_held(app, &held);
+        }
+    }
+}
+
+/// `DELETE /reservations/{path}?mine=true`: ends this account's own reservation only.
+fn release_held(app: &SolveApp, binding: &provider::DocumentBinding) {
+    let Some(transport) = &app.services.team_http else { return };
+    let (sender, _) = std::sync::mpsc::channel();
+    let call = hub_git::release_mine(&binding.item.locator);
+    transport(
+        crate::review_pins::server::Request { origin: binding.origin.clone(), account: binding.account.clone(), method: call.method, endpoint: call.endpoint, body: call.body },
+        sender,
     );
 }
 
@@ -693,6 +928,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     attention(app, ctx);
     presence(app, ctx);
     released(app, ctx);
+    opened_for_edit(app, ctx);
     let mut hub = std::mem::take(&mut app.teams.hub);
     hub.tick(app, ctx);
     app.teams.hub = hub;

@@ -122,6 +122,7 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
         rects.extend(app.shell.top_bar_overlays.into_iter().flatten());
     }
     rects.extend(app.viewport.palette_rect);
+    rects.extend(crate::hub::compare::legend(app));
     // Persistent feature windows come from the host's window ledger. This cache also
     // receives transient warnings, so include it only when checking input shields.
     if !fitting {

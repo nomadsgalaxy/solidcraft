@@ -944,6 +944,7 @@ fn saved_binding(app: &mut SolveApp, copy: &Session) {
         app.teams.bindings.remove(&copy.uid);
     }
     app.teams.save_failed.remove(&copy.uid);
+    crate::teams::forget_save_note(app, copy.path.as_deref());
     crate::teams::release_after_save(app, copy.uid);
 }
 
