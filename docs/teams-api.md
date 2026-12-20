@@ -266,7 +266,8 @@ Rules that keep a user-manager from reaching files or admins:
   only by someone with `members.manage` in that team (or an admin), also when creating or
   approving a user with `teams`;
 - only an admin gives or takes `admin` or `auditor` (`auditor` reads every file);
-- only an admin edits, approves, disables or deletes a user who holds `admin`.
+- only an admin edits, approves, disables or deletes a user who holds any server role (`admin`,
+  `auditor` or `user-manager`), whether it's their own or comes from a sign-in group.
 
 ### Personal access tokens
 

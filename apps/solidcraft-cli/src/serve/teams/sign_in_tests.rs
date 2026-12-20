@@ -115,3 +115,30 @@ fn a_refresh_and_disable_at_once_never_hang() {
     assert_eq!(results, [("disable", true), ("refresh", false)], "Disable wins and the device is signed out");
     assert_eq!(f.tokens.list("ann")["tokens"].as_array().map(Vec::len), Some(0));
 }
+
+/// A user-manager changes only people without a server role: adding an email to an auditor's or a
+/// group-made admin's account would let them sign in as that person.
+#[test]
+fn a_user_manager_cannot_take_over_a_privileged_account() {
+    let f = Fixture::new("manager-takeover");
+    f.add("mona", &["user-manager"]);
+    f.add("aud", &["auditor"]);
+    f.add("other", &["user-manager"]);
+    f.add("gadmin", &[]);
+    f.add("plain", &[]);
+    {
+        let mut d = f.teams.dir.lock().unwrap();
+        d.settings.group_roles.insert("staff:admins".into(), GlobalRole::Admin);
+        d.users.get_mut("gadmin").unwrap().last_groups = vec!["staff:admins".into()];
+    }
+    let mona = f.caller("mona", false);
+    for target in ["aud", "other", "gadmin"] {
+        let take = f.call(&mona, "users.update", json!({"id": target, "emails": [format!("{target}@example.org"), "mona@example.net"]}));
+        assert_eq!(take.map_err(|e| e.status).err(), Some(403), "a user-manager added an email to `{target}`");
+        let off = f.call(&mona, "users.disable", json!({"id": target}));
+        assert_eq!(off.map_err(|e| e.status).err(), Some(403), "a user-manager disabled `{target}`");
+    }
+    f.call(&mona, "users.update", json!({"id": "plain", "emails": ["plain@example.org", "plain@example.net"]})).unwrap();
+    let admin = f.caller("admin", true);
+    f.call(&admin, "users.update", json!({"id": "aud", "emails": ["aud@example.org", "aud@example.net"]})).unwrap();
+}

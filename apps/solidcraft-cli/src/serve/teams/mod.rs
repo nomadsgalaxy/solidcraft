@@ -1396,14 +1396,17 @@ impl Teams {
         Ok(())
     }
 
-    /// Whether `c` may manage user `target` at all (only an admin manages an admin).
+    /// Whether `c` may manage user `target` at all. A user-manager manages only people with no
+    /// server role: an email added to an auditor's or another manager's account would let them
+    /// sign in as that person. Roles a sign-in group gives count, from the person's last sign-in
+    /// however long ago, since signing in again brings them back.
     fn may_manage(&self, d: &Directory, c: &Caller, target: &str) -> Result<(), HttpError> {
         if !self.user_admin(d, c) {
             return Err(forbidden("only an admin or a user-manager may do that"));
         }
-        let target_admin = d.users.get(target).is_some_and(|u| u.roles.contains(&GlobalRole::Admin));
-        if target_admin && !self.is_admin(d, c) {
-            return Err(forbidden("only an admin may change an admin"));
+        let privileged = d.users.get(target).is_some_and(|u| !d.roles(target, &u.last_groups).is_empty());
+        if privileged && !self.is_admin(d, c) {
+            return Err(forbidden("only an admin may change an admin, an auditor or a user-manager"));
         }
         Ok(())
     }
