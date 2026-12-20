@@ -1782,7 +1782,7 @@ mod tests {
                     account: Account { origin: origin.clone(), user: "dan".into(), device: "test-device".into() },
                     access: "token".into(),
                     refresh: "test-refresh".into(),
-                    expires: Instant::now() + Duration::from_secs(300),
+                    expires: SystemTime::now() + Duration::from_secs(300),
                 },
             )]),
         }));
