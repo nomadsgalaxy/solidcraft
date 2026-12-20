@@ -185,7 +185,13 @@ may reach.
   their groups in `--groups-header` (default `X-Forwarded-Groups`, comma-separated: an OIDC
   provider's `groups` claim). Both are believed only from a `--trusted-proxy` address (default
   `127.0.0.1` and `::1`) that also sends the secret from `--proxy-secret-file` in
-  `X-Serve-Proxy-Secret`. A name from anywhere else is refused (403), never ignored.
+  `X-Serve-Proxy-Secret`. A name from anywhere else is refused (403), never ignored. A request
+  that carries an `Authorization` header is its token's alone: the identity headers are never
+  read for it, secret or not.
+- **Nothing may reach `serve` except through the proxy.** Listen on loopback (the default
+  `--listen 127.0.0.1:8787`) or on an address only the proxy can reach, and keep the proxy secret
+  readable only by the proxy and `serve`. Anyone who can talk to `serve` directly and knows the
+  secret can be whoever they like.
 - **What they reach** comes from the access file (`--access FILE`, TOML, outside the data
   folder). Each person writes their own `users/<id>/`, made at their first sign-in. Grants give
   folders to `*`, to a person, or to a `group:NAME` (a `[groups]` list, or a provider group such as
