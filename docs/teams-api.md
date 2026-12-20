@@ -242,6 +242,8 @@ take their own `admin` role (409); a user-manager can't give or take `admin` or 
 | Call | Does | Who |
 |---|---|---|
 | `GET /admin/settings` / `PATCH /admin/settings` | `{signup: {auto_accept_domains, mode: approve\|closed}, default_others, trash_days, versions: {keep, days, compare_seconds}, version}`. A partial `versions` changes only what it names; see docs/server-edition.md, "Versions, retention and compare" | admin (GET: user-manager too) |
+| `POST /admin/admins` `{person}` | make a person (an id or an email) an admin: what `solidcraft-cli serve admin grant` sends. An email no one has yet becomes a new account; someone waiting for approval is let in. | the server's own token only |
+| `POST /first-admin` `{code}` | while no one is an admin, the person signed in becomes the first with the one-time code `serve` printed at start, even while they wait for approval. Works once. A wrong code is 403; a request with an `Authorization` header is 400. | anyone signed in at the proxy |
 | `GET /admin/grants` / `PUT /admin/grants` | GET: `{grants: [{path, who: [subject, ...], can}], version}`. PUT: `{grants: [...]}`. Subjects are user ids, `group:<name>` or `*`, as in `access.toml` | admin |
 | `GET /admin/audit?actor=&target=&action=&since=` | audit lines, newest last | admin, auditor |
 | `GET /admin/audit/verify` | `{"ok": true, "lines": n}` or `{"ok": false, "broken_at": seq}` | admin, auditor |

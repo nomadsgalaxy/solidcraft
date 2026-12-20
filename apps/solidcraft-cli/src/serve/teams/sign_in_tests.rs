@@ -189,3 +189,26 @@ fn a_change_the_audit_log_cannot_record_does_not_happen() {
     let reopened = Teams::open(&f.dir.join("state"), None).unwrap();
     assert!(reopened.token_user("ann").is_ok(), "and so does the saved directory");
 }
+
+/// A new server's first admin: someone signed in gives the code `serve` printed, once, even while
+/// they wait for approval (on a new server everyone does); or the operator's token names them.
+#[test]
+fn the_first_admin_comes_from_a_one_time_code_or_the_operator() {
+    let f = Fixture::new("first-admin");
+    let root = f.dir.join("data");
+    let code = f.teams.first_admin_code().expect("a new server has no admin");
+    let claim = |email: &str, code: &str| f.teams.claim_first_admin(&root, email, &[], code).map_err(|e| e.status);
+    assert_eq!(claim("ann@example.org", "not-the-code").err(), Some(403));
+    let ann = claim("ann@example.org", &code).unwrap();
+    assert!(f.teams.dir.lock().unwrap().roles(&ann).contains(&GlobalRole::Admin));
+    assert!(f.teams.token_user(&ann).is_ok(), "ann was waiting for approval and is in now");
+    assert_eq!(claim("bob@example.org", &code).err(), Some(403), "the code works once");
+    assert!(f.teams.first_admin_code().is_none(), "no code once there's an admin");
+
+    let operator = f.caller("admin", true);
+    let made = f.call(&operator, "admins.add", json!({"person": "cy@example.org"})).unwrap();
+    let cy = made["id"].as_str().unwrap().to_string();
+    assert!(f.teams.dir.lock().unwrap().roles(&cy).contains(&GlobalRole::Admin));
+    let by_admin = f.call(&f.caller(&ann, false), "admins.add", json!({"person": "dee@example.org"}));
+    assert_eq!(by_admin.map_err(|e| e.status).err(), Some(403), "only the operator's token adds an admin this way");
+}

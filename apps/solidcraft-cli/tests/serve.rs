@@ -1160,6 +1160,29 @@ fn teams_group_linked_roles_follow_the_header() {
     assert_eq!(web_groups(&s, "bob@example.com", "cad:admins", "GET", "/api/v1/me", &Value::Null).json()["roles"], json!([]), "a group gives team roles only");
 }
 
+/// A server with no admin: the operator names the first with `serve admin grant` and the server's
+/// token, and the browser's first-admin call takes neither a wrong code nor a token.
+#[test]
+fn teams_the_operator_grants_the_first_admin() {
+    let s = start_people_with("first-admin", "", &[], |_| {}, Some(TOKEN));
+    let origin = format!("http://{}", s.addr);
+    let person = [("X-Serve-Proxy-Secret", PROXY_SECRET), ("X-Forwarded-Email", "ann@example.com"), ("Origin", origin.as_str())];
+    assert_eq!(request(&s.addr, "POST", "/api/v1/first-admin", &person, br#"{"code":"not-the-code"}"#).status, 403);
+    let bearer = format!("Bearer {TOKEN}");
+    assert_eq!(request(&s.addr, "POST", "/api/v1/first-admin", &[("Authorization", bearer.as_str())], br#"{"code":"x"}"#).status, 400);
+    let grant = |token: &str| {
+        Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .args(["serve", "admin", "grant", "ann@example.com", "--listen", &s.addr])
+            .env("SOLIDCRAFT_SERVE_TOKEN", token)
+            .output()
+            .unwrap()
+    };
+    assert!(!grant("someone-elses-token-someone-elses-token").status.success(), "only this server's token");
+    let out = grant(TOKEN);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(web(&s, "ann@example.com", "GET", "/api/v1/me", &Value::Null).json()["roles"], json!(["admin"]));
+}
+
 #[test]
 fn teams_import_keeps_the_access_files_reach() {
     let access = r#"

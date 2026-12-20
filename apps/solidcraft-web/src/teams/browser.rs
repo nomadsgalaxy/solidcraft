@@ -163,6 +163,11 @@ impl App {
             self.root.set_inner_html(&render(&shown, &Value::Null, &data, &Value::Null));
             return Ok(());
         }
+        // Someone still waiting for approval has no `/me` yet, and on a new server everyone is.
+        if shown.area == "first-admin" {
+            self.root.set_inner_html(&render(&shown, &Value::Null, &Value::Null, &Value::Null));
+            return Ok(());
+        }
         let mut me = request("GET", "/me", None, None).await?;
         if let Ok(notifications) = request("GET", "/notifications", None, None).await {
             set_field(&mut me, "notifications", notifications)?;
@@ -886,6 +891,9 @@ impl App {
                 ));
             }
             return Ok(());
+        }
+        if endpoint == "/first-admin" {
+            return self.navigate("/teams/admin/users");
         }
         if endpoint == "/tokens" && method == "POST" {
             self.show_result(&response, solidcraft_ui_egui::tr!("teams.created_copy_the_token_before_leaving_this_page"));

@@ -1,0 +1,8 @@
+{
+  "en": {
+    "teams.become_the_first_admin": "Become the first admin",
+    "teams.first_admin": "First admin",
+    "teams.first_admin_code": "One-time code",
+    "teams.first_admin_help": "This server has no admin yet. When it starts, it prints a one-time code in its log. Give that code here and you become its admin. It works once."
+  }
+}

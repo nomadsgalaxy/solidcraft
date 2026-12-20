@@ -82,6 +82,8 @@ pub struct Teams {
     recent: library::Recent,
     presence: presence::Presence,
     versions: versions::Versions,
+    /// The digest of the one-time code that makes the first admin, while there's none.
+    first_admin: Mutex<Option<[u8; 32]>>,
 }
 
 fn bad(msg: impl Into<String>) -> HttpError {
@@ -198,6 +200,7 @@ const OPS: &[(&str, Gate, bool)] = &[
     ("grants.put", Gate::Global, true),
     ("audit.query", Gate::Global, true),
     ("audit.verify", Gate::Global, true),
+    ("admins.add", Gate::Global, true),
     ("storage", Gate::Global, true),
     ("library", Gate::Any, false),
     ("recent.add", Gate::Any, false),
@@ -272,6 +275,7 @@ impl Teams {
             recent: library::Recent::open(state),
             presence: presence::Presence::default(),
             versions: versions::Versions::open(state)?,
+            first_admin: Mutex::new(None),
         })
     }
 
@@ -341,6 +345,65 @@ impl Teams {
         l.insert("after".into(), json!({"state": enum_name(&state), "email": email}));
         self.keep(&mut d, next, l, t)?;
         state_ok(state)?;
+        Ok(id)
+    }
+
+    /// A new one-time code that makes the first admin, for `serve` to print at start; `None` once
+    /// someone is an admin.
+    pub fn first_admin_code(&self) -> Option<String> {
+        if self.dir.lock().ok()?.active_admins() > 0 {
+            return None;
+        }
+        let code: String = solidcraft_control::server::new_token()?.chars().take(32).collect();
+        *self.first_admin.lock().ok()? = Some(super::auth::digest(&code));
+        Some(code)
+    }
+
+    /// `email`, signed in at the proxy, becomes the first admin by giving the code `serve`
+    /// printed. Someone still waiting for approval is let in. Only while no one is an admin, and
+    /// the code works once.
+    pub fn claim_first_admin(&self, root: &Path, email: &str, groups: &[String], code: &str) -> Result<String, HttpError> {
+        let given = super::auth::digest(code.trim());
+        let kept = {
+            let mut kept = self.first_admin.lock().map_err(|_| broken())?;
+            if !kept.as_ref().is_some_and(|k| super::auth::same(k, &given)) {
+                return Err(forbidden("that isn't this server's first-admin code (serve prints one at start while no one is an admin)"));
+            }
+            kept.take()
+        };
+        let claimed = self.claim(root, email, groups);
+        if claimed.is_err()
+            && let Ok(mut k) = self.first_admin.lock()
+        {
+            *k = kept;
+        }
+        claimed
+    }
+
+    fn claim(&self, root: &Path, email: &str, groups: &[String]) -> Result<String, HttpError> {
+        // Makes their account if it's their first visit; a pending one is refused here, not below.
+        let signed = self.sign_in(root, email, groups);
+        let t = now();
+        let mut d = self.dir.lock().map_err(|_| broken())?;
+        let Some(id) = d.by_email(email).map(str::to_string) else { return Err(signed.err().unwrap_or_else(broken)) };
+        if d.active_admins() > 0 {
+            return Err(conflict("this server has an admin already; ask them"));
+        }
+        let mut next = d.clone();
+        let Some(u) = next.users.get_mut(&id) else { return Err(broken()) };
+        if !matches!(u.state, UserState::Active | UserState::Pending) {
+            return Err(conflict("this account is disabled"));
+        }
+        let before = json!({"state": enum_name(&u.state), "roles": u.roles});
+        u.state = UserState::Active;
+        u.roles.push(GlobalRole::Admin);
+        let mut l = line("user.first_admin", &id);
+        l.insert("actor".into(), json!(id));
+        l.insert("via".into(), json!("web"));
+        l.insert("before".into(), before);
+        l.insert("after".into(), json!({"state": "active", "roles": u.roles}));
+        next.version += 1;
+        self.keep(&mut d, next, l, t)?;
         Ok(id)
     }
 
@@ -600,6 +663,7 @@ impl Teams {
                 })?;
                 Ok((204, Value::Null))
             }
+            "admins.add" => ok(self.admin_add(c, args)?),
             "settings.get" => {
                 self.need_user_admin(c)?;
                 let d = self.dir.lock().map_err(|_| broken())?;
@@ -1543,6 +1607,44 @@ impl Teams {
         })
     }
 
+    /// `serve admin grant`: the operator's token makes `person` (an id or an email) an admin. An
+    /// email no one has yet is a new account; someone waiting for approval is let in.
+    fn admin_add(&self, c: &Caller, args: &Value) -> Result<Value, HttpError> {
+        if !c.token {
+            return Err(forbidden("only the operator's token adds an admin this way; an admin gives the role in People"));
+        }
+        let person = need(args, "person")?.trim().to_string();
+        self.write(c, None, |d| {
+            let found = d.users.get(&person).map(|_| person.clone()).or_else(|| d.by_email(&person).map(str::to_string));
+            let id = match found {
+                Some(id) => id,
+                None => {
+                    let email = directory::email(&person).ok_or_else(|| missing("user", &person))?;
+                    if d.users.len() >= directory::MAX_ENTRIES {
+                        return Err(HttpError::new(409, "this server keeps no more users"));
+                    }
+                    let id = d.id_for_email(&email);
+                    let home = format!("{}/{id}", access::USERS);
+                    d.users.insert(id.clone(), directory::User { emails: vec![email], home, created: now(), created_by: c.id.clone(), ..directory::User::default() });
+                    id
+                }
+            };
+            let u = d.users.get_mut(&id).ok_or_else(|| missing("user", &id))?;
+            if !matches!(u.state, UserState::Active | UserState::Pending) {
+                return Err(conflict(format!("`{id}` is disabled; enable them first")));
+            }
+            let before = json!({"state": enum_name(&u.state), "roles": u.roles});
+            u.state = UserState::Active;
+            if !u.roles.contains(&GlobalRole::Admin) {
+                u.roles.push(GlobalRole::Admin);
+            }
+            let mut l = line("user.update", &id);
+            l.insert("before".into(), before);
+            l.insert("after".into(), json!({"state": "active", "roles": u.roles}));
+            Ok((json!({"id": id, "roles": u.roles}), l))
+        })
+    }
+
     fn user_update(&self, c: &Caller, args: &Value, if_match: Option<u64>) -> Result<Value, HttpError> {
         let id = need(args, "id")?.to_string();
         let (emails, roles) = {
@@ -2160,6 +2262,7 @@ pub fn route(method: &str, rest: &str, query: &[(String, String)], body: Value) 
         }
         ("GET", ["admin", "settings"]) => "settings.get",
         ("PATCH", ["admin", "settings"]) => "settings.update",
+        ("POST", ["admin", "admins"]) => "admins.add",
         ("GET", ["admin", "grants"]) => "grants.get",
         ("PUT", ["admin", "grants"]) => "grants.put",
         ("GET", ["admin", "audit"]) => "audit.query",

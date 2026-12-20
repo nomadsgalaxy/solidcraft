@@ -29,6 +29,7 @@ const SERVED_OUTSIDE_TEAMS_ROUTE: &[(&str, &str)] = &[
     ("GET", "/api/v1/tokens"),
     ("POST", "/api/v1/tokens"),
     ("DELETE", "/api/v1/tokens/{id}"),
+    ("POST", "/api/v1/first-admin"),
 ];
 
 /// Spec operation ids that differ from the `teams::route` op they reach (ids must be unique; these

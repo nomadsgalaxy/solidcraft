@@ -301,6 +301,17 @@ pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
     if page.area.starts_with("public") {
         return collaboration::public_page(page, data);
     }
+    if page.area == "first-admin" {
+        return heading(solidcraft_ui_egui::tr!("teams.first_admin"), solidcraft_ui_egui::tr!("teams.first_admin_help"))
+            + &form(
+                solidcraft_ui_egui::tr!("teams.first_admin"),
+                "POST",
+                "/first-admin",
+                &field("code", solidcraft_ui_egui::tr!("teams.first_admin_code"), "", "text"),
+                solidcraft_ui_egui::tr!("teams.become_the_first_admin"),
+                &Value::Null,
+            );
+    }
     let admin = has_role(me, "admin");
     let users = admin || has_role(me, "user-manager");
     let audit = admin || has_role(me, "auditor");

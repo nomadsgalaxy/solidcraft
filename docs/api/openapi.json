@@ -5893,6 +5893,119 @@
         ]
       }
     },
+    "/api/v1/admin/admins": {
+      "post": {
+        "operationId": "admins.add",
+        "summary": "Make a person an admin (the operator's token).",
+        "tags": [
+          "Admin"
+        ],
+        "description": "What `solidcraft-cli serve admin grant` sends. Only the server's own token (`SOLIDCRAFT_SERVE_TOKEN`); an admin gives the role in People (`PATCH /admin/users/{id}`). `person` is a user id or an email; an email no one has yet becomes a new account, and someone waiting for approval is let in. Teams only.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "person": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "person"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "`{id, roles}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "x-solidcraft-modes": [
+          "pdm"
+        ]
+      }
+    },
+    "/api/v1/first-admin": {
+      "post": {
+        "operationId": "first_admin.claim",
+        "summary": "Become the first admin with the code serve printed.",
+        "tags": [
+          "Admin"
+        ],
+        "description": "For a browser signed in at the proxy, while no one is an admin: `serve` prints a one-time code at start, and whoever sends it becomes the admin, even while waiting for approval. A request with an `Authorization` header is 400; a wrong code is 403; once someone is an admin it's 403 or 409. Teams only.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "`{id, roles}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "x-solidcraft-modes": [
+          "pdm"
+        ]
+      }
+    },
     "/api/v1/tokens": {
       "get": {
         "operationId": "pat.list",

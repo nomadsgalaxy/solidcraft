@@ -366,6 +366,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if config.site.is_some() { ", browser app at /" } else { ", no browser app (--web DIR)" },
         if plugins { ", plugins on" } else { "" }
     );
+    #[cfg(feature = "teams")]
+    if let Some(code) = config.teams.as_ref().and_then(teams::Teams::first_admin_code) {
+        solidcraft_engine::note!(
+            "solidcraft serve: no one is an admin yet. The first admin signs in, opens /teams/first-admin and gives this one-time code: {code}\n  (or the operator runs `solidcraft-cli serve admin grant EMAIL` with this server's token)"
+        );
+    }
     let _ = std::io::stderr().flush();
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -584,6 +590,10 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
     }
     if !origin_allowed(config, head) {
         return Err(HttpError::new(403, "requests from that origin are not allowed (the server's --allow-origin adds one)").with_code("origin"));
+    }
+    #[cfg(feature = "teams")]
+    if path == "/api/v1/first-admin" {
+        return first_admin(config, head, peer, stream);
     }
     let mcp_call = path == "/mcp" || path.starts_with("/mcp/");
     let (who, grant) = match identify(config, head, peer, mcp_call) {
@@ -1383,7 +1393,12 @@ fn display_name(config: &Config, id: &str) -> Option<String> {
 }
 
 /// `solidcraft-cli serve admin verify-audit --state DIR`: walk the Teams audit log's chain.
+/// `solidcraft-cli serve admin grant PERSON [--listen ADDRESS:PORT]`: make someone an admin.
 fn admin(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "teams")]
+    if args.first().map(String::as_str) == Some("grant") {
+        return admin_grant(args.get(1..).unwrap_or(&[]));
+    }
     #[cfg(feature = "teams")]
     if args.first().map(String::as_str) == Some("verify-audit") {
         let state = crate::flags(args, "--state").first().copied().ok_or("serve admin verify-audit: --state DIR is required")?;
@@ -1397,7 +1412,73 @@ fn admin(args: &[String]) -> Result<(), String> {
         };
     }
     let _ = args;
-    Err("serve admin: `verify-audit --state DIR` (the Teams audit log)".into())
+    Err("serve admin: `verify-audit --state DIR` (the Teams audit log) or `grant PERSON [--listen ADDRESS:PORT]` (a new admin)".into())
+}
+
+/// Asks the running server on this computer, with its own token, to make `PERSON` (an id or an
+/// email) an admin. Loopback only: the token goes in plain HTTP.
+#[cfg(feature = "teams")]
+fn admin_grant(args: &[String]) -> Result<(), String> {
+    use std::io::Read;
+    let usage = "usage: solidcraft-cli serve admin grant PERSON [--listen ADDRESS:PORT] [--token-file FILE]";
+    let person = args.first().filter(|p| !p.starts_with("--")).ok_or(usage)?;
+    let listen = crate::flags(args, "--listen").first().copied().unwrap_or(DEFAULT_LISTEN);
+    let addr: SocketAddr = listen.parse().map_err(|_| format!("serve admin grant: --listen wants ADDRESS:PORT, such as {DEFAULT_LISTEN}"))?;
+    if !addr.ip().is_loopback() {
+        return Err("serve admin grant: run it on the server's own computer, at its loopback --listen address (the token goes in plain HTTP)".into());
+    }
+    let token = read_token(crate::flags(args, "--token-file").first().copied())?;
+    let body = json!({"person": person}).to_string();
+    let request = format!(
+        "POST /api/v1/admin/admins HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("serve admin grant: {addr}: {e} (is serve running there?)"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    stream.write_all(request.as_bytes()).map_err(|e| format!("serve admin grant: {e}"))?;
+    let mut answer = Vec::new();
+    stream.take(1 << 16).read_to_end(&mut answer).map_err(|e| format!("serve admin grant: {e}"))?;
+    let answer = String::from_utf8_lossy(&answer);
+    let status = answer.split(' ').nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let reply: serde_json::Value = answer.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()).unwrap_or_default();
+    if status != 200 {
+        let why = reply.get("error").and_then(serde_json::Value::as_str).unwrap_or("no answer it could read");
+        return Err(format!("serve admin grant: the server said {status}: {why}"));
+    }
+    println!("{} is an admin", reply.get("id").and_then(serde_json::Value::as_str).unwrap_or(person));
+    Ok(())
+}
+
+/// `POST /api/v1/first-admin {"code"}`: the person signed in at the proxy becomes the first admin
+/// with the code `serve` printed at start. Before the usual sign-in, since that refuses someone
+/// still waiting for approval, and on a new server everyone is.
+#[cfg(feature = "teams")]
+fn first_admin(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Result<Response, HttpError> {
+    let (Some(t), Some(people)) = (&config.teams, &config.people) else { return Err(HttpError::new(404, "this server has no Teams")) };
+    if head.method != "POST" {
+        return Err(HttpError::new(405, "POST only"));
+    }
+    if head.header("authorization").is_some() {
+        return Err(HttpError::new(400, "sign in in a browser; with the operator's token, use `serve admin grant`"));
+    }
+    let same_site = head.header("sec-fetch-site") == Some("same-origin");
+    if !(same_site || head.header("origin").is_some()) {
+        return Err(HttpError::new(403, "a change from a browser must come from this server's own pages (Origin)").with_code("origin"));
+    }
+    let who = people.proxy.person(head, peer)?.ok_or_else(|| HttpError::new(401, "sign in through this server's address"))?;
+    let body = head.read_body(stream, MAX_SMALL_BODY)?;
+    let code = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(serde_json::Value::as_str).map(str::to_string))
+        .ok_or_else(|| HttpError::new(400, "send {\"code\": \"…\"}"))?;
+    let id = match t.claim_first_admin(config.store.root(), &who.id, &who.groups, &code) {
+        Ok(id) => id,
+        Err(e) => {
+            std::thread::sleep(REFUSAL_WAIT);
+            return Err(e);
+        }
+    };
+    Ok(Response::json(200, &json!({"id": id, "roles": ["admin"]})))
 }
 
 /// The Teams calls (docs/teams-api.md), or `None` when the request is for the rest of serve.

@@ -217,6 +217,13 @@ may reach.
   who = ["group:cad:fixtures", "bob@example.com"]
   can = "write"
   ```
+- **The first admin.** While no one is an admin, `serve` prints a one-time code at start. The
+  person who should run the server signs in, opens `/teams/first-admin` and gives the code; they
+  become the admin even if their sign-up was waiting for approval. The code works once, and a
+  restart prints a new one until someone has claimed it. The operator can also name the admin
+  from the server's own computer with its token:
+  `SOLIDCRAFT_SERVE_TOKEN=… solidcraft-cli serve admin grant ann@example.com --listen 127.0.0.1:8787`.
+  Either way leaves a line in the audit log. After that, admins give roles in Teams > People.
 - **Read-only folders hold for agents too.** A person's MCP sessions get the same reach. A folder
   they only read is open to `open` but refused to `save`, exports and anything else that writes,
   even after a design from it is opened.
