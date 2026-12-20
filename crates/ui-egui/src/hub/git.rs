@@ -105,41 +105,36 @@ pub(super) fn summary(hub: &HubState, ui: &mut Ui, node: &Node) -> Option<Act> {
     let t = Tokens::get();
     let mut act = None;
     if let Some(conflict) = view::conflict_view(node) {
-        egui::Frame::new()
-            .fill(t.warning.gamma_multiply(0.12))
-            .stroke(Stroke::new(1.0, t.warning))
-            .corner_radius(t.radius_md)
-            .inner_margin(t.space_8)
-            .show(ui, |ui| {
-                crate::scenario::publish_rect("hub:git_conflict", ui.max_rect());
-                ui.label(egui::RichText::new(conflict.title).font(ui_kit::type_face::semibold(t.font_label)).color(t.text));
-                for line in conflict.theirs.iter().map(String::as_str).chain(conflict.deleted) {
-                    ui.add(egui::Label::new(egui::RichText::new(line).size(t.font_small).color(t.text_dim)).wrap());
+        ui_kit::banner(ui, ui_kit::AssistantTone::Warning, |ui| {
+            crate::scenario::publish_rect("hub:git_conflict", ui.max_rect());
+            ui.label(egui::RichText::new(conflict.title).font(ui_kit::type_face::semibold(t.font_label)).color(t.text));
+            for line in conflict.theirs.iter().map(String::as_str).chain(conflict.deleted) {
+                ui.add(egui::Label::new(egui::RichText::new(line).size(t.font_small).color(t.text_dim)).wrap());
+            }
+            let Some(id) = hub.identity() else { return };
+            ui.horizontal_wrapped(|ui| {
+                for choice in &conflict.choices {
+                    let r = ui_kit::button(ui, choice.label, if choice.enabled { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) })
+                        .backing_on_hover_text(choice.tip);
+                    crate::scenario::publish_target(choice.handle, r.rect);
+                    if choice.enabled && r.clicked() {
+                        act = Some(Act::Request(view::resolve_request(&id, node, choice.choice)));
+                    }
                 }
-                let Some(id) = hub.identity() else { return };
-                ui.horizontal_wrapped(|ui| {
-                    for choice in &conflict.choices {
-                        let r = ui_kit::button(ui, choice.label, if choice.enabled { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) })
-                            .backing_on_hover_text(choice.tip);
-                        crate::scenario::publish_target(choice.handle, r.rect);
-                        if choice.enabled && r.clicked() {
-                            act = Some(Act::Request(view::resolve_request(&id, node, choice.choice)));
-                        }
-                    }
-                    let r = ui_kit::button(
-                        ui,
-                        tr!("hub.git_compare"),
-                        if conflict.compare.is_some() { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) },
-                    )
-                    .backing_on_hover_text(tr!("hub.git_compare_tip"));
-                    crate::scenario::publish_target("hub:git_compare", r.rect);
-                    if let Some(current) = &conflict.compare
-                        && r.clicked()
-                    {
-                        act = Some(Act::Request(view::compare_theirs_request(&id, node, current)));
-                    }
-                });
+                let r = ui_kit::button(
+                    ui,
+                    tr!("hub.git_compare"),
+                    if conflict.compare.is_some() { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) },
+                )
+                .backing_on_hover_text(tr!("hub.git_compare_tip"));
+                crate::scenario::publish_target("hub:git_compare", r.rect);
+                if let Some(current) = &conflict.compare
+                    && r.clicked()
+                {
+                    act = Some(Act::Request(view::compare_theirs_request(&id, node, current)));
+                }
             });
+        });
         ui.add_space(t.space_6);
     }
     for row in view::git_rows(node) {
@@ -174,70 +169,62 @@ pub(super) fn reviews(hub: &mut HubState, ui: &mut Ui) {
     egui::ScrollArea::vertical().id_salt("sc_hub_git_reviews").auto_shrink([false, false]).show(ui, |ui| {
         for review in &list {
             let shown = view::review_view(review);
-            egui::Frame::new().fill(t.card_fill).stroke(t.control_border_stroke(t.border)).corner_radius(t.radius_md).inner_margin(t.space_8).show(
-                ui,
-                |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new(&shown.by).font(ui_kit::type_face::semibold(t.font_label)).color(t.text));
-                    ui.label(egui::RichText::new(&shown.place).size(t.font_small).color(t.text_dim));
-                    ui.add(egui::Label::new(egui::RichText::new(&shown.state.0).size(t.font_small).color(ink(shown.state.1))).wrap());
-                    for (name, path) in &shown.files {
-                        ui.horizontal(|ui| {
-                            let r = ui_kit::button(ui, tr!("hub.git_compare"), ui_kit::Button::Small)
-                                .backing_on_hover_text(tr!("hub.git_review_compare_tip"));
-                            crate::scenario::publish_target(&format!("hub:git_review_compare:{name}"), r.rect);
-                            if r.clicked() {
-                                hub.ui_requests.push(Request::GitReviewCompare {
-                                    hub: id.clone(),
-                                    file: path.clone(),
-                                    branch: review.branch.clone(),
-                                });
-                            }
-                            ui.label(egui::RichText::new(name).size(t.font_label).color(t.text));
-                        });
-                    }
-                    if let Some(blocked) = &shown.blocked {
-                        ui.add(egui::Label::new(egui::RichText::new(blocked).size(t.font_small).color(t.warning)).wrap());
+            ui_kit::banner(ui, ui_kit::AssistantTone::Neutral, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(&shown.by).font(ui_kit::type_face::semibold(t.font_label)).color(t.text));
+                ui.label(egui::RichText::new(&shown.place).size(t.font_small).color(t.text_dim));
+                ui.add(egui::Label::new(egui::RichText::new(&shown.state.0).size(t.font_small).color(ink(shown.state.1))).wrap());
+                for (name, path) in &shown.files {
+                    ui.horizontal(|ui| {
+                        let r = ui_kit::button(ui, tr!("hub.git_compare"), ui_kit::Button::Small)
+                            .backing_on_hover_text(tr!("hub.git_review_compare_tip"));
+                        crate::scenario::publish_target(&format!("hub:git_review_compare:{name}"), r.rect);
+                        if r.clicked() {
+                            hub.ui_requests.push(Request::GitReviewCompare { hub: id.clone(), file: path.clone(), branch: review.branch.clone() });
+                        }
+                        ui.label(egui::RichText::new(name).size(t.font_label).color(t.text));
+                    });
+                }
+                if let Some(blocked) = &shown.blocked {
+                    ui.add(egui::Label::new(egui::RichText::new(blocked).size(t.font_small).color(t.warning)).wrap());
+                }
+                if shown.send_back {
+                    let note = hub.git.notes.entry(review.branch.clone()).or_default();
+                    ui_kit::text_field(ui, note, tr!("hub.git_send_back_hint"));
+                }
+                let note = hub.git.notes.get(&review.branch).cloned();
+                let sendable = view::review_request(&id, review, "send_back", note.as_deref()).is_some();
+                let mut decision = None;
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ok) = shown.approve {
+                        let r = ui_kit::button(ui, tr!("hub.git_approve"), if ok { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) })
+                            .backing_on_hover_text(tr!("hub.git_approve_tip"));
+                        crate::scenario::publish_target("hub:git_approve", r.rect);
+                        if r.clicked() {
+                            decision = Some("approve");
+                        }
                     }
                     if shown.send_back {
-                        let note = hub.git.notes.entry(review.branch.clone()).or_default();
-                        ui_kit::text_field(ui, note, tr!("hub.git_send_back_hint"));
+                        let r = ui_kit::button(ui, tr!("hub.git_send_back"), ui_kit::Button::Enabled(sendable))
+                            .backing_on_hover_text(tr!("hub.git_send_back_tip"));
+                        crate::scenario::publish_target("hub:git_send_back", r.rect);
+                        if r.clicked() {
+                            decision = Some("send_back");
+                        }
                     }
-                    let note = hub.git.notes.get(&review.branch).cloned();
-                    let sendable = view::review_request(&id, review, "send_back", note.as_deref()).is_some();
-                    let mut decision = None;
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(ok) = shown.approve {
-                            let r =
-                                ui_kit::button(ui, tr!("hub.git_approve"), if ok { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) })
-                                    .backing_on_hover_text(tr!("hub.git_approve_tip"));
-                            crate::scenario::publish_target("hub:git_approve", r.rect);
-                            if r.clicked() {
-                                decision = Some("approve");
-                            }
+                    if shown.withdraw {
+                        let r = ui_kit::button(ui, tr!("hub.git_withdraw"), ui_kit::Button::DangerOutlined)
+                            .backing_on_hover_text(tr!("hub.git_withdraw_tip"));
+                        crate::scenario::publish_target("hub:git_withdraw", r.rect);
+                        if r.clicked() {
+                            decision = Some("withdraw");
                         }
-                        if shown.send_back {
-                            let r = ui_kit::button(ui, tr!("hub.git_send_back"), ui_kit::Button::Enabled(sendable))
-                                .backing_on_hover_text(tr!("hub.git_send_back_tip"));
-                            crate::scenario::publish_target("hub:git_send_back", r.rect);
-                            if r.clicked() {
-                                decision = Some("send_back");
-                            }
-                        }
-                        if shown.withdraw {
-                            let r = ui_kit::button(ui, tr!("hub.git_withdraw"), ui_kit::Button::DangerOutlined)
-                                .backing_on_hover_text(tr!("hub.git_withdraw_tip"));
-                            crate::scenario::publish_target("hub:git_withdraw", r.rect);
-                            if r.clicked() {
-                                decision = Some("withdraw");
-                            }
-                        }
-                    });
-                    if let Some(request) = decision.and_then(|d| view::review_request(&id, review, d, note.as_deref())) {
-                        hub.ui_requests.push(request);
                     }
-                },
-            );
+                });
+                if let Some(request) = decision.and_then(|d| view::review_request(&id, review, d, note.as_deref())) {
+                    hub.ui_requests.push(request);
+                }
+            });
             ui.add_space(t.space_6);
         }
     });
@@ -300,7 +287,7 @@ pub(super) fn link_window(hub: &mut HubState, ctx: &egui::Context) {
                     egui::ScrollArea::vertical().id_salt("sc_hub_git_repos").max_height(180.0).show(ui, |ui| {
                         for (name, line) in view::repo_rows(r) {
                             let chosen = linking.repo.as_deref() == Some(name.as_str());
-                            let r = ui.selectable_label(chosen, egui::RichText::new(line).size(t.font_label));
+                            let r = ui_kit::part_row(ui, &line, "folder", None, chosen, solidcraft_theme::TabAccent::current(ui.ctx()));
                             crate::scenario::publish_target(&format!("hub:git_repo:{name}"), r.rect);
                             if r.clicked() {
                                 linking.repo = Some(name);
