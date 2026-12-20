@@ -299,6 +299,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Some(f) => access::Access::load(f).map_err(|e| format!("serve: {e}"))?,
             None => access::Access::default(),
         };
+        if !teams_on {
+            for a in access.group_admins() {
+                solidcraft_engine::note!("solidcraft serve: the access file's admin `{a}` gives no one admin any more; list each admin by name");
+            }
+        }
         let tokens = auth::Tokens::open(&state).map_err(|e| format!("serve: {e}"))?;
         tokens.resolve_users(|user| access.resolve(user));
         let proxy = match proxy_secret {

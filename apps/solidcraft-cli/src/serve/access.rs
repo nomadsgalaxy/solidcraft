@@ -5,10 +5,11 @@
 //! `group:NAME` is a group in `[groups]`, or one the sign-in provider puts the person in (its
 //! `groups` claim, which the proxy passes on: a Gitea team is `group:org:team`). A `[users.ID]`
 //! with several `emails` makes them one person, `users/ID/`, named `user:ID` or by any of them;
-//! an email listed nowhere is its own person, `users/<email>/`.
+//! an email listed nowhere is its own person, `users/<email>/`. Admin is given to people by name:
+//! a group or `*` in `admins` makes no one an admin.
 //!
 //! ```toml
-//! admins = ["user:alice", "group:cad:admins"]
+//! admins = ["user:alice"]
 //!
 //! [users.alice]
 //! name = "Alice"
@@ -107,6 +108,10 @@ impl Access {
     /// `admins`: ids, emails, `group:NAME` or `*`.
     pub fn admins(&self) -> &[String] {
         &self.admins
+    }
+    /// The `admins` entries that give no one admin: groups and `*`.
+    pub fn group_admins(&self) -> impl Iterator<Item = &str> {
+        self.admins.iter().map(String::as_str).filter(|a| *a == "*" || a.starts_with("group:"))
     }
     /// The grants: path, who, can.
     pub fn grants(&self) -> impl Iterator<Item = (&str, &[String], Can)> {
@@ -209,7 +214,8 @@ impl Access {
                 || w.strip_prefix("group:")
                     .is_some_and(|g| groups.iter().any(|mine| mine == g) || self.groups.get(g).is_some_and(|members| members.iter().any(|m| m == id)))
         };
-        if self.admins.iter().any(named) {
+        // A server role comes from the person's own name, never a group (see `group_admins`).
+        if self.admins.iter().any(|a| a == id) {
             return Reach { write: vec![String::new()], admin: true, home, ..Reach::default() };
         }
         let mut reach = Reach { write: vec![home.clone()], home, ..Reach::default() };
@@ -297,9 +303,13 @@ can = "write"
         let shop = access.reach("zoe@example.com", &["sop:shop".to_string()]);
         assert_eq!(shop.write, ["users/zoe@example.com", "projects/shop"]);
         assert_eq!(shop.read, ["library"]);
-        let admins = Access::parse("admins = [\"group:cad:admins\"]").unwrap();
-        assert!(admins.reach("x@example.com", &["cad:admins".to_string()]).admin);
-        assert!(!admins.reach("x@example.com", &["cad:users".to_string()]).admin);
+        // A group gives no one admin, from the provider or the file; a name does.
+        let admins =
+            Access::parse("admins = [\"group:cad:admins\", \"group:local\", \"*\", \"boss@example.com\"]\n[groups]\nlocal = [\"x@example.com\"]")
+                .unwrap();
+        assert!(!admins.reach("x@example.com", &["cad:admins".to_string()]).admin);
+        assert!(admins.reach("boss@example.com", &[]).admin);
+        assert_eq!(admins.group_admins().collect::<Vec<_>>(), ["group:cad:admins", "group:local", "*"]);
         let ann = access.reach("ann@example.com", &[]);
         assert_eq!(ann.write, ["users/ann@example.com", "projects/case"]);
         assert_eq!(ann.read, ["library"]);

@@ -288,7 +288,8 @@ These apply to both front doors.
   folder). Each person writes their own `users/<id>/`, made at their first sign-in. Grants give
   folders to `*`, to a person, or to a `group:NAME` (a `[groups]` list, or a provider group such as
   a Gitea team `group:org:team`), to `read` or to `write`. Admins write everything. Listings show
-  only what a person can reach, and everything else is refused with 403.
+  only what a person can reach, and everything else is refused with 403. `admins` names people:
+  without Teams, a `group:NAME` or `*` there makes no one an admin, and serve says so at start.
 - **One person, several emails.** A `[users.ID]` lists the emails one person signs in with, and an
   optional display `name`. Any of them, in any case, is that person: one home folder,
   `users/ID/`, and the same grants. Grants, admins and groups name them as `user:ID` or by any of
@@ -709,6 +710,11 @@ and a design saved with it is listed and reads back.
   group's role under "Sign-in group roles", and give that role to each person who should keep it
   (Teams > People > the person > Direct global roles). The upgraded server logs each group rule it
   ignores at start, and drops them with the next change it saves.
+- **Without Teams (`--no-teams`), `admins` in the access file names people only.** A
+  `group:NAME` or `*` there no longer makes anyone an admin, whether the group is a `[groups]` list
+  or a provider group. Before you upgrade, replace each one with the people who should stay admins,
+  by `user:ID` or email (`admins = ["user:ann", "bob@example.com"]`). Until you do, serve logs each
+  entry it ignores at start.
 - **A lost refresh answer no longer signs the desktop out.** If an app sends the refresh token it
   just used again within 60 seconds, it gets the same answer once, with a `refresh.replayed` audit
   line, instead of having its device revoked. Nothing to change; a reuse after that still revokes
