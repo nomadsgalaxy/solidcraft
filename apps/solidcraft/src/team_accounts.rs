@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use url::Url;
 
@@ -32,7 +32,8 @@ struct Account {
 struct Credential {
     account: Account,
     access: String,
-    expires: Instant,
+    /// By the wall clock: a computer that slept past it must still see that it passed.
+    expires: SystemTime,
     refresh: String,
 }
 #[derive(Default)]
@@ -269,7 +270,7 @@ fn credential(origin: String, value: serde_json::Value) -> Result<Credential, St
         account: Account { origin, user: token.user, device: token.device_id },
         access: token.access_token,
         refresh: token.refresh_token,
-        expires: Instant::now() + Duration::from_secs(token.expires_in.saturating_sub(30)),
+        expires: SystemTime::now() + Duration::from_secs(token.expires_in.saturating_sub(30)),
     })
 }
 /// The message for a request that never got an answer: a certificate this computer doesn't trust
@@ -484,27 +485,48 @@ fn access(vault: &Arc<Mutex<Vault>>, origin: &str, expected: Option<&provider::A
     if expected.is_some_and(|subject| subject.0 != credential.account.user) {
         return Err(Failure::Expired);
     }
-    if Instant::now() >= credential.expires {
+    if SystemTime::now() >= credential.expires {
         if credential.refresh.is_empty() {
             return Err(Failure::Expired);
         }
-        crate::Keychain("solidcraft.teams").delete(&key(&credential.account)).map_err(|_| Failure::Expired)?;
-        let old = std::mem::take(&mut credential.refresh);
-        // Never replay a refresh after an uncertain response. A fresh sign-in is required.
-        let value =
-            form(&format!("{origin}/oauth/token"), &[("grant_type", "refresh_token"), ("refresh_token", &old), ("client_id", "solidcraft-native")]);
-        let new = value.and_then(|v| self::credential(origin.into(), v)).map_err(|_| Failure::Expired)?;
+        // The old refresh token stays, here and in the keychain, until the new one is kept there.
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([("grant_type", "refresh_token"), ("refresh_token", credential.refresh.as_str()), ("client_id", "solidcraft-native")])
+            .finish();
+        // No answer at all (offline, asleep, a tunnel down or one that hung up): keep the token and
+        // try again later. If the server did rotate it and the answer was lost, sending it again
+        // signs this device out on the server, which is no worse than dropping it here.
+        let response = agent()
+            .post(format!("{origin}/oauth/token"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(body.as_bytes())
+            .map_err(|_| Failure::Disconnected)?;
+        match response.status().as_u16() {
+            200 => {}
+            // Refused: the token is spent, or the device or its person ended.
+            400 | 401 => return Err(forget(credential)),
+            // A proxy that couldn't reach the server, or a server too busy to look at it.
+            _ => return Err(Failure::Disconnected),
+        }
+        // A new token that can't be read is lost: the old one is spent.
+        let Ok(new) = read_json(response).and_then(|v| self::credential(origin.into(), v)) else { return Err(forget(credential)) };
         if new.account.user != credential.account.user || new.account.device != credential.account.device {
             revoke(origin, &new.refresh);
-            return Err(Failure::Expired);
+            return Err(forget(credential));
         }
         if crate::Keychain("solidcraft.teams").set(&key(&new.account), &new.refresh).is_err() {
             revoke(origin, &new.refresh);
-            return Err(Failure::Expired);
+            return Err(forget(credential));
         }
         *credential = new;
     }
     Ok(credential.access.clone())
+}
+/// Drop a refresh token that can't be used again, here and in the keychain.
+fn forget(credential: &mut Credential) -> Failure {
+    let _ = crate::Keychain("solidcraft.teams").delete(&key(&credential.account));
+    credential.refresh.clear();
+    Failure::Expired
 }
 /// The team file a cached copy came from, as the server has it now: the item a reopen asks for
 /// again, refused when the server answers about a different one.
@@ -525,7 +547,15 @@ fn get(
 ) -> Result<(Vec<u8>, Option<String>), Failure> {
     let token = access(vault, origin, expected)?;
     match get_with_token(origin, &token, endpoint, limit) {
-        Err(Failure::Expired) if superseded(vault, origin, &token) => {
+        // Refused: another request rotated it, or the server's clock says it ended before ours
+        // does. Refresh, unless someone just did, and try once more.
+        Err(Failure::Expired) => {
+            if let Ok(mut v) = vault.lock()
+                && let Some(c) = v.credentials.get_mut(origin)
+                && c.access == token
+            {
+                c.expires = SystemTime::UNIX_EPOCH;
+            }
             let current = access(vault, origin, expected)?;
             match get_with_token(origin, &current, endpoint, limit) {
                 Err(Failure::Expired) if superseded(vault, origin, &current) => Err(Failure::Disconnected),
@@ -732,7 +762,7 @@ impl Bridge {
                             }
                             v.credentials.insert(
                                 origin.clone(),
-                                Credential { account: account.clone(), refresh, access: String::new(), expires: Instant::now() },
+                                Credential { account: account.clone(), refresh, access: String::new(), expires: SystemTime::now() },
                             );
                         }
                         if let Err(error) = load_sources(&vault, &account, flag.clone(), &sender) {
@@ -1585,7 +1615,7 @@ mod tests {
                     account: Account { origin: origin.clone(), user: "reviewer".into(), device: "test-device".into() },
                     access: "before-refresh".into(),
                     refresh: "test-refresh".into(),
-                    expires: Instant::now() + Duration::from_secs(300),
+                    expires: SystemTime::now() + Duration::from_secs(300),
                 },
             )]),
         }));
@@ -1628,6 +1658,96 @@ mod tests {
         assert_eq!(bytes, b"{}");
         server.join().unwrap();
     }
+    fn expired_vault(origin: &str) -> Arc<Mutex<Vault>> {
+        let account = Account { origin: origin.into(), user: "reviewer".into(), device: "test-device".into() };
+        Arc::new(Mutex::new(Vault {
+            credentials: HashMap::from([(
+                origin.into(),
+                Credential { account, access: "test-access".into(), refresh: "test-refresh".into(), expires: SystemTime::now() },
+            )]),
+        }))
+    }
+    fn kept_refresh(vault: &Arc<Mutex<Vault>>, origin: &str) -> String {
+        vault.lock().unwrap().credentials.get(origin).unwrap().refresh.clone()
+    }
+    #[test]
+    fn a_refresh_that_never_left_the_machine_keeps_the_device_signed_in() {
+        // A port nobody listens on: the connection is refused before anything is sent.
+        let origin = format!("http://{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+        let vault = expired_vault(&origin);
+        assert_eq!(access(&vault, &origin, None), Err(Failure::Disconnected));
+        assert_eq!(kept_refresh(&vault, &origin), "test-refresh", "the refresh token is kept for the next try");
+    }
+    /// A stand-in server answering one connection per reply, in order (`None`: read the request
+    /// and hang up); answers each request's first line.
+    fn scripted(replies: Vec<Option<String>>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buffer = [0; 4096];
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if text.starts_with("POST") && let Some(at) = text.find("\r\n\r\n") {
+                    let length = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap()));
+                    let mut body = request.len() - at - 4;
+                    while body < length.unwrap_or(0) {
+                        let mut buffer = [0; 4096];
+                        body += stream.read(&mut buffer).unwrap();
+                    }
+                }
+                seen.push(text.lines().next().unwrap_or("").to_owned());
+                if let Some(reply) = reply {
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+            }
+            seen
+        });
+        (origin, server)
+    }
+    fn reply(status: &str, body: &str) -> Option<String> {
+        Some(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    }
+    #[test]
+    fn a_refresh_with_no_answer_keeps_the_token_for_later() {
+        // A tunnel's local end that takes the connection and hangs up: the server never saw it.
+        let (origin, server) = scripted(vec![None]);
+        let vault = expired_vault(&origin);
+        assert_eq!(access(&vault, &origin, None), Err(Failure::Disconnected));
+        assert_eq!(kept_refresh(&vault, &origin), "test-refresh");
+        assert_eq!(server.join().unwrap(), ["POST /oauth/token HTTP/1.1"]);
+    }
+    #[test]
+    fn a_refused_refresh_signs_the_device_out() {
+        let (origin, server) = scripted(vec![reply("400 Bad Request", r#"{"error":"invalid_grant"}"#)]);
+        let vault = expired_vault(&origin);
+        assert_eq!(access(&vault, &origin, None), Err(Failure::Expired));
+        assert_eq!(kept_refresh(&vault, &origin), "", "a spent token isn't sent again");
+        server.join().unwrap();
+    }
+    #[test]
+    fn a_computer_that_slept_past_its_token_refreshes_instead_of_signing_out() {
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        // The server says the access token ended while this computer slept; it refreshes and the
+        // call goes through with the new one.
+        let token = r#"{"token_type":"Bearer","access_token":"new-access","refresh_token":"new-refresh","expires_in":300,"device_id":"test-device","user":"reviewer"}"#;
+        let (origin, server) = scripted(vec![reply("401 Unauthorized", "{}"), reply("200 OK", token), reply("200 OK", "{}")]);
+        let vault = expired_vault(&origin);
+        vault.lock().unwrap().credentials.get_mut(&origin).unwrap().expires = SystemTime::now() + Duration::from_secs(300);
+        let (bytes, _) = get(&vault, &origin, None, "/library", 1024).unwrap();
+        assert_eq!(bytes, b"{}");
+        assert_eq!(kept_refresh(&vault, &origin), "new-refresh");
+        assert_eq!(server.join().unwrap(), ["GET /api/v1/library HTTP/1.1", "POST /oauth/token HTTP/1.1", "GET /api/v1/library HTTP/1.1"]);
+    }
     #[test]
     fn an_acknowledged_save_keeps_cached_bytes_and_version_together() {
         let dir = std::env::temp_dir().join(format!("solidcraft-team-save-{}", random().unwrap()));
@@ -1669,7 +1789,7 @@ mod tests {
                     account,
                     access: "test-access".into(),
                     refresh: "test-refresh".into(),
-                    expires: Instant::now() + Duration::from_secs(300),
+                    expires: SystemTime::now() + Duration::from_secs(300),
                 },
             )]),
         }));
@@ -1720,7 +1840,7 @@ mod tests {
                     account,
                     access: "test-access".into(),
                     refresh: "test-refresh".into(),
-                    expires: Instant::now() + Duration::from_secs(300),
+                    expires: SystemTime::now() + Duration::from_secs(300),
                 },
             )]),
         }));
@@ -1743,7 +1863,7 @@ mod tests {
                     account: Account { origin: origin.clone(), user: "member".into(), device: "test".into() },
                     access: "test-access".into(),
                     refresh: String::new(),
-                    expires: Instant::now() + Duration::from_secs(30),
+                    expires: SystemTime::now() + Duration::from_secs(30),
                 },
             )]),
         }));
