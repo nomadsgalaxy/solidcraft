@@ -695,7 +695,6 @@ and a design saved with it is listed and reads back.
   `--public-origin https://cad.example.com`. Until it's there, `/.well-known/oauth-authorization-server`
   answers 400 and apps can't sign in. Device sign-in no longer gives a `verification_uri_complete`,
   and its page takes the code in a form post rather than in the address.
-
 - **Sign-in groups no longer expire after 7 days.** A personal access token or a device used to
   lose its person's sign-in groups 7 days after their last browser sign-in. Now groups are
   checked again at every connect (see "Sign-in groups are checked again at every connect"), and
