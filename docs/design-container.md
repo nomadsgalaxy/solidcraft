@@ -388,6 +388,9 @@ camera is always the isometric home view, orthographic, fitted to the model's
 outline with a margin of 6% of the shorter side. It has no backdrop, grid or axes.
 Because every picture is isometric, the app draws one ground grid in the theme's
 3D view colours under all of them (`ui_kit::file_preview`).
+`solidcraft-cli thumbnail part.sc --out part.png` writes this picture out
+without opening the design, through the same bounded reader Quick Look uses
+(`crates/design-preview`).
 
 A private, ancillary PNG chunk, `scSh`, holds the model's footprint: the model
 dropped onto its lowest level, as a 160 x 128 grey PNG covering picture pixels

@@ -147,6 +147,8 @@ const USAGE_CRASHES: &str = "  solidcraft-cli crashes [list [--json] | show <id>
 const USAGE_LICENCES: &str = "  solidcraft-cli licences\n";
 /// `gpu`'s lines in the usage.
 const USAGE_GPU: &str = "  solidcraft-cli gpu [--policy auto|hardware|software|cpu]\n      (the GPU adapters a headless render can open, best first, the one the policy picks and the tier it\n       lands on: gpu, gpu-software, or the CPU rasterizer (auto with no adapter, or cpu); the policy defaults\n       to SOLIDCRAFT_GPU, else auto; exits with an error when hardware or software finds no such adapter)\n";
+/// `thumbnail`'s lines in the usage.
+const USAGE_THUMBNAIL: &str = "  solidcraft-cli thumbnail <design.sc> --out picture.png\n      (writes the picture a save keeps in the design, cache/thumbnail.png, without opening or rebuilding the design;\n       exits 1 when the design has none: saved with cache: false or as plain JSON, or not a SolidCraft design container)\n";
 /// `icon`'s lines in the usage.
 const USAGE_ICON: &str = "  solidcraft-cli icon --out icon.png [--size 256] | --out icon.ico\n";
 /// `fuzz-one`'s lines in the usage: a seed and the flags of one fuzz run.
@@ -172,6 +174,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "check", usage: USAGE_CHECK, listed: true },
     Command { name: "script", usage: USAGE_SCRIPT, listed: true },
     Command { name: "textconv", usage: USAGE_TEXTCONV, listed: true },
+    Command { name: "thumbnail", usage: USAGE_THUMBNAIL, listed: true },
     Command { name: "export-snapshot", usage: USAGE_EXPORT_SNAPSHOT, listed: true },
     Command { name: "bench-open", usage: USAGE_BENCH_OPEN, listed: true },
     Command { name: "bench-agent", usage: USAGE_BENCH_AGENT, listed: true },
@@ -530,6 +533,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("check") => check::run(&args[1..]),
         Some("script") => cmd_script(&args[1..]),
         Some("textconv") => textconv::run(&args[1..]),
+        Some("thumbnail") => cmd_thumbnail(&args[1..]),
         Some("export-snapshot") => cmd_export_snapshot(&args[1..]),
         Some("snapshot") => cmd_snapshot(&args[1..]),
         Some("render") => render::run(&args[1..]),
@@ -2209,6 +2213,27 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
 
 /// The app icon: the SolidCraft logo, drawn in code on a transparent background
 /// (so packages need no committed image). `.ico` holds the Windows sizes as PNGs.
+/// `thumbnail`: the picture a save keeps in the design (docs/design-container.md, "Portable
+/// thumbnail"), read as file browsers read it, bounded and without the kernel.
+fn cmd_thumbnail(args: &[String]) -> Result<(), String> {
+    known_args("thumbnail", args, &["--out"], &[], true)?;
+    let design =
+        one_positional("thumbnail", "one design", "", args)?.ok_or("thumbnail needs a design: solidcraft-cli thumbnail part.sc --out part.png")?;
+    let out = flag(args, "--out").ok_or("thumbnail needs --out FILE.png")?;
+    if !std::path::Path::new(design).is_file() {
+        return Err(format!("{design}: no such file"));
+    }
+    // A PNG written over the design would lose it.
+    if solidcraft_engine::io::vfs::same_file(design, out) {
+        return Err(format!("thumbnail: --out {out} is the design itself; give another file"));
+    }
+    let picture = solidcraft_design_preview::picture(std::path::Path::new(design)).ok_or_else(|| {
+        format!("{design}: no saved picture (the design was saved with cache: false or as plain JSON, or it is not a SolidCraft design)")
+    })?;
+    solidcraft_engine::io::safe_write::write_atomic(std::path::Path::new(out), &picture.png, false).map_err(|e| format!("{out}: {e}"))?;
+    print_line(&pretty(&json!({"path": out, "width": picture.width, "height": picture.height, "bytes": picture.png.len()})))
+}
+
 fn cmd_icon(args: &[String]) -> Result<(), String> {
     let out = flag(args, "--out").ok_or("icon needs --out FILE.png or FILE.ico")?;
     let size: usize = flag(args, "--size").and_then(|x| x.parse().ok()).unwrap_or(256).clamp(8, 2048);

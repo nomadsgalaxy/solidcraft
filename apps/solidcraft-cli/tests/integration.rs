@@ -59,6 +59,8 @@ mod snapshot_appearance;
 mod snapshot_camera;
 #[path = "straight_edges_after_cuts.rs"]
 mod straight_edges_after_cuts;
+#[path = "thumbnail.rs"]
+mod thumbnail;
 
 /// Cargo builds only the test targets Cargo.toml lists (`autotests = false`), so a file in tests/
 /// that neither this binary nor a `[[test]]` of its own takes would never run.

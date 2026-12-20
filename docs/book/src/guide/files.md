@@ -747,6 +747,24 @@ in another SolidCraft window. It prints a warning to standard error, even with `
 The other window keeps showing the design it opened. Its next save uses the changed-on-disk
 check described above.
 
+## A design's saved picture
+
+A desktop save keeps a picture of the model inside the design (`cache/thumbnail.png`, a
+512 x 384 PNG of the isometric view on a transparent background). File browsers and Quick Look
+show it without opening the design. A script, a PDM browser or a web file browser can take it
+out the same way:
+
+```sh
+solidcraft-cli thumbnail part.sc --out part.png
+```
+
+It doesn't open, rebuild or render the design, so it's quick and needs no GPU, and it reads the
+file as carefully as a file browser does: a file that isn't a design, or a picture that is too
+large or not a PNG, is refused rather than read. The reply is `{path, width, height, bytes}`.
+A design with no picture (saved with `cache: false` or as plain JSON) exits with status 1 and
+says so. `--out` never replaces the design itself. To draw the model again instead, from any
+view, use `solidcraft-cli snapshot`.
+
 ## Designs in Git
 
 A design saved as `.json` is plain text, so Git shows what changed in it with no setup. A design
