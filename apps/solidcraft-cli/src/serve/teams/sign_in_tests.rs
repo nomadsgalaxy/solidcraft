@@ -150,7 +150,9 @@ fn sign_in_groups_never_give_a_server_role() {
     {
         let mut d = f.teams.dir.lock().unwrap();
         d.users.get_mut("gadmin").unwrap().last_groups = vec!["staff:admins".into()];
-        let text = toml::to_string(&*d).unwrap().replace("[settings]", "[settings.group_roles]\n\"staff:admins\" = \"admin\"\n\"*\" = \"auditor\"\n\n[settings]");
+        let text = toml::to_string(&*d)
+            .unwrap()
+            .replace("[settings]", "[settings.group_roles]\n\"staff:admins\" = \"admin\"\n\"*\" = \"auditor\"\n\n[settings]");
         std::fs::write(state.join(DIRECTORY), text).unwrap();
     }
     let teams = Teams::open(&state, None).unwrap();

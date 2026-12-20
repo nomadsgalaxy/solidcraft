@@ -1716,8 +1716,11 @@ mod tests {
                     }
                 }
                 let text = String::from_utf8_lossy(&request).into_owned();
-                if text.starts_with("POST") && let Some(at) = text.find("\r\n\r\n") {
-                    let length = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap()));
+                if text.starts_with("POST")
+                    && let Some(at) = text.find("\r\n\r\n")
+                {
+                    let length =
+                        text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap()));
                     let mut body = request.len() - at - 4;
                     while body < length.unwrap_or(0) {
                         let mut buffer = [0; 4096];

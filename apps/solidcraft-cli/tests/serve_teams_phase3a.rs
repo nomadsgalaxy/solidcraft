@@ -1082,7 +1082,10 @@ fn sign_in_addresses_come_from_the_public_origin_never_the_host_header() {
     assert_eq!(get_as(&s.addr, "cad.example.org", "/oauth/device").status, 200);
 
     // The user code is never put in an address, and one address can't fill the table.
-    ok(&call(&s.addr, "boss", "PATCH", "/api/v1/admin/settings", json!({"apps": {"listed": [{"id": "org.example.cad-sync", "name": "CAD sync"}]}})), "settings");
+    ok(
+        &call(&s.addr, "boss", "PATCH", "/api/v1/admin/settings", json!({"apps": {"listed": [{"id": "org.example.cad-sync", "name": "CAD sync"}]}})),
+        "settings",
+    );
     let client = fresh_client();
     let start = |client: &str| app_post(&s.addr, "/oauth/device_authorization", &[("client_id", "org.example.cad-sync"), ("scope", "read")], client);
     let first = start(&client);
@@ -1114,7 +1117,8 @@ fn outside_apps_are_listed_first_never_get_admin_and_stay_off_mcp() {
     assert!(r.header("Location").is_some_and(|l| l.contains("error=invalid_scope")), "{} {:?}", r.status, r.header("Location"));
     // Signed in for read and write: the HTTP API works, MCP doesn't.
     let code = approve(a, "ann", &[("client_id", app), ("scope", "read write")]);
-    let pairs = [("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", REDIRECT), ("client_id", app), ("code_verifier", VERIFIER)];
+    let pairs =
+        [("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", REDIRECT), ("client_id", app), ("code_verifier", VERIFIER)];
     let r = app_post(a, "/oauth/token", &pairs, &fresh_client());
     assert_eq!(r.status, 200, "{}", r.text());
     let token = r.json()["access_token"].as_str().unwrap().to_string();

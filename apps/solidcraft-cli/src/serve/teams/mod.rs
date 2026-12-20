@@ -1625,7 +1625,10 @@ impl Teams {
                     }
                     let id = d.id_for_email(&email);
                     let home = format!("{}/{id}", access::USERS);
-                    d.users.insert(id.clone(), directory::User { emails: vec![email], home, created: now(), created_by: c.id.clone(), ..directory::User::default() });
+                    d.users.insert(
+                        id.clone(),
+                        directory::User { emails: vec![email], home, created: now(), created_by: c.id.clone(), ..directory::User::default() },
+                    );
                     id
                 }
             };

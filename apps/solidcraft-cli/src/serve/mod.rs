@@ -442,7 +442,11 @@ fn identify(config: &Config, head: &Head, peer: std::net::IpAddr, mcp: bool) -> 
         let Some(want) = &config.token_digest else {
             // `--no-token` listens on loopback only; a page that reached it through a rebound DNS
             // name still sends that name as Host, so only this computer's own names pass.
-            return if head.header("host").is_some_and(loopback_host) { Ok((Identity::owner(), auth::Grant::default())) } else { Err(unauthorized()) };
+            return if head.header("host").is_some_and(loopback_host) {
+                Ok((Identity::owner(), auth::Grant::default()))
+            } else {
+                Err(unauthorized())
+            };
         };
         return match bearer {
             Some(token) if auth::same(&digest(token), want) => Ok((Identity::owner(), auth::Grant::default())),
@@ -1433,7 +1437,8 @@ fn admin_grant(args: &[String]) -> Result<(), String> {
         "POST /api/v1/admin/admins HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("serve admin grant: {addr}: {e} (is serve running there?)"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("serve admin grant: {addr}: {e} (is serve running there?)"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     stream.write_all(request.as_bytes()).map_err(|e| format!("serve admin grant: {e}"))?;
     let mut answer = Vec::new();

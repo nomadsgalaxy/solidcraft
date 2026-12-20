@@ -1157,7 +1157,11 @@ fn teams_group_linked_roles_follow_the_header() {
     assert_eq!(put("cad:fixtures"), 200);
     assert_eq!(put("cad:other"), 403, "out of the group, out of the team on the next request");
     assert_eq!(web(&s, ADMIN, "PATCH", "/api/v1/admin/settings", &json!({"group_roles": {"cad:admins": "admin"}})).status, 400);
-    assert_eq!(web_groups(&s, "bob@example.com", "cad:admins", "GET", "/api/v1/me", &Value::Null).json()["roles"], json!([]), "a group gives team roles only");
+    assert_eq!(
+        web_groups(&s, "bob@example.com", "cad:admins", "GET", "/api/v1/me", &Value::Null).json()["roles"],
+        json!([]),
+        "a group gives team roles only"
+    );
 }
 
 /// A server with no admin: the operator names the first with `serve admin grant` and the server's
