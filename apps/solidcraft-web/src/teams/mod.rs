@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 mod appearance;
 mod collaboration;
+mod git;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod browser;
@@ -98,6 +99,8 @@ impl Page {
             "admin/storage" => "/admin/storage".into(),
             "admin/audit" => "/admin/audit".into(),
             "admin/sessions" => "/admin/sessions".into(),
+            // `path` names the host whose preview is shown.
+            "admin/git" => "/git/hosts".into(),
             _ => "/me".into(),
         }
     }
@@ -314,6 +317,7 @@ pub fn render(page: &Page, me: &Value, data: &Value, team: &Value) -> String {
             (solidcraft_ui_egui::tr!("teams.sign_up"), "admin/settings"),
             (solidcraft_ui_egui::tr!("teams.grants"), "admin/grants"),
             (solidcraft_ui_egui::tr!("teams.storage"), "admin/storage"),
+            (solidcraft_ui_egui::tr!("teams.git_import"), "admin/git"),
         ] {
             admin_nav += &link(label, area, "", "");
         }
@@ -460,9 +464,10 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                         .map(|(id, pr)| {
                             vec![
                                 format!(
-                                    "{}<p>{}</p>",
+                                    "{}<p>{}</p>{}",
                                     link(text(pr, "name"), "folder", &p.team, &format!("teams/{}/{id}", p.team)),
-                                    link(solidcraft_ui_egui::tr!("teams.members"), "members", &p.team, &format!("teams/{}/{id}", p.team))
+                                    link(solidcraft_ui_egui::tr!("teams.members"), "members", &p.team, &format!("teams/{}/{id}", p.team)),
+                                    git::project_repo_line(id, pr, data)
                                 ),
                                 badge(if pr["private"].as_bool() == Some(true) {
                                     solidcraft_ui_egui::tr!("teams.private")
@@ -471,7 +476,7 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                                 }),
                                 if ability(me, team, "projects.manage") {
                                     format!(
-                                        "<details><summary>{translated_0}</summary>{}</details>",
+                                        "<details><summary>{translated_0}</summary>{}{}</details>",
                                         form(
                                             solidcraft_ui_egui::tr!("teams.project_settings"),
                                             "PATCH",
@@ -487,6 +492,7 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                                             solidcraft_ui_egui::tr!("teams.save_project"),
                                             &data["version"]
                                         ),
+                                        git::project_repo_form(&team_api, id, pr, data),
                                         translated_0 = escape(solidcraft_ui_egui::tr!("teams.edit_project"))
                                     )
                                 } else {
@@ -643,7 +649,8 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                         text(data, "link_role"),
                         &["", "manager", "creator", "worker", "viewer"],
                     )
-                    .as_str();
+                    .as_str()
+                    + git::reservation_fields(data).as_str();
                 out += &form(
                     solidcraft_ui_egui::tr!("teams.team_defaults"),
                     "PATCH",
@@ -652,6 +659,7 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                     solidcraft_ui_egui::tr!("teams.save_settings"),
                     &data["version"],
                 );
+                out += &git::team_link(&team_api, data);
                 out += &ability_matrix(data, &team_api, true);
             } else {
                 out += &format!(
@@ -727,6 +735,7 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                 solidcraft_ui_egui::tr!("teams.create_token"),
                 &Value::Null,
             );
+            out += &git::host_tokens(&data["git_hosts"]);
         }
         "trash" => {
             out += &heading(
@@ -801,6 +810,7 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
             );
         }
         "admin/user" => out += &user(p, me, data),
+        "admin/git" if admin => out += &git::import_page(p, data),
         "admin/settings" => {
             out += &heading(
                 solidcraft_ui_egui::tr!("teams.sign_up_settings"),
@@ -1669,6 +1679,15 @@ fn version_settings(data: &Value, admin: bool) -> String {
     )
 }
 
+/// How a text input's value is sent: these are whole numbers, everything else is text.
+pub fn input_kind(name: &str) -> &'static str {
+    if matches!(name, "expires" | "trash_days" | "reservation_days" | "versions.keep" | "versions.days" | "versions.compare_seconds") {
+        "number"
+    } else {
+        "text"
+    }
+}
+
 pub fn form_value(fields: &[(String, String, String)]) -> Result<Value, String> {
     let mut out = json!({});
     let mut abilities = serde_json::Map::new();
@@ -1704,7 +1723,8 @@ pub fn form_value(fields: &[(String, String, String)]) -> Result<Value, String> 
         if name == "name" && value.trim().is_empty() {
             continue;
         }
-        let val = if matches!(name.as_str(), "link_group" | "link_role") && value.trim().is_empty() {
+        // An empty organisation or repository unlinks.
+        let val = if matches!(name.as_str(), "link_group" | "link_role" | "org" | "repo") && value.trim().is_empty() {
             Value::Null
         } else {
             match kind.as_str() {

@@ -546,3 +546,278 @@ fn device_management_distinguishes_device_sessions_and_escapes_their_names() {
     assert!(html.contains("/tokens/device%2Dfixture"));
     assert!(html.contains("Sign this device out."));
 }
+
+// Git behind the team server. Replies recorded from a real Forgejo run (tests/fixtures/teams/git/).
+fn fixture(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+fn git_hosts() -> Value {
+    fixture(include_str!("../../../../tests/fixtures/teams/git/git-hosts-reply.json"))
+}
+fn git_preview() -> Value {
+    fixture(include_str!("../../../../tests/fixtures/teams/git/git-import-preview-reply.json"))
+}
+fn git_repos() -> Value {
+    fixture(include_str!("../../../../tests/fixtures/teams/git/git-repos-reply.json"))
+}
+fn git_status() -> Value {
+    fixture(include_str!("../../../../tests/fixtures/teams/git/git-status-clean-reply.json"))
+}
+/// The recorded preview's `research` organisation (a team linked already).
+fn research(preview: &Value) -> &Value {
+    rows(&preview["orgs"]).iter().find(|o| o["org"] == "research").unwrap()
+}
+/// The recorded preview, plus what that run didn't meet: a repository skipped because its project
+/// has files, an archived one, and an organisation whose team is linked elsewhere.
+fn git_preview_with_skips() -> Value {
+    let mut preview = git_preview();
+    let orgs = preview["orgs"].as_array_mut().unwrap();
+    let research = orgs.iter_mut().find(|o| o["org"] == "research").unwrap();
+    for repo in research["repos"].as_array_mut().unwrap() {
+        if repo["name"] == "bracket" {
+            repo["action"] = json!("skip");
+            repo["reason"] = json!("the project already has files");
+        }
+        if repo["name"] == "empty-start" {
+            repo["archived"] = json!(true);
+        }
+    }
+    research["people"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"login":"eve","name":"Eve <b>","user":null,"role":"viewer","host_team":"Readers","current":"creator"}));
+    let mut other = orgs[0].clone();
+    other["org"] = json!("other");
+    other["name"] = json!("Other");
+    other["team"] = json!("other");
+    other["team_action"] = json!("skip");
+    other["repos"][0]["name"] = json!("x");
+    other["repos"][0]["repo"] = json!("other/x");
+    other["repos"][0]["action"] = json!("skip");
+    other["repos"][0]["reason"] = json!("the team is linked to another organisation");
+    orgs.push(other);
+    preview
+}
+fn checkbox<'a>(html: &'a str, attribute: &str) -> &'a str {
+    let at = html.find(attribute).unwrap_or_else(|| panic!("{attribute} missing"));
+    let start = html[..at].rfind("<input").unwrap();
+    &html[start..start + html[start..].find('>').unwrap()]
+}
+/// A team as the settings and team pages load it, linked to the recorded organisation and project.
+fn git_team() -> Value {
+    let mut team = team();
+    team["git"] = fixture(include_str!("../../../../tests/fixtures/teams/git/team-git-reply.json"))["git"].clone();
+    team["projects"]["gearbox"] =
+        json!({"name":"Gearbox","private":false,"git":fixture(include_str!("../../../../tests/fixtures/teams/git/project-git-reply.json"))["git"]});
+    team["git_hosts"] = git_hosts();
+    team["git_repos"] = git_repos();
+    team["git_status"] = json!({"gearbox": git_status()});
+    team
+}
+
+#[test]
+fn git_import_preview_ticks_only_what_can_be_made_or_linked() {
+    solidcraft_ui_egui::i18n::install();
+    let p = Page::parse("/teams/admin/git", "?path=cad");
+    assert_eq!(p.endpoint(), "/git/hosts");
+    // The recorded preview: two new teams and a linked one with two repositories to bring in.
+    let html = render(&p, &me(), &json!({"hosts":git_hosts(),"preview":git_preview()}), &Value::Null);
+    assert!(html.contains("Nothing is deleted on either side"), "{html}");
+    assert!(html.contains("data-git-import=\"cad\"") && html.contains("data-endpoint=\"/admin/git/import\""));
+    assert!(html.contains("Listed with your own token for this host."));
+    for ticked in ["data-pick-org=\"facilities\"", "data-pick-org=\"research\"", "data-pick-repo=\"bracket\"", "data-pick-repo=\"floor-plan\""] {
+        assert!(checkbox(&html, ticked).contains("checked"), "{ticked}");
+    }
+    let linked = checkbox(&html, "data-pick-repo=\"gearbox\"");
+    assert!(!linked.contains("checked") && linked.contains("disabled"), "{linked}");
+    assert!(html.contains("already linked to this repository") && html.contains("empty, 22 KiB"));
+    assert!(html.contains("alice (alice)") && !checkbox(&html, "data-pick-people=\"research\"").contains("checked"));
+    // What the run didn't meet: skipped rows are never ticked and say why; archived starts unticked.
+    let html = render(&p, &me(), &json!({"hosts":git_hosts(),"preview":git_preview_with_skips()}), &Value::Null);
+    for skipped in ["data-pick-repo=\"bracket\"", "data-pick-org=\"other\"", "data-pick-repo=\"x\""] {
+        let input = checkbox(&html, skipped);
+        assert!(!input.contains("checked") && input.contains("disabled"), "{skipped}: {input}");
+    }
+    assert!(!checkbox(&html, "data-pick-repo=\"empty-start\"").contains("checked"));
+    assert!(html.contains("the project already has files") && html.contains("the team is linked to another organisation"));
+    assert!(html.contains("Eve &lt;b&gt; (eve)") && html.contains("No Teams account yet") && html.contains("Creator now (would get Viewer)"));
+    // Someone who isn't an admin doesn't get the page.
+    let carol = render(&p, &json!({"id":"carol","roles":[]}), &json!({"hosts":git_hosts(),"preview":git_preview()}), &Value::Null);
+    assert!(!carol.contains("data-git-import") && !carol.contains("href=\"/teams/admin/git"));
+}
+
+#[test]
+fn git_import_sends_repositories_and_people_only_under_ticked_organisations() {
+    solidcraft_ui_egui::i18n::install();
+    let repos = vec![("research".to_string(), "bracket".to_string()), ("facilities".to_string(), "floor-plan".to_string())];
+    let body = git::import_picks("cad", &["research".into()], &repos, &["research".into(), "facilities".into()]).unwrap();
+    assert_eq!(body, json!({"host":"cad","picks":[{"org":"research","repos":["bracket"],"people":true}]}));
+    assert!(git::import_picks("cad", &[], &repos, &[]).is_err());
+}
+
+#[test]
+fn git_import_results_show_each_row_and_escape_errors() {
+    solidcraft_ui_egui::i18n::install();
+    let mut reply = fixture(include_str!("../../../../tests/fixtures/teams/git/git-import-apply-reply.json"));
+    let html = git::import_results(&reply);
+    assert!(html.contains("research → team research") && html.contains("research/bracket → project research/bracket"), "{html}");
+    assert!(html.contains("facilities/floor-plan → project facilities/floor-plan"));
+    assert_eq!(html.matches("Done").count(), 6, "{html}");
+    assert!(!html.contains("Failed"));
+    // A refused row keeps the server's words, escaped.
+    reply["results"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"repo":"research/plates","team":"research","project":"plates","ok":false,"error":"<both_have_files>"}));
+    let html = git::import_results(&reply);
+    assert!(html.contains("Failed") && html.contains("&lt;both_have_files&gt;") && !html.contains("<both_have_files>"));
+}
+
+#[test]
+fn team_settings_link_an_organisation_and_set_how_long_reservations_last() {
+    solidcraft_ui_egui::i18n::install();
+    let mut team = git_team();
+    team["reservation_days"] = json!(0);
+    let html = render(&Page::parse("/teams/settings", "?team=fixtures"), &me(), &team, &team);
+    assert!(html.contains("name=\"reservation_days\" value=\"0\""), "{html}");
+    // Reserving on open is off unless the team turned it on; the checkbox sends a bool.
+    assert!(html.contains("name=\"reserve_on_open\" >") && html.contains("Reserve files when they"), "{html}");
+    team["reserve_on_open"] = json!(true);
+    let on = render(&Page::parse("/teams/settings", "?team=fixtures"), &me(), &team, &team);
+    assert!(on.contains("name=\"reserve_on_open\" checked>"), "{on}");
+    let fields: Vec<(String, String, String)> = vec![("reserve_on_open".into(), "false".into(), "bool".into())];
+    assert_eq!(form_value(&fields).unwrap(), json!({"reserve_on_open":false}));
+    assert!(html.contains("data-endpoint=\"/teams/fixtures/git\"") && html.contains("name=\"org\" value=\"research\""));
+    assert!(html.contains("Linked to research on CAD Git") && html.contains("href=\"http://localhost:3300/research\""));
+    assert!(html.contains(&escape(&json!({"host":"cad","org":null}).to_string())), "unlink sends org null");
+    // An empty organisation unlinks; days are a whole number.
+    let fields: Vec<(String, String, String)> = vec![
+        ("host".into(), "cad".into(), "text".into()),
+        ("org".into(), " ".into(), "text".into()),
+        ("reservation_days".into(), "14".into(), "number".into()),
+    ];
+    assert_eq!(form_value(&fields).unwrap(), json!({"host":"cad","org":null,"reservation_days":14}));
+    // Without Git hosts there's no link form, and the default is seven days.
+    let plain = render(&Page::parse("/teams/settings", "?team=fixtures"), &me(), &self::team(), &self::team());
+    assert!(!plain.contains("/teams/fixtures/git") && plain.contains("name=\"reservation_days\" value=\"7\""));
+}
+
+#[test]
+fn project_repository_links_to_the_host_and_offers_the_organisation_s_repositories() {
+    solidcraft_ui_egui::i18n::install();
+    let mut team = git_team();
+    let html = render(&Page::parse("/teams/team", "?team=fixtures"), &me(), &team, &team);
+    assert!(
+        html.contains("href=\"http://localhost:3300/research/gearbox\"") && html.contains("Linked to research/gearbox (main) on CAD Git"),
+        "{html}"
+    );
+    assert!(html.contains("data-endpoint=\"/teams/fixtures/projects/gearbox/git\"") && html.contains("data-method=\"DELETE\""));
+    assert!(html.contains("<datalist id=\"git-repos-jigs\"><option value=\"bracket\">research/bracket</option>"));
+    // A reply's address that isn't a web address is never a link.
+    team["git_status"]["gearbox"]["url"] = json!("javascript:alert(1)");
+    assert!(!render(&Page::parse("/teams/team", "?team=fixtures"), &me(), &team, &team).contains("javascript:"));
+    let fields: Vec<(String, String, String)> = vec![("repo".into(), "".into(), "text".into())];
+    assert_eq!(form_value(&fields).unwrap(), json!({"repo":null}));
+}
+
+#[test]
+fn host_tokens_are_entered_as_passwords_and_never_shown_back() {
+    solidcraft_ui_egui::i18n::install();
+    let mut hosts = git_hosts();
+    hosts
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"lab","name":"Lab Git","url":"https://lab.example.org","token":true,"login":"alice","service":false}));
+    let html = render(&Page::parse("/teams/tokens", ""), &me(), &json!({"tokens":[],"git_hosts":hosts}), &Value::Null);
+    assert_eq!(html.matches("type=\"password\" autocomplete=\"off\"").count(), 2, "{html}");
+    assert!(html.contains("data-endpoint=\"/git/hosts/cad/token\"") && html.contains("data-endpoint=\"/git/hosts/lab/token\""));
+    assert!(html.contains("Kept: you push as alice") && html.contains("None: syncs push as the server&#39;s service account"));
+    assert_eq!(html.matches("Forget token").count(), 1);
+}
+
+#[test]
+fn git_pages_render_for_review() {
+    solidcraft_ui_egui::i18n::install();
+    let team = git_team();
+    let pages = [
+        ("git-import", Page::parse("/teams/admin/git", "?path=cad"), json!({"hosts":git_hosts(),"preview":git_preview_with_skips()})),
+        ("git-team-settings", Page::parse("/teams/settings", "?team=fixtures"), team.clone()),
+        ("git-team-projects", Page::parse("/teams/team", "?team=fixtures"), team.clone()),
+        ("git-tokens", Page::parse("/teams/tokens", ""), json!({"tokens":[],"git_hosts":git_hosts()})),
+    ];
+    for (name, page, data) in pages {
+        let html = render(&page, &me(), &data, &team);
+        assert!(html.contains("id=\"page-title\""), "{name}");
+        if let Ok(dir) = std::env::var("SOLIDCRAFT_TEAMS_REVIEW_DIR") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.html")),format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SolidCraft Teams</title><style>{}</style><body>{html}</body></html>",appearance::css())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn git_decisions_are_plain_functions_of_the_server_replies() {
+    use git::*;
+    solidcraft_ui_egui::i18n::install();
+    let recorded = git_preview();
+    let research = research(&recorded);
+    // A new team is ticked; a linked one is ticked when it has repositories to bring in.
+    assert_eq!(org_pick(&recorded["orgs"][0]), Pick { ticked: true, enabled: true });
+    assert_eq!(org_pick(research), Pick { ticked: true, enabled: true });
+    let mut nothing_new = research.clone();
+    nothing_new["repos"] = json!([research["repos"][2]]);
+    assert_eq!(org_pick(&nothing_new), Pick { ticked: false, enabled: true });
+    assert_eq!(repo_pick(&research["repos"][0]), Pick { ticked: true, enabled: true });
+    assert_eq!(repo_pick(&research["repos"][2]), Pick { ticked: false, enabled: false }, "already linked");
+    assert_eq!(people_pick(research), Pick { ticked: false, enabled: true });
+    assert_eq!(people_pick(&recorded["orgs"][0]), Pick { ticked: false, enabled: false }, "nobody to add");
+    let skips = git_preview_with_skips();
+    let research = self::research(&skips);
+    assert_eq!(repo_pick(&research["repos"][0]), Pick { ticked: false, enabled: false }, "skip");
+    assert_eq!(repo_pick(&research["repos"][1]), Pick { ticked: false, enabled: true }, "archived");
+    assert_eq!(org_pick(skips["orgs"].as_array().unwrap().last().unwrap()), Pick { ticked: false, enabled: false });
+    // Results, from the recorded apply.
+    let outcomes = import_outcomes(&fixture(include_str!("../../../../tests/fixtures/teams/git/git-import-apply-reply.json")));
+    assert_eq!(outcomes[0], (Subject::Team { org: "research".into(), team: "research".into() }, Outcome::Linked));
+    assert_eq!(outcomes[1].1, Outcome::Created);
+    assert_eq!(
+        outcomes[3],
+        (Subject::Project { repo: "research/gearbox".into(), team: "research".into(), project: "gearbox".into() }, Outcome::Linked)
+    );
+    assert_eq!(outcomes[4].1, Outcome::Created);
+    let people = import_outcomes(&json!({"results":[{"org":"research","team":"research","people":2,"ok":false,"error":"no"}]}));
+    assert_eq!(people[0], (Subject::People { team: "research".into(), count: 2 }, Outcome::Failed("no".into())));
+    // Links.
+    assert_eq!(team_link_state(&team()), None);
+    assert!(!can_link(&team()));
+    let mut team = git_team();
+    assert_eq!(
+        team_link_state(&team),
+        Some(TeamLink {
+            host: "cad".into(),
+            host_name: "CAD Git".into(),
+            org: "research".into(),
+            url: Some("http://localhost:3300/research".into())
+        })
+    );
+    assert!(can_link(&team));
+    let project = team["projects"]["gearbox"].clone();
+    assert_eq!(
+        repo_link_state("gearbox", &project, &team).map(|l| (l.repo, l.branch, l.host_name, l.url)),
+        Some(("research/gearbox".into(), "main".into(), "CAD Git".into(), Some("http://localhost:3300/research/gearbox".into())))
+    );
+    team["git_status"]["gearbox"]["url"] = json!("javascript:alert(1)");
+    assert_eq!(repo_link_state("gearbox", &project, &team).and_then(|l| l.url), None);
+    assert_eq!(repo_link_state("jigs", &team["projects"]["jigs"], &team), None);
+    assert_eq!(linked_projects(&team), vec!["gearbox".to_string()]);
+    // Reservations: seven days and off unless the team says otherwise.
+    assert_eq!(reservations(&json!({})), Reservations { days: 7, on_open: false });
+    assert_eq!(reservations(&json!({"reservation_days":0,"reserve_on_open":true})), Reservations { days: 0, on_open: true });
+    // Tokens.
+    assert_eq!(token_state(&git_hosts()[0]), TokenState::Service);
+    assert_eq!(token_state(&json!({"token":true,"login":"alice"})), TokenState::Kept { login: "alice".into() });
+    assert_eq!(token_state(&json!({"token":false,"service":false})), TokenState::Nobody);
+    assert_eq!(input_kind("reservation_days"), "number");
+    assert_eq!(input_kind("org"), "text");
+}

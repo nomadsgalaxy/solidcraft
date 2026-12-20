@@ -219,6 +219,17 @@ impl App {
                 set_field(&mut data, "effective_members", members)?;
             }
         }
+        if shown.area == "admin/git" {
+            let preview = if shown.path.is_empty() {
+                Value::Null
+            } else {
+                request("GET", &format!("/admin/git/import?host={}", segment(&shown.path)), None, None).await?
+            };
+            data = serde_json::json!({"hosts": data, "preview": preview});
+        }
+        if matches!(shown.area.as_str(), "team" | "settings" | "tokens") {
+            self.git_details(&shown, &mut data).await?;
+        }
         if shown.area == "admin/user" || shown.area == "admin/users" {
             let teams = request("GET", "/teams", None, None).await?;
             let catalog = request("GET", "/abilities", None, None).await?;
@@ -248,6 +259,33 @@ impl App {
             let _ = share.focus();
         }
         Ok(())
+    }
+    /// The Git hosts, and on a team's page its repositories and each linked project's status.
+    /// A server without Git hosts, or one that refuses, leaves the page as it was.
+    async fn git_details(&self, shown: &Page, data: &mut Value) -> Result<(), String> {
+        let Ok(hosts) = request("GET", "/git/hosts", None, None).await else { return Ok(()) };
+        if !data.is_object() || super::rows(&hosts).is_empty() {
+            return Ok(());
+        }
+        set_field(data, "git_hosts", hosts)?;
+        if shown.area != "team" {
+            return Ok(());
+        }
+        let team = segment(&shown.team);
+        let host = super::text(&data["git"], "host").to_string();
+        if !host.is_empty()
+            && let Ok(repos) = request("GET", &format!("/git/hosts/{}/repos?team={team}", segment(&host)), None, None).await
+        {
+            set_field(data, "git_repos", repos)?;
+        }
+        let linked = super::git::linked_projects(data);
+        let mut status = serde_json::Map::new();
+        for id in linked {
+            if let Ok(s) = request("GET", &format!("/git/status/{}", path_url(&format!("teams/{}/{id}", shown.team))), None, None).await {
+                status.insert(id, s);
+            }
+        }
+        set_field(data, "git_status", Value::Object(status))
     }
     fn send_pin(&self, point: Value) {
         if let Some(frame) = self
@@ -763,14 +801,7 @@ impl App {
                 if input.type_() == "checkbox" {
                     (input.checked().to_string(), "bool".into())
                 } else {
-                    (
-                        input.value(),
-                        if matches!(name.as_str(), "expires" | "trash_days" | "versions.keep" | "versions.days" | "versions.compare_seconds") {
-                            "number".into()
-                        } else {
-                            "text".into()
-                        },
-                    )
+                    (input.value(), super::input_kind(&name).into())
                 }
             } else if let Some(select) = el.dyn_ref::<HtmlSelectElement>() {
                 (select.value(), "text".into())
@@ -782,6 +813,9 @@ impl App {
             fields.push((name, value, kind));
         }
         let value = |key: &str| fields.iter().find(|(n, _, _)| n == key).map(|(_, v, _)| v.clone()).unwrap_or_default();
+        if let Some(host) = form.get_attribute("data-git-import") {
+            return self.git_import(form, &host).await;
+        }
         let method = form.get_attribute("data-method").unwrap_or_default();
         let mut endpoint = form.get_attribute("data-endpoint").unwrap_or_default();
         if (self.page().area.starts_with("public") || (method == "POST" && endpoint.ends_with("/links")))
@@ -924,6 +958,28 @@ impl App {
         }
         self.reload_after(&endpoint).await?;
         self.show_result(&response, solidcraft_ui_egui::tr!("teams.saved"));
+        Ok(())
+    }
+    /// Sends what was ticked in the import preview, then shows each result above the new preview.
+    async fn git_import(&self, form: &HtmlFormElement, host: &str) -> Result<(), String> {
+        let ticked = |selector: &str, attribute: &str| -> Result<Vec<(String, String)>, String> {
+            let list = form.query_selector_all(selector).map_err(js_error)?;
+            Ok((0..list.length())
+                .filter_map(|i| list.item(i).and_then(|n| n.dyn_into::<HtmlInputElement>().ok()))
+                .filter(|input| input.checked() && !input.disabled())
+                .map(|input| (input.get_attribute("data-org").unwrap_or_default(), input.get_attribute(attribute).unwrap_or_default()))
+                .collect())
+        };
+        let orgs = ticked("input[data-pick-org]", "data-pick-org")?.into_iter().map(|(_, org)| org).collect::<Vec<_>>();
+        let repos = ticked("input[data-pick-repo]", "data-pick-repo")?;
+        let people = ticked("input[data-pick-people]", "data-pick-people")?.into_iter().map(|(_, org)| org).collect::<Vec<_>>();
+        let body = super::git::import_picks(host, &orgs, &repos, &people)?;
+        let reply = request("POST", "/admin/git/import", Some(&body), None).await?;
+        self.load().await?;
+        if let Some(el) = document().and_then(|d| d.get_element_by_id("git-import-results")) {
+            el.set_inner_html(&super::git::import_results(&reply));
+        }
+        self.message(solidcraft_ui_egui::tr!("teams.done"), false);
         Ok(())
     }
     async fn reload_after(&self, endpoint: &str) -> Result<(), String> {
