@@ -252,6 +252,12 @@ the network, don't retry it with the same token. Sign in again instead.
 The `client_id` on a refresh must be the app that signed in. A device also ends 30 days after its
 last refresh, or 90 days after sign-in, whichever comes first.
 
+On a server that signs people in itself (`--auth oidc`), a refresh also checks the person's groups
+with the server's sign-in provider, so it can take a moment longer; give it at least 20 seconds
+before you call it lost. A failed check never fails the refresh: the person's access stays as it
+was last confirmed. What your app's token can reach follows any change in those groups from the
+next call on.
+
 Keep the refresh token where the operating system keeps secrets (a keychain or credential store),
 not in a plain settings file. In Python, `client.refresh()` does this step for you.
 

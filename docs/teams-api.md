@@ -133,8 +133,9 @@ Every error is JSON:
 
 ## The Origin rule
 
-A browser sends the proxy's cookie by itself, so every request that isn't `GET` or `HEAD` and is
-identified by the proxy (not a bearer token) must carry an `Origin` matching the request's `Host`
+A browser sends the proxy's cookie (or, with `--auth oidc`, serve's own session cookie) by itself,
+so every request that isn't `GET` or `HEAD` and is identified by a browser sign-in (not a bearer
+token) must carry an `Origin` matching the request's `Host`
 (or one in `--allow-origin`), or `Sec-Fetch-Site: same-origin`. A missing or foreign one is 403
 `origin`. Calls with `Authorization: Bearer` aren't sent by a browser on its own, so they don't need
 it. This applies to `/api/v1/*` and `/mcp`.
@@ -220,10 +221,10 @@ Team and project ids follow the user-id rules: lower case, one folder name, no `
 
 | Call | Does | Who |
 |---|---|---|
-| `GET /admin/users?state=&role=&q=` | `{users: [{id, name, emails, roles, state, home, last_seen, created, created_by}], version}` | admin, user-manager |
+| `GET /admin/users?state=&role=&q=` | `{users: [{id, name, emails, roles, state, home, last_seen, created, created_by, logins, groups, groups_checked, groups_unconfirmed_since}], version}`. `logins` are the provider sign-ins linked to the user (`[{issuer, sub}]`, `--auth oidc`); `groups` are their last confirmed sign-in groups, `groups_checked` when those were last confirmed (seconds since 1970, 0 for never), and `groups_unconfirmed_since` when a check with the provider first failed since then (`null` while they're confirmed) | admin, user-manager |
 | `POST /admin/users` `{id, name?, emails, roles?, teams?: {team: role}}` | pre-provision; their first sign-in with any email lands them active | same |
 | `GET /admin/users/{id}` | one user, plus `tokens` (count) and `sessions` (count) | same |
-| `PATCH /admin/users/{id}` `{name?, emails?, roles?}` | edit. An email another user has is 409. Only an admin changes `admin`. | same |
+| `PATCH /admin/users/{id}` `{name?, emails?, roles?, logins?}` | edit. An email another user has is 409. Only an admin changes `admin`. `logins` (`[{issuer, sub}]`, at most 16) replaces the provider sign-ins linked to the user: only an admin may send it (403 otherwise), and a sign-in linked to another user is 409. The audit line (`user.update`) shows the list before and after. | same |
 | `POST /admin/users/{id}:approve` `{new_id?, roles?, teams?}` | pending → active (optionally under a new id) | same |
 | `POST /admin/users/{id}:reject` | pending → deleted | same |
 | `POST /admin/users/{id}:disable` | offboard: state `disabled`, every token deleted, every MCP session ended, every share they made revoked. Answers `{"pats_revoked", "sessions_ended", "shares_revoked"}`. | same |
@@ -243,7 +244,7 @@ take their own `admin` role (409); a user-manager can't give or take `admin` or 
 |---|---|---|
 | `GET /admin/settings` / `PATCH /admin/settings` | `{signup: {auto_accept_domains, mode: approve\|closed}, default_others, trash_days, versions: {keep, days, compare_seconds}, version}`. A partial `versions` changes only what it names; see docs/server-edition.md, "Versions, retention and compare" | admin (GET: user-manager too) |
 | `POST /admin/admins` `{person}` | make a person (an id or an email) an admin: what `solidcraft-cli serve admin grant` sends. An email no one has yet becomes a new account; someone waiting for approval is let in. | the server's own token only |
-| `POST /first-admin` `{code}` | while no one is an admin, the person signed in becomes the first with the one-time code `serve` printed at start, even while they wait for approval. Works once. A wrong code is 403; a request with an `Authorization` header is 400. | anyone signed in at the proxy |
+| `POST /first-admin` `{code}` | while no one is an admin, the person signed in becomes the first with the one-time code `serve` printed at start, even while they wait for approval. Works once. A wrong code is 403; a request with an `Authorization` header is 400. | anyone signed in in a browser (at the proxy, or with `--auth oidc`) |
 | `GET /admin/grants` / `PUT /admin/grants` | GET: `{grants: [{path, who: [subject, ...], can}], version}`. PUT: `{grants: [...]}`. Subjects are user ids, `group:<name>` or `*`, as in `access.toml` | admin |
 | `GET /admin/audit?actor=&target=&action=&since=` | audit lines, newest last | admin, auditor |
 | `GET /admin/audit/verify` | `{"ok": true, "lines": n}` or `{"ok": false, "broken_at": seq}` | admin, auditor |
@@ -261,7 +262,13 @@ The first request from an unknown email:
 - otherwise with `mode = "approve"`: a pending user, and 403 `pending` until approved;
 - with `mode = "closed"`: 403 `closed`, and no record.
 
-A disabled user's next request is 403 `disabled`, even with a valid proxy cookie; their tokens are
+With `--auth oidc` a person is the user their provider sign-in (issuer and subject) is linked to.
+A sign-in that isn't linked is linked once by a verified email, or becomes a new user by the rules
+above, and anything unclear waits for an admin (403 `link_needed` or `email_unverified`; see
+docs/server-edition.md, "Built-in sign-in"). Audit lines: `user.link` when serve links a sign-in by
+itself, `user.link_refused` when it won't.
+
+A disabled user's next request is 403 `disabled`, even with a valid proxy or session cookie; their tokens are
 already gone (401), and their MCP sessions answer 404.
 
 Rules that keep a user-manager from reaching files or admins:
@@ -276,10 +283,10 @@ Rules that keep a user-manager from reaching files or admins:
 ### Personal access tokens
 
 `POST /api/v1/tokens` takes `{"name", "admin_tools": false}`. A token resolves its user's roles live
-on every request. A personal access token or a desktop device gets its person's sign-in groups from
-their last browser sign-in, for 7 days after it, and none after that until they sign in in a
-browser again; without Teams (`--no-teams`) a personal access token keeps the groups its person had
-when they made it. A token made without `admin_tools` is refused (403) on every call that changes or reads
+on every request. A personal access token or a desktop device uses its person's last confirmed
+sign-in groups, with no time limit: they're confirmed at each browser sign-in and, with `--auth
+oidc`, at each device refresh (see "Groups at every connect" under Desktop sign-in). Without Teams
+(`--no-teams`) a token has no sign-in groups. A token made without `admin_tools` is refused (403) on every call that changes or reads
 access, over REST and MCP alike: `/admin/*`, team create, update and delete, members, project
 members, share approval and denial, and owner transfer.
 
@@ -371,8 +378,7 @@ anything not listed is denied, and a deny wins over any allow.
   working on the next request. The maker must reach the item at the share's level (`view` for
   view, `read` for read and download, and `read` for a write share, the most an approver has). Restoring their role restores what hasn't expired or been revoked. (This answers the
   phase-1 review's "shares outlive a removed member".) A maker whose role comes from a sign-in
-  group is judged with the groups of their last browser sign-in, for 7 days after it, the same as
-  their tokens.
+  group is judged with their last confirmed groups, the same as their tokens.
 
 ## Comments
 
@@ -616,10 +622,9 @@ ability the person has to the kinds of source it comes from (`{"files.write": ["
 - **A user-manager reaching files through a new account:** a user-manager adds someone to a team
   (`PUT /teams/{team}/members/{user}`, `teams` on create or approve) only with `members.manage` in
   that team. They still remove members, and still create, approve and disable users.
-- **Stale sign-in groups on personal tokens:** a token's group-linked roles use the groups of the
-  person's last browser sign-in only for 7 days after it. After that the token gets no group-linked
-  roles (stored roles still apply) until they sign in with a browser again. `GET /me` gains
-  `groups_as_of` (seconds since 1970, or `null`).
+- **Stale sign-in groups on personal tokens:** groups are checked again at every connect instead of
+  expiring after 7 days (see "Groups at every connect" under Desktop sign-in). `GET /me` gives
+  `groups_as_of`: when the groups were last confirmed (seconds since 1970, or `null`).
 
 ## MCP tools (phase 2)
 
@@ -794,6 +799,17 @@ Both answer 200 with `Cache-Control: no-store`:
   doesn't retry it: it signs in again.
 - A device ends 30 days after its last refresh, or 90 days after sign-in, whichever comes first.
 
+#### Groups at every connect
+
+With `--auth oidc`, every refresh (the desktop app's and an outside app's) also asks the provider
+for the person's groups, with the refresh token serve kept from their last browser sign-in, and
+takes them from the fresh ID token. The answer to the refresh doesn't depend on it: when the
+provider can't be reached, refuses, or serve has no refresh token for the person, the device still
+gets its new tokens, the person keeps the groups last confirmed, the audit log gets a
+`groups.unconfirmed` line (once, when it starts), and `GET /admin/users` shows
+`groups_unconfirmed_since`. The next check that works clears it. With `--auth proxy` there's no
+provider to ask: the groups of the person's last browser sign-in stand until the next one.
+
 Errors are RFC 6749's shape, `{"error": "...", "error_description": "..."}`, after the same 250 ms
 wait as a refused token:
 
@@ -844,7 +860,8 @@ The app's calls carry no cookie, so the proxy must let these through without sig
   route that a browser uses: on a skipped route oauth2-proxy passes on whatever
   `X-Forwarded-Email` the client sent, and the proxy still adds its secret, so serve would believe
   it.
-- **`--auth oidc`** (when serve signs people in itself): the same routes skip sign-in, the same way.
+- **`--auth oidc`** (when serve signs people in itself): there's no proxy to configure. serve sends a
+  browser without a session to `/auth/login` itself, and the app's calls need no sign-in.
 
 ## The library: `GET /api/v1/library`
 

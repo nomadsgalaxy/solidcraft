@@ -156,13 +156,16 @@ signing in. It's off by default. Presence and reservations aren't part of it: ev
   PDM's calls exist (they answer 404), nothing PDM-shaped is written to `--state`, and the browser
   app shows no Teams pages.
 - **On** (`--pdm on`, or `SOLIDCRAFT_PDM=on` in the environment, which is how the Docker and other
-  install scripts should set it): several people sign in (`--auth proxy` is implied) and Teams is
-  on. It still needs the sign-in options below (`--state`, `--proxy-secret-file` and so on),
-  because people have to sign in somewhere. `--no-teams` keeps the people and the access file
-  without Teams, the way servers ran before Teams.
+  install scripts should set it): several people sign in and Teams is on. People sign in either
+  through serve's own OpenID Connect sign-in (`--auth oidc`, the default front door) or at a
+  sign-in proxy in front (`--auth proxy`). Without `--auth`, serve uses `oidc` when an
+  `--oidc-issuer` is given and `proxy` otherwise, so a server that ran behind a proxy before keeps
+  doing so. It still needs the sign-in options below, because people have to sign in somewhere.
+  `--no-teams` keeps the people and the access file without Teams, the way servers ran before
+  Teams; it works with `--auth proxy` only.
 
-Asking for a PDM piece while the switch is off (`--auth proxy`, `--teams`, `--access` and the other
-sign-in options) is an error rather than a server that quietly runs without it, and so is `--pdm
+Asking for a PDM piece while the switch is off (`--auth oidc`, `--auth proxy`, `--teams`,
+`--access` and the other sign-in options) is an error rather than a server that quietly runs without it, and so is `--pdm
 on` with `--auth token`. A build without the `teams` cargo feature can't turn the PDM on.
 
 `GET /api/v1/capabilities` (no sign-in) and `GET /api/v1/info` say which server it is as `mode`:
@@ -174,12 +177,79 @@ lists, for each call, the modes it exists in.
 to start with `--auth proxy`, so nobody gets the simple server by surprise; with it, nothing else
 changes and your `--state` is used as before.
 
-## Several people (`--auth proxy`)
+## Several people
 
 Off by default: `--auth token` (one token, everyone is the same person) stays the default and
-needs none of this. With the PDM on (`--pdm on`), people sign in at a reverse proxy in front of `serve`, the
-way open question 2 below leaves SSO and OIDC to the proxy, and `serve` decides what each person
-may reach.
+needs none of this. With the PDM on (`--pdm on`), people sign in and `serve` decides what each
+person may reach. There are two front doors:
+
+- **`--auth oidc`**, the default: `serve` signs people in itself through an OpenID Connect provider
+  (Keycloak, Authentik, Gitea, Google Workspace, Microsoft Entra ID and the like). Nothing else
+  sits between the TLS proxy and `serve`.
+- **`--auth proxy`**: a sign-in proxy in front (oauth2-proxy and the like) signs people in and
+  names them in a header. It's the hardened option for sites that already run one, or that need
+  something the provider can't do alone.
+
+### Built-in sign-in (`--auth oidc`)
+
+```sh
+solidcraft-cli serve --pdm on --auth oidc --dir /srv/designs --web /srv/solidcraft-web \
+  --state /var/lib/solidcraft --public-origin https://cad.example.com \
+  --oidc-issuer https://id.example.com/realms/cad --oidc-client-id solidcraft \
+  --oidc-client-secret-file /etc/solidcraft/oidc-secret --oidc-scope openid --oidc-scope email \
+  --oidc-scope profile --oidc-scope groups --oidc-scope offline_access
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--oidc-issuer URL` | required | The provider's issuer. serve reads its `/.well-known/openid-configuration` and keys when someone first signs in, and again every hour. |
+| `--oidc-client-id ID` | required | The client registered for this server at the provider. |
+| `--oidc-client-secret-file FILE` | none | The client's secret, first line of the file. Leave it out for a public client: the sign-in uses PKCE either way. |
+| `--public-origin URL` | required | The address people use. The provider sends them back to `<URL>/auth/callback`, which is the redirect URI to register; serve never builds it from a request's `Host`. |
+| `--oidc-scope SCOPE` | `openid`, `email`, `profile` | The scopes asked for, given once each. Add `offline_access` (or what your provider calls it) so serve gets a refresh token for checking groups, and the scope that puts groups in the ID token if your provider needs one. |
+| `--oidc-groups-claim NAME` | `groups` | The ID token claim that lists the person's groups (a list, or one comma-separated string). |
+| `--trusted-proxy IP` | `127.0.0.1`, `::1` | The TLS proxy's address, whose `X-Forwarded-For` is believed for rate limits. |
+
+How it works:
+
+- **Signing in.** A page without a session sends the browser to `/auth/login`, which sends it on
+  to the provider with the authorization code flow, PKCE, a nonce, and a state tied to the browser
+  by a short-lived cookie. At `/auth/callback` serve exchanges the code, checks the ID token's
+  signature against the provider's keys, its issuer, audience, expiry and nonce, and starts a
+  session. The session cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` when the public origin
+  is `https://`. Sessions last 12 hours and are kept in `--state DIR/oidc-sessions.json` as
+  digests, readable by serve's account only. serve never follows a redirect from the provider and
+  reads at most 1 MiB of any answer.
+- **Who someone is** is the provider's issuer and subject (`sub`), not their email: emails change
+  and can be handed to someone else. Each Teams user keeps the sign-ins linked to them (`logins`).
+  A sign-in linked to a user is that user, whatever email it names later.
+- **Linking sign-ins.** A sign-in that isn't linked yet is matched once, by email:
+  - when the provider says the email is verified (`email_verified` is `true`) and exactly one
+    active user has it, and that user has no sign-in at this provider yet, serve links it and
+    writes a `user.link` line to the audit log;
+  - when no one has the email and the provider says it's verified, it's a new person, made by the
+    sign-up rules (auto-accept domains, approval, or closed) and already linked;
+  - anything else waits for an admin: several users or a disabled one with the email, a user who
+    already has another sign-in at this provider, or an email the provider doesn't vouch for. The
+    person sees 403 `link_needed` (or `email_unverified` when no one has the email), and the audit
+    log gets a `user.link_refused` line. An admin links the sign-in with
+    `PATCH /api/v1/admin/users/{id}` and `{"logins": [{"issuer": "...", "sub": "..."}]}` (the list
+    replaces the old one), taking the issuer and subject from that audit line. Only an admin may
+    change `logins`.
+
+  A provider that never sends `email_verified` (Microsoft Entra ID is one) can't link or sign up
+  anyone by email: an admin links each person once, or the provider is set up to send the claim.
+- **Signing out** is a form post from serve's own page (`/auth/logout`, which `/oauth2/sign_out`
+  also shows), so a link on another site can't sign anyone out. It ends the session on this
+  server; the person stays signed in at the provider.
+- **Waiting for approval.** Someone whose sign-up waits for approval still gets a session: their
+  pages say they're waiting, and the first admin claims the role signed in (below).
+- **Changes from a browser** need this server's own origin, as behind a proxy ("The Origin rule" in
+  docs/teams-api.md). A request with an `Authorization` header never reads the session cookie.
+
+### Behind a sign-in proxy (`--auth proxy`)
+
+People sign in at a reverse proxy in front of `serve`, which names them in a header.
 
 - **Who someone is** comes from the proxy, in `--user-header` (default `X-Forwarded-Email`), and
   their groups in `--groups-header` (default `X-Forwarded-Groups`, comma-separated: an OIDC
@@ -192,6 +262,28 @@ may reach.
   `--listen 127.0.0.1:8787`) or on an address only the proxy can reach, and keep the proxy secret
   readable only by the proxy and `serve`. Anyone who can talk to `serve` directly and knows the
   secret can be whoever they like.
+
+An oauth2-proxy in front, for an OIDC provider (Gitea here), with a TLS proxy such as Caddy before
+it:
+
+```sh
+oauth2-proxy --http-address 127.0.0.1:4180 --upstream http://127.0.0.1:8787 \
+  --provider oidc --oidc-issuer-url https://git.example.com --client-id … --client-secret-file … \
+  --scope "openid profile email groups" --code-challenge-method S256 --oidc-groups-claim groups \
+  --email-domain '*' --cookie-secret-file … --cookie-secure --redirect-url https://cad.example.com/oauth2/callback \
+  --pass-user-headers --skip-auth-route '^/mcp' --skip-auth-route '^/api/v1/health$' \
+  --alpha-config … # or a static header: X-Serve-Proxy-Secret
+solidcraft-cli serve --pdm on --dir /srv/designs --web /srv/solidcraft-web --access /etc/solidcraft/access.toml \
+  --state /var/lib/solidcraft --proxy-secret-file /etc/solidcraft/proxy-secret --public-origin https://cad.example.com
+```
+
+The proxy must overwrite any `X-Forwarded-Email`, `X-Forwarded-Groups` and `X-Serve-Proxy-Secret`
+a client sends. Grants are read at start, so restart `serve` after changing them.
+
+### What people reach, tokens and the audit log
+
+These apply to both front doors.
+
 - **What they reach** comes from the access file (`--access FILE`, TOML, outside the data
   folder). Each person writes their own `users/<id>/`, made at their first sign-in. Grants give
   folders to `*`, to a person, or to a `group:NAME` (a `[groups]` list, or a provider group such as
@@ -235,10 +327,18 @@ may reach.
   even after a design from it is opened.
 - **Agents** can't follow a browser sign-in, so `/mcp` takes only a token. A signed-in person makes
   personal access tokens in the app (Files on this server > Tokens for agents), each lasting 90
-  days. A personal access token or a desktop device gets its person's sign-in groups from their
-  last browser sign-in, for 7 days after it, and none after that until they sign in in a browser
-  again; without Teams (`--no-teams`) a personal access token keeps the groups its person had when
-  they made it. A token can't make or revoke another.
+  days. A token can't make or revoke another.
+- **Sign-in groups are checked again at every connect, not on a timer.** A browser sign-in brings
+  the person's groups (the provider's ID token with `--auth oidc`, the proxy's groups header with
+  `--auth proxy`). With `--auth oidc`, each time a desktop app or an outside app refreshes its
+  token, serve asks the provider again with the refresh token it kept from the person's last
+  browser sign-in, and takes the groups from the fresh ID token. When the provider can't be
+  reached or refuses, the person keeps the last groups it confirmed: the audit log gets a
+  `groups.unconfirmed` line, and `GET /api/v1/admin/users` shows admins `groups_unconfirmed_since`
+  until the next confirmation. With `--auth proxy` there's no provider to ask, so the groups of the
+  last browser sign-in stand until the next one. A personal access token always uses the last
+  confirmed groups. Without Teams (`--no-teams`) there's nowhere to keep them, so a token gets no
+  sign-in groups: give an agent's folders to its person by name.
   Tokens and MCP sessions belong to the person, not the email: one made signed in with one alias
   is listed, revoked and used the same from the others.
   Only digests are kept, in `--state DIR` (outside the data folder). A session answers only the
@@ -249,22 +349,38 @@ may reach.
   line in `--state DIR/audit.log`: `time`, `user` (the id), `email` (the one they signed in with,
   `null` for a token), `source`, `method`, `path` and `status`. MCP saves aren't in it yet.
 
-An oauth2-proxy in front, for an OIDC provider (Gitea here), with a TLS proxy such as Caddy before
-it:
+## Moving from oauth2-proxy to built-in OIDC
 
-```sh
-oauth2-proxy --http-address 127.0.0.1:4180 --upstream http://127.0.0.1:8787 \
-  --provider oidc --oidc-issuer-url https://git.example.com --client-id … --client-secret-file … \
-  --scope "openid profile email groups" --code-challenge-method S256 --oidc-groups-claim groups \
-  --email-domain '*' --cookie-secret-file … --cookie-secure --redirect-url https://cad.example.com/oauth2/callback \
-  --pass-user-headers --skip-auth-route '^/mcp' --skip-auth-route '^/api/v1/health$' \
-  --alpha-config … # or a static header: X-Serve-Proxy-Secret
-solidcraft-cli serve --pdm on --dir /srv/designs --web /srv/solidcraft-web --access /etc/solidcraft/access.toml \
-  --state /var/lib/solidcraft --proxy-secret-file /etc/solidcraft/proxy-secret --public-origin https://cad.example.com
-```
+A live server behind oauth2-proxy can move to `--auth oidc` without losing anyone's account,
+files, tokens or devices. People keep their Teams accounts: each is linked to their provider
+sign-in the first time they sign in.
 
-The proxy must overwrite any `X-Forwarded-Email`, `X-Forwarded-Groups` and `X-Serve-Proxy-Secret`
-a client sends. Grants are read at start, so restart `serve` after changing them.
+1. **Register serve at the provider.** Make a new client (or change oauth2-proxy's) with the
+   redirect URI `<public origin>/auth/callback`, such as `https://cad.example.com/auth/callback`,
+   the authorization code flow, and refresh tokens allowed. Ask for the scopes your users' groups
+   need, and `offline_access` or your provider's equivalent.
+2. **Check the email claim.** serve links an existing account by email only when the ID token says
+   `email_verified: true`. Check that your provider sends it; if it doesn't, plan to link people
+   yourself (step 5).
+3. **Change serve's command line.** Replace `--auth proxy`, `--proxy-secret-file`,
+   `--user-header` and `--groups-header` with `--auth oidc`, `--oidc-issuer`, `--oidc-client-id`,
+   `--oidc-client-secret-file` and the `--oidc-scope` and `--oidc-groups-claim` your provider
+   needs. Keep `--state`, `--public-origin`, `--access` and `--trusted-proxy`. `--no-teams` can't
+   move: the built-in sign-in keeps people in Teams.
+4. **Restart serve.** Everyone signs in again once, through the new sign-in. Personal access tokens
+   and desktop devices keep working. Until a device's person has signed in again, serve has no
+   provider refresh token to check their groups with, so each refresh keeps the groups they had
+   and notes them as unconfirmed; their first sign-in fixes that.
+5. **Link anyone left over.** Someone whose sign-in can't be linked by itself sees "ask an admin
+   to link it". Find their `user.link_refused` line in the audit log (Teams > Audit, or
+   `GET /api/v1/admin/audit?action=user.link_refused`), check it's really them, and add the issuer
+   and subject to their account with `PATCH /api/v1/admin/users/{id}` `{"logins": [...]}`.
+6. **Remove oauth2-proxy.** Point the TLS proxy straight at serve (in Caddy,
+   `reverse_proxy 127.0.0.1:8787` for the whole site), drop the routes that skipped sign-in, and
+   stop oauth2-proxy. Delete the proxy secret file, since nothing should send it any more.
+
+To go back, start serve with `--auth proxy` and its old options again: the links stay in the
+directory and do no harm there.
 
 ## HTTP API
 
@@ -518,7 +634,7 @@ is exposed, other web pages open in a token holder's browser, and the contents o
 | Reading or writing outside the folder | Every path is judged as text: no `..`, `.`, empty, hidden (`.x`) or backslash segments, no NUL or `:`, a design file's extension. Then it is resolved (links followed) and must still lie in the folder (`vfs::PathScope`, the same check `--allow-path` uses), and a save never writes through a link at the final name (it renames a new file over it). MCP tools go through the same scope. Tests cover `..`, encoded `..`, absolute paths, hidden files, `.git`, and links inside the folder that lead out. |
 | The rest of a repository | Hidden entries (`.git`, `.env`) are never listed, read or written; files without a design extension (source, keys, notes) are never served. |
 | A malicious design file | It is opened by the same engine as on the desktop, in a session that can reach only the folder and no network host. A failure in one MCP session's thread ends that session, not the server. |
-| A web page in the user's browser calling the server (CSRF, DNS rebinding) | No cookies, so the browser never adds the token on its own. Requests with an `Origin` header must come from the server's own origin (its `Host`) or an `--allow-origin`, as the MCP transport requires. |
+| A web page in the user's browser calling the server (CSRF, DNS rebinding) | With one token there are no cookies, so the browser never adds the token on its own. With `--auth oidc` the session cookie is `HttpOnly` and `SameSite=Lax`, and every change a browser sends (and signing out) must come from the server's own origin. Requests with an `Origin` header must come from the server's own origin (its `Host`) or an `--allow-origin`, as the MCP transport requires. |
 | Memory or disk exhaustion | Request heads at most 16 KiB and 64 headers; MCP bodies at most the stdio line limit; uploads at most `--max-upload`; no chunked request bodies (`411`), which also rules out request smuggling through a proxy; at most 64 connections and `--max-sessions` sessions; 30 s for each read. The disk is the operator's to size. |
 | Running programs | No shell, no subprocesses: `serve` runs nothing but its own engine. Plugins are off unless `--allow-plugins`. |
 | Designs leaving the server | They go only to the client that asked, in the reply to its request. The server makes no outgoing connections: no telemetry, no update check, no crash upload. |
@@ -580,6 +696,16 @@ and a design saved with it is listed and reads back.
   answers 400 and apps can't sign in. Device sign-in no longer gives a `verification_uri_complete`,
   and its page takes the code in a form post rather than in the address.
 
+- **Sign-in groups no longer expire after 7 days.** A personal access token or a device used to
+  lose its person's sign-in groups 7 days after their last browser sign-in. Now groups are
+  checked again at every connect (see "Sign-in groups are checked again at every connect"), and
+  between checks the last confirmed groups stand. Without Teams (`--no-teams`), a personal access
+  token no longer carries the groups its person had when they made it: give its folders to the
+  person by name.
+- **The built-in sign-in (`--auth oidc`)** is new and is the default front door for new servers.
+  A server behind a proxy keeps `--auth proxy` (it's what `--pdm on` means without `--oidc-issuer`)
+  and can move when it suits (see "Moving from oauth2-proxy to built-in OIDC").
+
 - **Server roles come only from the person's own account.** A sign-in group no longer makes its
   members admin, auditor or user-manager. Before you upgrade, open Teams > Settings, note each
   group's role under "Sign-in group roles", and give that role to each person who should keep it
@@ -590,8 +716,8 @@ and a design saved with it is listed and reads back.
 
 1. **Several users.** One token means one shared identity. Do we want users (each with their own
    token, and a name on each save) in a first release, or is one token per server enough for now?
-2. **Auth beyond one token.** Leave SSO and OIDC to the reverse proxy (`tailscale serve` already
-   knows who is on the tailnet; oauth2-proxy, Authelia), or build some of it into `serve`?
+2. **Auth beyond one token.** Answered: `serve` signs people in through OpenID Connect itself
+   (`--auth oidc`), and a sign-in proxy in front (`--auth proxy`) stays as the hardened option.
 3. **Read-only tokens.** A second, read-only token (browse and open only, MCP sessions that can't
    save) would cover viewers. Worth it in the first cut?
 4. **Git.** Saves are plain files, so git sees them. Should the server ever commit, or show what
