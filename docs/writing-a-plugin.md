@@ -200,11 +200,13 @@ curl https://cad.example.org/oauth/device_authorization \
 ```json
 {"device_code": "a81f...", "user_code": "BCDF-GHJK",
  "verification_uri": "https://cad.example.org/oauth/device",
- "verification_uri_complete": "https://cad.example.org/oauth/device?user_code=BCDF-GHJK",
  "expires_in": 600, "interval": 5}
 ```
 
-Show the person `verification_uri` and `user_code`. They open the page, type the code and approve
+Check that `verification_uri` is on the server you're signing in to, and refuse it if it isn't:
+someone in the way could otherwise send the person to a look-alike page. Then show the person
+`verification_uri` and `user_code`. The code is never part of an address (where history, logs and
+`Referer` would keep it); the person types it on the page. They open the page, type the code and approve
 your app on the same page the PKCE flow uses. Meanwhile, poll the token endpoint every `interval`
 seconds:
 

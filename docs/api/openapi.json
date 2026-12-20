@@ -6642,25 +6642,38 @@
     "/oauth/device": {
       "get": {
         "operationId": "oauth.device",
-        "summary": "The page where the person types the code (in the browser, signed in).",
+        "summary": "The page where the person types the code (in the browser, signed in). The code is never part of the address.",
         "tags": [
           "OAuth"
         ],
         "security": [],
-        "parameters": [
-          {
-            "name": "user_code",
-            "in": "query",
-            "required": false,
-            "description": "The code, already filled in.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "responses": {
           "200": {
-            "description": "The code page, or the consent page for a code that is right. Its form posts to `/oauth/authorize`.",
+            "description": "The code page. Its form posts the code to `/oauth/device`.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-solidcraft-modes": [
+          "people",
+          "pdm"
+        ]
+      },
+      "post": {
+        "operationId": "oauth.device.code",
+        "summary": "The code the person typed (a form post from the code page, signed in).",
+        "tags": [
+          "OAuth"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The consent page for a code that is right (its form posts to `/oauth/authorize`), or the code page again when none was typed.",
             "content": {
               "text/html": {
                 "schema": {
@@ -6678,12 +6691,50 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Not posted from this server's own page.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many wrong codes; wait ten minutes.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "x-solidcraft-modes": [
           "people",
           "pdm"
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "user_code": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "user_code"
+                ]
+              }
+            }
+          }
+        }
       }
     }
   },
@@ -8206,9 +8257,6 @@
             "type": "string"
           },
           "verification_uri": {
-            "type": "string"
-          },
-          "verification_uri_complete": {
             "type": "string"
           },
           "expires_in": {

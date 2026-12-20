@@ -50,7 +50,7 @@ const DEFAULT_MAX_UPLOAD: u64 = 256 << 20;
 /// The largest JSON body of a token call.
 const MAX_SMALL_BODY: u64 = 4096;
 
-pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --pdm on --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] ...\n      (the PDM, off unless --pdm on or SOLIDCRAFT_PDM=on: several people sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
+pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n  solidcraft-cli serve --pdm on --dir FOLDER --access FILE --state DIR --proxy-secret-file FILE [--user-header X-Forwarded-Email]\n                      [--groups-header X-Forwarded-Groups] [--trusted-proxy IP]... [--user-sessions 2] [--public-origin URL] ...\n      (the PDM, off unless --pdm on or SOLIDCRAFT_PDM=on: several people sign in at a reverse proxy (oauth2-proxy), which names them in --user-header and proves itself\n       with the secret; --access grants folders, each person writes users/<them>/; agents use personal access tokens a\n       signed-in person makes; SOLIDCRAFT_SERVE_TOKEN, if set, is an admin token)\n";
 
 const OPTIONS: &[&str] = &[
     "--dir",
@@ -72,6 +72,7 @@ const OPTIONS: &[&str] = &[
     "--trusted-proxy",
     "--user-sessions",
     "--pdm",
+    "--public-origin",
 ];
 /// The PDM switch's environment variable: `on` or `off`, like `--pdm`.
 pub const PDM_ENV: &str = "SOLIDCRAFT_PDM";
@@ -107,6 +108,8 @@ struct Config {
     sessions: mcp::Sessions,
     session_config: mcp::SessionConfig,
     allow_origins: Vec<String>,
+    /// `--public-origin`: where people and apps reach this server, the base of every sign-in URL.
+    public_origin: Option<String>,
     max_upload: u64,
     /// The design `--dir` named, relative to the folder: the browser app opens it at start.
     open: Option<String>,
@@ -284,6 +287,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some(v) => solidcraft_engine::io::limits::parse_flag(v).map_err(|e| format!("serve: --max-upload: {e}"))?,
     };
     let allow_origins: Vec<String> = crate::flags(args, "--allow-origin").into_iter().map(|o| o.trim_end_matches('/').to_ascii_lowercase()).collect();
+    let public_origin = one("--public-origin")?.map(public_origin_of).transpose()?;
     let plugins = args.iter().any(|a| a == "--allow-plugins");
     if !plugins {
         // No plugins folder is read: none can load, from a design or a call.
@@ -336,6 +340,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         store,
         site,
         allow_origins,
+        public_origin,
         max_upload,
         host: host::Host::default(),
         server_id,
@@ -870,7 +875,7 @@ pub const OPENAPI: &str = include_str!("../../../../docs/api/openapi.json");
 /// `GET /api/v1/capabilities`, before sign-in: the API's version, how to sign in and what this
 /// server supports (docs/writing-a-plugin.md, "What a server supports").
 fn public_capabilities(config: &Config, head: &Head) -> serde_json::Value {
-    let auth = match (&config.people, issuer(head)) {
+    let auth = match (&config.people, issuer(config, head)) {
         (Some(_), Some(i)) => {
             #[cfg(feature = "teams")]
             let apps = config.teams.as_ref().map_or("any", |t| t.app_policy());
@@ -996,12 +1001,41 @@ fn capabilities(config: &Config) -> serde_json::Value {
     })
 }
 
-/// The origin a request came to: `https://` and its `Host`, or `http://` for this computer.
-fn issuer(head: &Head) -> Option<String> {
-    let host = head.header("host")?.trim().to_ascii_lowercase();
-    let ok = !host.is_empty() && host.len() <= 255 && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
-    ok.then(|| if loopback_host(&host) { format!("http://{host}") } else { format!("https://{host}") })
+/// `--public-origin`, checked: `https://HOST[:PORT]`, or `http://` for this computer only.
+fn public_origin_of(text: &str) -> Result<String, String> {
+    let wrong = || format!("serve: --public-origin {text}: give the address people use, such as https://cad.example.org");
+    let text = text.trim().trim_end_matches('/').to_ascii_lowercase();
+    let (scheme, host) = text.split_once("://").ok_or_else(wrong)?;
+    if !valid_host(host) || !(scheme == "https" || (scheme == "http" && loopback_host(host))) {
+        return Err(wrong());
+    }
+    Ok(text)
 }
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 255 && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+}
+
+/// The origin every sign-in URL is built on: `--public-origin`, or without it this computer's
+/// own address when that's what the request came to. Never a Host header from elsewhere: a client
+/// could name any server there and have the next one sent to it.
+fn issuer(config: &Config, head: &Head) -> Option<String> {
+    if let Some(o) = &config.public_origin {
+        return Some(o.clone());
+    }
+    let host = head.header("host")?.trim().to_ascii_lowercase();
+    (valid_host(&host) && loopback_host(&host)).then(|| format!("http://{host}"))
+}
+
+/// Whether a browser page came to the server's public origin (any, without one).
+fn at_public_origin(config: &Config, head: &Head) -> bool {
+    let Some(o) = &config.public_origin else { return true };
+    let host = head.header("host").map(|h| h.trim().to_ascii_lowercase());
+    o.split_once("://").is_some_and(|(_, h)| host.as_deref() == Some(h))
+}
+
+/// Why sign-in URLs can't be given.
+const NO_ORIGIN: &str = "this server doesn't know its public address; its operator starts it with --public-origin";
 
 /// Writes a device's audit line: in the Teams log with Teams, else serve's own.
 fn device_audit(config: &Config, people: &People, action: &str, user: &str, device: &str, via: &'static str) {
@@ -1061,15 +1095,15 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
                 Some(n) => n.to_string(),
                 None => app.to_string(),
             };
-            let Some(i) = issuer(head) else { return oauth::error(400, "invalid_request", "a bad Host header") };
-            match people.oauth.start_device(app, scopes, name) {
+            let Some(i) = issuer(config, head) else { return oauth::error(400, "invalid_request", NO_ORIGIN) };
+            match people.oauth.start_device(&client, app, scopes, name) {
+                // No `verification_uri_complete`: the code stays out of every address.
                 Ok((device_code, user_code)) => Response::json(
                     200,
                     &json!({
                         "device_code": device_code,
                         "user_code": user_code,
                         "verification_uri": format!("{i}/oauth/device"),
-                        "verification_uri_complete": format!("{i}/oauth/device?user_code={user_code}"),
                         "expires_in": 600,
                         "interval": 5,
                     }),
@@ -1078,7 +1112,12 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
                 Err(e) => oauth::error(e.status, if e.status == 429 { "slow_down" } else { "temporarily_unavailable" }, &e.message),
             }
         }
-        ("GET", "/oauth/device") => {
+        ("GET" | "POST", "/oauth/device" | "/oauth/authorize") if !at_public_origin(config, head) => {
+            let o = config.public_origin.as_deref().unwrap_or("");
+            oauth::refusal(&HttpError::new(400, format!("open this page at {o}")).with_code("origin"))
+        }
+        ("GET", "/oauth/device") => oauth::device_entry_page(200, ""),
+        ("POST", "/oauth/device") => {
             let who = match identify(config, head, peer, false) {
                 Ok((who, _)) if who.source == Source::Proxy => who,
                 Ok(_) => return oauth::refusal(&HttpError::new(403, "open this page in your browser, signed in to this server")),
@@ -1087,7 +1126,13 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
                     return oauth::refusal(&e);
                 }
             };
-            let typed = head.query.iter().find(|(k, _)| k == "user_code").map(|(_, v)| v.as_str());
+            // Typing a code is a browser's form post: it must come from this server's own page.
+            let same_site = head.header("sec-fetch-site") == Some("same-origin");
+            if !(same_site || (head.header("origin").is_some() && origin_allowed(config, head))) {
+                return oauth::refusal(&HttpError::new(403, "the code must come from this server's own page").with_code("origin"));
+            }
+            let form = head.read_body(stream, oauth::MAX_FORM).ok().and_then(|b| oauth::form(&b)).unwrap_or_default();
+            let typed = form.iter().find(|(k, _)| k == "user_code").map(|(_, v)| v.as_str());
             let Some(typed) = typed.filter(|t| !t.trim().is_empty()) else { return oauth::device_entry_page(200, "") };
             // Guessing codes costs the guesser: the same limit as refused token calls.
             let key = format!("device-code:{}", who.id);
@@ -1106,11 +1151,11 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
                 Err(e) => oauth::refusal(&e),
             }
         }
-        (_, "/oauth/device") => Response::error(&HttpError::new(405, "GET only")),
+        (_, "/oauth/device") => Response::error(&HttpError::new(405, "GET or POST only")),
         (_, "/oauth/device_authorization") => Response::error(&HttpError::new(405, "POST only")),
-        ("GET" | "HEAD", "/.well-known/oauth-authorization-server") => match issuer(head) {
+        ("GET" | "HEAD", "/.well-known/oauth-authorization-server") => match issuer(config, head) {
             Some(i) => Response::json(200, &oauth::metadata(&i)),
-            None => Response::error(&HttpError::new(400, "a bad Host header")),
+            None => Response::error(&HttpError::new(400, NO_ORIGIN)),
         },
         ("GET" | "POST", "/oauth/authorize") => {
             let who = match identify(config, head, peer, false) {

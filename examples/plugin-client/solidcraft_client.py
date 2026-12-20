@@ -473,7 +473,10 @@ class Client:
         if device_name:
             form["device_name"] = device_name
         start = self._oauth("device_authorization", form)
-        show(start["verification_uri"], start["user_code"], start.get("verification_uri_complete"))
+        # The page the person opens must be this server's: anything else could be a look-alike.
+        if not start.get("verification_uri", "").startswith(self.server + "/"):
+            raise ApiError(None, "wrong_server", "the server sent the person to %r, which isn't %s" % (start.get("verification_uri"), self.server))
+        show(start["verification_uri"], start["user_code"], None)
         interval = int(start.get("interval", 5))
         deadline = time.monotonic() + min(timeout, int(start.get("expires_in", timeout)))
         poll = {"grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": start["device_code"], "client_id": self.app_id}

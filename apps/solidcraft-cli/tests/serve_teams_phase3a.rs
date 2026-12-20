@@ -53,6 +53,10 @@ fn start(root: &Path) -> Server {
 const SERVER_TOKEN: &str = "0123456789abcdef0123456789abcdef-test-token";
 
 fn start_with(root: &Path, token: Option<&str>) -> Server {
+    start_args(root, token, &[])
+}
+
+fn start_args(root: &Path, token: Option<&str>, extra: &[&str]) -> Server {
     std::fs::write(root.join("access.toml"), "admins = [\"boss@example.com\"]\n").unwrap();
     std::fs::write(root.join("proxy-secret"), format!("{PROXY_SECRET}\n")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
@@ -65,6 +69,7 @@ fn start_with(root: &Path, token: Option<&str>) -> Server {
         .arg(root.join("state"))
         .arg("--proxy-secret-file")
         .arg(root.join("proxy-secret"))
+        .args(extra)
         .env_remove("SOLIDCRAFT_SERVE_TOKEN")
         .envs(token.map(|t| ("SOLIDCRAFT_SERVE_TOKEN", t)))
         .env("SOLIDCRAFT_GPU", "cpu")
@@ -1040,4 +1045,53 @@ fn retention_lets_old_versions_go_but_keeps_the_current_an_open_and_a_pinned_one
     let left = call(a, "ann", "GET", &format!("/api/v1/versions/{part}"), Value::Null).json();
     let numbers: Vec<u64> = left["versions"].as_array().unwrap().iter().map(|v| v["version"].as_u64().unwrap()).collect();
     assert_eq!(numbers, [6, 5], "{left}");
+}
+
+/// A GET that names `host` as its Host, as any client can.
+fn get_as(addr: &str, host: &str, path: &str) -> Reply {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    let _ = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(out.len());
+    let head = String::from_utf8_lossy(&out[..split]).into_owned();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Reply { status, head, body: out.get(split + 4..).unwrap_or(&[]).to_vec() }
+}
+
+#[test]
+fn sign_in_addresses_come_from_the_public_origin_never_the_host_header() {
+    // Without --public-origin only this computer's own names give sign-in addresses.
+    let dir = TempDir::new("origin-none");
+    let s = start(&dir.0);
+    assert_eq!(get_as(&s.addr, "evil.example.net", "/.well-known/oauth-authorization-server").status, 400);
+    assert!(get_as(&s.addr, "evil.example.net", "/api/v1/capabilities").json()["auth"].get("issuer").is_none());
+
+    // With it, every address is built on it, whatever Host a client sends.
+    let dir = TempDir::new("origin-set");
+    let s = start_args(&dir.0, None, &["--public-origin", "https://CAD.example.org/"]);
+    let meta = get_as(&s.addr, "evil.example.net", "/.well-known/oauth-authorization-server").json();
+    assert_eq!(meta["issuer"], json!("https://cad.example.org"), "{meta}");
+    assert_eq!(meta["device_authorization_endpoint"], json!("https://cad.example.org/oauth/device_authorization"));
+    let caps = get_as(&s.addr, "evil.example.net", "/api/v1/capabilities").json();
+    assert_eq!(caps["auth"]["token_endpoint"], json!("https://cad.example.org/oauth/token"), "{caps}");
+    // The browser's sign-in pages open only at that address.
+    let page = get_as(&s.addr, "evil.example.net", "/oauth/device");
+    assert_eq!(page.status, 400, "{}", page.text());
+    assert_eq!(get_as(&s.addr, "cad.example.org", "/oauth/device").status, 200);
+
+    // The user code is never put in an address, and one address can't fill the table.
+    let client = fresh_client();
+    let start = |client: &str| app_post(&s.addr, "/oauth/device_authorization", &[("client_id", "org.example.cad-sync"), ("scope", "read")], client);
+    let first = start(&client);
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert_eq!(first.json()["verification_uri"], json!("https://cad.example.org/oauth/device"));
+    assert!(first.json().get("verification_uri_complete").is_none(), "{}", first.text());
+    let mut last = first.status;
+    for _ in 0..20 {
+        last = start(&client).status;
+    }
+    assert_eq!(last, 429, "one address started 21 device sign-ins");
+    assert_eq!(start(&fresh_client()).status, 200, "another address still can");
 }

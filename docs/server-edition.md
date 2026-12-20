@@ -121,6 +121,7 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. |
 | `--session-idle MINUTES` | 30 | An MCP session with no request for this long ends, and its unsaved design with it. |
 | `--max-upload SIZE` | 256MB | The largest file the HTTP API takes in one request. |
+| `--public-origin URL` | none | With the PDM on: the address people and apps reach this server at, such as `https://cad.example.org`. Every sign-in address the server gives out (the issuer, the authorize, token and device pages) is built on it, and the browser's sign-in pages open only there. Without it, sign-in works only on this computer (`http://127.0.0.1:PORT`): the server never builds one from the `Host` a client sent, which anyone can set. |
 | `--allow-origin ORIGIN` | none | Another origin allowed to call the API from a browser (see the threat model). Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
 | `--allow-plugins` | off | Let MCP sessions list, install and run plugins (see "MCP over HTTP"). |
 | `--param-check`, `--compact`, `--all-tools` | as `mcp` | The same as for `solidcraft-cli mcp` (docs/mcp.md). |
@@ -240,7 +241,7 @@ oauth2-proxy --http-address 127.0.0.1:4180 --upstream http://127.0.0.1:8787 \
   --pass-user-headers --skip-auth-route '^/mcp' --skip-auth-route '^/api/v1/health$' \
   --alpha-config … # or a static header: X-Serve-Proxy-Secret
 solidcraft-cli serve --pdm on --dir /srv/designs --web /srv/solidcraft-web --access /etc/solidcraft/access.toml \
-  --state /var/lib/solidcraft --proxy-secret-file /etc/solidcraft/proxy-secret
+  --state /var/lib/solidcraft --proxy-secret-file /etc/solidcraft/proxy-secret --public-origin https://cad.example.com
 ```
 
 The proxy must overwrite any `X-Forwarded-Email`, `X-Forwarded-Groups` and `X-Serve-Proxy-Secret`
@@ -551,6 +552,11 @@ and a design saved with it is listed and reads back.
 - **Tokens** change by editing the file or env file and restarting the server.
 - **The PDM switch** is off by default from this release: a server started with `--auth proxy`
   needs `--pdm on` (or `SOLIDCRAFT_PDM=on`) added before the upgrade (see "The PDM switch").
+- **`--public-origin`** is needed from this release for desktop and app sign-in on any server
+  people reach from another computer: add the address they use, such as
+  `--public-origin https://cad.example.com`. Until it's there, `/.well-known/oauth-authorization-server`
+  answers 400 and apps can't sign in. Device sign-in no longer gives a `verification_uri_complete`,
+  and its page takes the code in a form post rather than in the address.
 
 ## Open questions for the owner
 

@@ -37,6 +37,8 @@ const USER_CODE_LETTERS: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
 const CODE_SECS: u64 = 120;
 /// Approvals and codes kept at once, server-wide and per person.
 const MAX_PENDING: usize = 1000;
+/// Device sign-ins one address may have waiting: a script can't fill the table for everyone.
+const MAX_DEVICES_PER_ADDRESS: usize = 10;
 const MAX_PENDING_PER_USER: usize = 10;
 /// The largest `/oauth/token` or `/oauth/revoke` body.
 pub const MAX_FORM: u64 = 4096;
@@ -135,6 +137,8 @@ struct DeviceAuth {
     code: [u8; 32],
     /// Eight letters of [`USER_CODE_LETTERS`], without the dash.
     user_code: String,
+    /// The address that started it.
+    from: String,
     client: String,
     scopes: Option<Vec<String>>,
     device: String,
@@ -403,14 +407,36 @@ fn show_user_code(letters: &str) -> String {
 }
 
 /// The page where a person types a device's user code (`GET /oauth/device`), with `note` above it.
+/// The code is posted, never put in an address, where history, logs and `Referer` would keep it.
 pub fn device_entry_page(status: u16, note: &str) -> Response {
     let body = format!(
         "{note}<p>Type the code the app is showing you.</p>\
-         <form method=\"get\" action=\"/oauth/device\"><label>Code <input name=\"user_code\" autocomplete=\"off\" \
+         <form method=\"post\" action=\"/oauth/device\"><label>Code <input name=\"user_code\" autocomplete=\"off\" \
          autocapitalize=\"characters\" spellcheck=\"false\" maxlength=\"16\" required autofocus></label> \
          <button type=\"submit\">Continue</button></form>"
     );
     page(status, "Sign in an app", &body)
+}
+
+/// Eight letters of [`USER_CODE_LETTERS`], each equally likely: a byte at or past the largest
+/// multiple of 20 is drawn again rather than folded onto the first letters.
+fn user_code(random: &dyn Fn() -> Result<String, HttpError>) -> Result<String, HttpError> {
+    let fair = 256 - 256 % USER_CODE_LETTERS.len();
+    let mut letters = String::new();
+    // Each token gives 32 bytes, and fewer than one in ten is drawn again: four tokens are plenty.
+    for _ in 0..4 {
+        let token = random()?;
+        let bytes = token.as_bytes().chunks(2).filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        for b in bytes.map(usize::from).filter(|b| *b < fair) {
+            if let Some(&c) = USER_CODE_LETTERS.get(b % USER_CODE_LETTERS.len()) {
+                letters.push(char::from(c));
+            }
+            if letters.len() == 8 {
+                return Ok(letters);
+            }
+        }
+    }
+    Err(HttpError::new(500, "no random numbers"))
 }
 
 fn port_of(redirect: &str) -> &str {
@@ -551,22 +577,18 @@ impl OAuth {
         Ok(Decided::Redirect(to))
     }
 
-    /// `POST /oauth/device_authorization`: a new device authorization for `client` with `scopes`.
-    /// Answers the device code (for the app) and the user code (for the person).
-    pub fn start_device(&self, client: &str, scopes: Option<Vec<String>>, device: String) -> Result<(String, String), HttpError> {
+    /// `POST /oauth/device_authorization` from address `from`: a new device authorization for
+    /// `client` with `scopes`. Answers the device code (for the app) and the user code (for the person).
+    pub fn start_device(&self, from: &str, client: &str, scopes: Option<Vec<String>>, device: String) -> Result<(String, String), HttpError> {
         let random = || solidcraft_control::server::new_token().ok_or_else(|| HttpError::new(500, "no random numbers"));
         let device_code = random()?;
-        // shortcut: a byte modulo 20 favours the first 16 letters a little; fine for a code that lasts ten minutes.
-        let letters: String = random()?
-            .as_bytes()
-            .chunks(2)
-            .filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())
-            .filter_map(|b| USER_CODE_LETTERS.get(usize::from(b) % USER_CODE_LETTERS.len()).map(|&c| char::from(c)))
-            .take(8)
-            .collect();
+        let letters = user_code(&random)?;
         let t = now();
         let mut devices = self.devices.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
         devices.retain(|d| d.expires + DEVICE_SECS > t);
+        if devices.iter().filter(|d| d.from == from && d.expires > t).count() >= MAX_DEVICES_PER_ADDRESS {
+            return Err(HttpError::new(429, "too many sign-ins waiting from this address; finish one or wait ten minutes").with_code("rate_limited"));
+        }
         if devices.len() >= MAX_PENDING {
             return Err(HttpError::new(429, "too many sign-ins at once; try again in a few minutes").with_code("rate_limited"));
         }
@@ -577,6 +599,7 @@ impl OAuth {
         devices.push(DeviceAuth {
             code: digest(&device_code),
             user_code: letters.clone(),
+            from: from.to_string(),
             client: client.to_string(),
             scopes,
             device,
@@ -948,7 +971,7 @@ mod tests {
         let o = OAuth::default();
         let who = Identity { id: "ann".into(), email: None, source: super::super::auth::Source::Proxy, groups: vec![] };
         let app = "org.example.cad-sync";
-        let (device_code, user_code) = o.start_device(app, Some(vec!["read".into()]), "shop pc".into()).unwrap();
+        let (device_code, user_code) = o.start_device("192.0.2.1", app, Some(vec!["read".into()]), "shop pc".into()).unwrap();
         assert_eq!(user_code.len(), 9);
         assert!(user_code.chars().all(|c| c == '-' || USER_CODE_LETTERS.contains(&(c as u8))));
         assert_eq!(o.poll_device(&device_code, app).err(), Some("authorization_pending"));
@@ -964,6 +987,22 @@ mod tests {
         assert_eq!((g.user.as_str(), g.client.as_str(), g.scopes), ("ann", app, Some(vec!["read".to_string()])));
         o.devices.lock().unwrap()[0].next_poll = 0;
         assert_eq!(o.poll_device(&device_code, app).err(), Some("invalid_grant"), "handed out once");
+    }
+
+    #[test]
+    fn device_sign_ins_are_capped_per_address_and_codes_are_fair() {
+        let o = OAuth::default();
+        let app = "org.example.cad-sync";
+        for _ in 0..MAX_DEVICES_PER_ADDRESS {
+            o.start_device("192.0.2.1", app, None, "pc".into()).unwrap();
+        }
+        let flood = o.start_device("192.0.2.1", app, None, "pc".into());
+        assert_eq!(flood.map_err(|e| e.status).err(), Some(429), "one address filled the table");
+        o.start_device("192.0.2.2", app, None, "pc".into()).unwrap();
+        // 0xf0 (240) is past the last multiple of 20: drawn again, never folded onto `B`.
+        let tokens = std::cell::RefCell::new(vec!["13".repeat(32), "f0".repeat(32)]);
+        let random = || tokens.borrow_mut().pop().ok_or_else(|| HttpError::new(500, "none"));
+        assert_eq!(user_code(&random).unwrap(), "ZZZZZZZZ");
     }
 
     #[test]
