@@ -387,9 +387,8 @@ impl Tokens {
         let given = digest(token);
         let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
         let hit = |h: &str| unhex(h).is_some_and(|x| same(&x, &given));
-        let Some(i) = list
-            .iter()
-            .position(|p| p.device.as_ref().is_some_and(|d| hit(&p.digest) || hit(&d.refresh) || d.previous.as_deref().is_some_and(hit)))
+        let Some(i) =
+            list.iter().position(|p| p.device.as_ref().is_some_and(|d| hit(&p.digest) || hit(&d.refresh) || d.previous.as_deref().is_some_and(hit)))
         else {
             return Ok(None);
         };
