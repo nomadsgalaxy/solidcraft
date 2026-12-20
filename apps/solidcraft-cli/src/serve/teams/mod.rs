@@ -856,7 +856,8 @@ impl Teams {
                 Some(Value::Null) => t.reservation_days = None,
                 Some(v) => {
                     let days = v.as_u64().filter(|d| *d <= u64::from(directory::MAX_RESERVATION_DAYS));
-                    t.reservation_days = Some(days.ok_or_else(|| bad(format!("`reservation_days` is 0 (never) to {}", directory::MAX_RESERVATION_DAYS)))? as u32);
+                    t.reservation_days =
+                        Some(days.ok_or_else(|| bad(format!("`reservation_days` is 0 (never) to {}", directory::MAX_RESERVATION_DAYS)))? as u32);
                 }
                 None => {}
             }
@@ -2314,7 +2315,11 @@ pub const TOOLS: &[(&str, &str, &str)] = &[
     ),
     ("compare_status", "compare.status", "How far a compare got {id}; once it's done, what changed (or why it couldn't be compared), given once."),
     ("compare_cancel", "compare.cancel", "Cancel a compare {id}."),
-    ("reservations_reserve", "reservations.reserve", "Reserve a file so nobody else saves over it {path, open?}; open: true when opening it to edit, which reserves only where the team reserves on open and answers opened: edit or read_only."),
+    (
+        "reservations_reserve",
+        "reservations.reserve",
+        "Reserve a file so nobody else saves over it {path, open?}; open: true when opening it to edit, which reserves only where the team reserves on open and answers opened: edit or read_only.",
+    ),
     (
         "reservations_release",
         "reservations.release",

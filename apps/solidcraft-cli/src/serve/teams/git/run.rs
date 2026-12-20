@@ -66,7 +66,8 @@ impl Repo {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.bin);
         c.arg("--git-dir").arg(&self.git_dir).arg("--work-tree").arg(&self.work).args(args);
-        for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES"] {
+        for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES"]
+        {
             c.env_remove(k);
         }
         c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "").env("LC_ALL", "C").env("GIT_LFS_SKIP_PUSH", "0");
@@ -238,10 +239,9 @@ mod tests {
     #[test]
     fn git_output_parses() {
         assert_eq!(name_status(b"M\0a b.sc\0D\0x/y\0A\0new\0"), vec![('M', "a b.sc".into()), ('D', "x/y".into()), ('A', "new".into())]);
-        assert_eq!(porcelain(b" M a.sc\0?? new dir/b.sc\0 D gone\0"), vec![
-            (" M".into(), "a.sc".into()),
-            ("??".into(), "new dir/b.sc".into()),
-            (" D".into(), "gone".into())
-        ]);
+        assert_eq!(
+            porcelain(b" M a.sc\0?? new dir/b.sc\0 D gone\0"),
+            vec![(" M".into(), "a.sc".into()), ("??".into(), "new dir/b.sc".into()), (" D".into(), "gone".into())]
+        );
     }
 }

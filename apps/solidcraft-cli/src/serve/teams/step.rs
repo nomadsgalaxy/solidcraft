@@ -238,7 +238,9 @@ impl Teams {
             // Ours when it's absent or holds a STEP one of this design's versions made.
             let ours = match self.versions_digest(&target) {
                 None => true,
-                Some(h) => h == hash || self.versions.list(&r.rel).iter().any(|v| v.step.as_ref().and_then(|s| s.hash.as_deref()) == Some(h.as_str())),
+                Some(h) => {
+                    h == hash || self.versions.list(&r.rel).iter().any(|v| v.step.as_ref().and_then(|s| s.hash.as_deref()) == Some(h.as_str()))
+                }
             };
             if ours {
                 let tmp = target.with_extension("step.tmp");

@@ -1772,7 +1772,9 @@ mod tests {
                 request.extend_from_slice(&buffer[..count]);
             }
             let reply = r#"{"error":"Another sync of this project is running","code":"busy"}"#;
-            stream.write_all(format!("HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).unwrap();
+            stream
+                .write_all(format!("HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes())
+                .unwrap();
             String::from_utf8_lossy(&request).into_owned()
         });
         let request = |method: &'static str, endpoint: &str, body: Option<serde_json::Value>| solidcraft_ui_egui::review_pins::server::Request {
@@ -1785,7 +1787,11 @@ mod tests {
         let (events, _) = mpsc::channel();
         // The webhook is the host's, never the app's.
         assert!(review_request(&vault, request("POST", "/git/hook/cad", None), &events).is_err());
-        let said = review_request(&vault, request("PUT", "/teams/research/projects/gearbox/git", Some(serde_json::json!({"repo":"research/gearbox"}))), &events);
+        let said = review_request(
+            &vault,
+            request("PUT", "/teams/research/projects/gearbox/git", Some(serde_json::json!({"repo":"research/gearbox"}))),
+            &events,
+        );
         assert_eq!(said, Err("Another sync of this project is running".into()));
         let sent = server.join().unwrap();
         assert!(sent.starts_with("PUT /api/v1/teams/research/projects/gearbox/git "), "{sent}");
@@ -1899,7 +1905,10 @@ mod tests {
                         let refused = r#"{"error":"reserved","code":"reserved"}"#;
                         format!("HTTP/1.1 423 Locked\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refused}", refused.len())
                     }
-                    Some(item) => format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{item}", item.len()),
+                    Some(item) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{item}",
+                        item.len()
+                    ),
                 };
                 stream.write_all(text.as_bytes()).unwrap();
             }
@@ -1926,7 +1935,11 @@ mod tests {
         let _language = solidcraft_ui_text::scope("en");
         let said = persist_at(&vault, &files, &cached, body, &manifest, None, None).unwrap_err();
         let asked = server.join().unwrap();
-        assert!(asked[0].starts_with("PUT /api/v1/files/teams/alpha/bracket.solidcraft ") && asked[1].starts_with("GET /api/v1/item/teams/alpha/bracket.solidcraft "), "{asked:?}");
+        assert!(
+            asked[0].starts_with("PUT /api/v1/files/teams/alpha/bracket.solidcraft ")
+                && asked[1].starts_with("GET /api/v1/item/teams/alpha/bracket.solidcraft "),
+            "{asked:?}"
+        );
         let recorded: serde_json::Value = serde_json::from_str(reply).unwrap();
         let since = solidcraft_ui_egui::hub::view_state::when(recorded["reserved_by"]["since"].as_u64().unwrap());
         assert!(said.contains("ANN") && said.contains(&since), "{said}");

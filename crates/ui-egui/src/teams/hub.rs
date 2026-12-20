@@ -256,7 +256,9 @@ impl Adapter {
             location: entry.as_ref().map(|entry| entry.locator.clone()).unwrap_or_else(|| name_of_location(&location)),
             count: entry.as_ref().and_then(|entry| entry.count),
             sync: None,
-            versions_known: entry.as_ref().is_some_and(|entry| entry.kept.version_can != provider::VersionCan::default() || !entry.kept.versions.is_empty()),
+            versions_known: entry
+                .as_ref()
+                .is_some_and(|entry| entry.kept.version_can != provider::VersionCan::default() || !entry.kept.versions.is_empty()),
             versions,
             uses,
             drawings: Vec::new(),
@@ -327,8 +329,12 @@ impl Adapter {
             self.topology = Some(topology);
             self.catalog_revision = app.teams.catalog_revision;
         }
-        let git: HashMap<_, _> =
-            app.teams.project_git.iter().map(|((origin, account, location), git)| ((origin.clone(), account.0.clone(), location.0.clone()), git.clone())).collect();
+        let git: HashMap<_, _> = app
+            .teams
+            .project_git
+            .iter()
+            .map(|((origin, account, location), git)| ((origin.clone(), account.0.clone(), location.0.clone()), git.clone()))
+            .collect();
         if git != self.project_git {
             self.project_git = git;
             self.relink();
@@ -690,7 +696,9 @@ impl Adapter {
             }
             GitLink { hub, node, host, repo, branch } => {
                 let Some((_, binding)) = self.resolve(&hub, &node) else { return };
-                let Some(call) = hub_git::link(name_of_location(&binding.location).as_str(), host.as_deref(), &repo, branch.as_deref()) else { return };
+                let Some(call) = hub_git::link(name_of_location(&binding.location).as_str(), host.as_deref(), &repo, branch.as_deref()) else {
+                    return;
+                };
                 let link = hub_git::ItemGit { repo, host: host.unwrap_or_default(), branch, ..Default::default() };
                 self.git_call(app, hub, binding.source, call, GitAsk::Linked(node, binding.location, Some(Box::new(link))));
             }
@@ -757,7 +765,14 @@ impl Adapter {
         app.teams.provider.sources.iter().find(|source| identity(source) == hub && source.connection == Connection::Connected).cloned()
     }
     /// A Git call about the project `node`, built from its path.
-    fn git_project(&mut self, app: &mut SolveApp, hub: String, node: &str, call: impl FnOnce(&str) -> hub_git::Call, ask: impl FnOnce(String) -> GitAsk) {
+    fn git_project(
+        &mut self,
+        app: &mut SolveApp,
+        hub: String,
+        node: &str,
+        call: impl FnOnce(&str) -> hub_git::Call,
+        ask: impl FnOnce(String) -> GitAsk,
+    ) {
         let Some((_, binding)) = self.resolve(&hub, node) else { return };
         let Some(path) = binding.location.0.strip_prefix("path:").filter(|path| !path.is_empty()) else { return };
         let call = call(path);
@@ -818,7 +833,8 @@ impl Adapter {
             if self.active.as_deref() != Some(&call.hub) {
                 continue;
             }
-            let parse = |value: serde_json::Value| serde_json::from_value::<git::Status>(value).map_err(|_| tr!("library.invalid_response").to_owned());
+            let parse =
+                |value: serde_json::Value| serde_json::from_value::<git::Status>(value).map_err(|_| tr!("library.invalid_response").to_owned());
             match (call.ask, result) {
                 (GitAsk::Status(key), result) => {
                     let status = result.and_then(parse).unwrap_or_else(|error| git::Status { error: Some(error), ..Default::default() });
@@ -845,7 +861,8 @@ impl Adapter {
                     app.hub.error = Some(error);
                 }
                 (GitAsk::Repos(host), result) => {
-                    let repos = result.and_then(|value| serde_json::from_value::<git::Repos>(value).map_err(|_| tr!("library.invalid_response").to_owned()));
+                    let repos =
+                        result.and_then(|value| serde_json::from_value::<git::Repos>(value).map_err(|_| tr!("library.invalid_response").to_owned()));
                     app.hub.git.repos = Some(repos.unwrap_or_else(|error| {
                         app.hub.error = Some(error);
                         git::Repos { host: host.clone(), ..Default::default() }
@@ -890,7 +907,8 @@ impl Adapter {
                     self.browse(app, &hub, folder);
                 }
                 (GitAsk::Reviews, result) => {
-                    let reviews = result.and_then(|value| serde_json::from_value::<git::Reviews>(value).map_err(|_| tr!("library.invalid_response").to_owned()));
+                    let reviews = result
+                        .and_then(|value| serde_json::from_value::<git::Reviews>(value).map_err(|_| tr!("library.invalid_response").to_owned()));
                     app.hub.git.reviews = Some(reviews.map(|r| r.reviews).unwrap_or_else(|error| {
                         app.hub.error = Some(error);
                         Vec::new()
@@ -932,7 +950,13 @@ impl Adapter {
         self.scan = None;
         let (sender, answer) = std::sync::mpsc::channel();
         transport(
-            crate::review_pins::server::Request { origin: source.origin.clone(), account: source.account.clone(), method, endpoint: endpoint.clone(), body },
+            crate::review_pins::server::Request {
+                origin: source.origin.clone(),
+                account: source.account.clone(),
+                method,
+                endpoint: endpoint.clone(),
+                body,
+            },
             sender,
         );
         self.mutation = Some(Mutation { hub, source, target, describe: None, endpoint, answer });
@@ -1959,10 +1983,14 @@ mod tests {
         adapter.tick(&mut app, &ctx);
         assert!(sent.borrow().iter().any(|(m, e, _)| *m == "DELETE" && e == "/teams/example/projects/fixture/git"));
         assert!(app.hub.hubs[0].nodes.iter().find(|node| node.name == "Fixture project").unwrap().git.is_none());
-        adapter.action(&mut app, view::Request::GitLink { hub, node: loose.key, host: Some("cad".into()), repo: "research/loose".into(), branch: None });
+        adapter
+            .action(&mut app, view::Request::GitLink { hub, node: loose.key, host: Some("cad".into()), repo: "research/loose".into(), branch: None });
         adapter.tick(&mut app, &ctx);
         let link = sent.borrow().iter().find(|(m, _, _)| *m == "PUT").cloned().unwrap();
-        assert_eq!((link.1.as_str(), link.2), ("/teams/example/projects/loose/git", Some(json!({"repo": "research/loose", "host": "cad", "branch": null}))));
+        assert_eq!(
+            (link.1.as_str(), link.2),
+            ("/teams/example/projects/loose/git", Some(json!({"repo": "research/loose", "host": "cad", "branch": null})))
+        );
         assert!(app.hub.hubs[0].nodes.iter().find(|node| node.name == "Loose project").unwrap().git.is_none(), "a refused link changes nothing");
     }
     #[test]
@@ -1978,7 +2006,8 @@ mod tests {
                 entry.can.edit = true;
             }
         }
-        let sent = answering(&mut app, vec![Ok(json!({"copy": "teams/alpha/bracket (Git).solidcraft"})), Ok(json!({"state": "running", "job": "j1"}))]);
+        let sent =
+            answering(&mut app, vec![Ok(json!({"copy": "teams/alpha/bracket (Git).solidcraft"})), Ok(json!({"state": "running", "job": "j1"}))]);
         adapter.action(&mut app, view::Request::GitResolve { hub: hub.clone(), node: key.clone(), choice: "both".into() });
         adapter.tick(&mut app, &ctx);
         assert_eq!(sent.borrow()[0].1, format!("/git/resolve/{bracket}"));
@@ -1990,7 +2019,16 @@ mod tests {
         adapter.action(&mut app, view::Request::CancelCompare { hub: hub.clone() });
         adapter.comparing = None;
         let sent = answering(&mut app, vec![Ok(json!({})), Ok(json!({"reviews": []}))]);
-        adapter.action(&mut app, view::Request::GitReview { hub: hub.clone(), project: "teams/example/fixture".into(), branch: "work/ann".into(), decision: "send_back".into(), note: Some("Wall too thin".into()) });
+        adapter.action(
+            &mut app,
+            view::Request::GitReview {
+                hub: hub.clone(),
+                project: "teams/example/fixture".into(),
+                branch: "work/ann".into(),
+                decision: "send_back".into(),
+                note: Some("Wall too thin".into()),
+            },
+        );
         adapter.tick(&mut app, &ctx);
         assert_eq!(sent.borrow()[0].1, "/git/review/teams/example/fixture");
         assert_eq!(sent.borrow()[0].2, Some(json!({"branch": "work/ann", "action": "send_back", "note": "Wall too thin"})));
@@ -1998,9 +2036,15 @@ mod tests {
         assert_eq!(sent.borrow()[1].1, "/git/reviews");
         assert_eq!(app.hub.git.reviews.as_ref().map(Vec::len), Some(0));
         let sent = answering(&mut app, vec![]);
-        adapter.action(&mut app, view::Request::GitReviewCompare { hub, file: "teams/example/fixture/arm.solidcraft".into(), branch: "work/ann".into() });
+        adapter.action(
+            &mut app,
+            view::Request::GitReviewCompare { hub, file: "teams/example/fixture/arm.solidcraft".into(), branch: "work/ann".into() },
+        );
         let compare = sent.borrow()[0].clone();
-        assert_eq!((compare.1.as_str(), compare.2), ("/versions/teams/example/fixture/arm.solidcraft:compare", Some(json!({"a": "main", "b": "review:work/ann"}))));
+        assert_eq!(
+            (compare.1.as_str(), compare.2),
+            ("/versions/teams/example/fixture/arm.solidcraft:compare", Some(json!({"a": "main", "b": "review:work/ann"})))
+        );
     }
     #[test]
     fn an_item_carries_its_git_state_and_when_its_reservation_ends() {
@@ -2024,7 +2068,8 @@ mod tests {
         assert_eq!(node.reservation.as_ref().and_then(|r| r.expires), Some(view::Saved::Timestamp(1_797_300_000_000)));
         // The server's recorded reply carries the STEP beside the design as it was then.
         assert_eq!(node.step, step);
-        if let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/teams/git/item-git-conflict-reply.json")) {
+        if let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/teams/git/item-git-conflict-reply.json"))
+        {
             let entry = provider::detail(serde_json::from_str(&text).unwrap()).unwrap();
             assert!(entry.kept.git.is_some_and(|git| git.conflict.is_some()));
         }
@@ -2081,7 +2126,11 @@ mod tests {
         app.session.path = Some("/cache/Bracket.sc".into());
         super::super::bind_document(&mut app, source.clone(), item.clone());
         super::super::tick(&mut app, &ctx);
-        assert!(sent.borrow().iter().any(|(m, e, _)| *m == "POST" && e == "/reservations/teams/example/fixture/Bracket.sc?open=true"), "{:?}", sent.borrow());
+        assert!(
+            sent.borrow().iter().any(|(m, e, _)| *m == "POST" && e == "/reservations/teams/example/fixture/Bracket.sc?open=true"),
+            "{:?}",
+            sent.borrow()
+        );
         assert!(app.session.read_only);
         let name = held["reserved_by"]["name"].as_str().unwrap_or("Ann");
         assert!(app.status.as_ref().is_some_and(|s| s.0.contains(name)), "{:?}", app.status);
@@ -2089,14 +2138,26 @@ mod tests {
         // Free, on a team that reserves on open: it's reserved, then released when its tab closes.
         app.session.read_only = false;
         app.teams.bindings.clear();
-        let sent = answering(&mut app, vec![Ok(json!({})), Ok(json!({"path": "teams/example/fixture/Bracket.sc", "opened": "edit", "reserve_on_open": true, "reserved_by": {"id": "member", "mine": true, "since": 1, "expires": 1797300000}}))]);
+        let sent = answering(
+            &mut app,
+            vec![
+                Ok(json!({})),
+                Ok(
+                    json!({"path": "teams/example/fixture/Bracket.sc", "opened": "edit", "reserve_on_open": true, "reserved_by": {"id": "member", "mine": true, "since": 1, "expires": 1797300000}}),
+                ),
+            ],
+        );
         super::super::bind_document(&mut app, source, item);
         super::super::tick(&mut app, &ctx);
         assert!(!app.session.read_only);
         assert!(app.teams.held_on_open.contains_key(&app.session.uid));
         app.teams.bindings.clear();
         super::super::tick(&mut app, &ctx);
-        assert!(sent.borrow().iter().any(|(m, e, _)| *m == "DELETE" && e == "/reservations/teams/example/fixture/Bracket.sc?mine=true"), "{:?}", sent.borrow());
+        assert!(
+            sent.borrow().iter().any(|(m, e, _)| *m == "DELETE" && e == "/reservations/teams/example/fixture/Bracket.sc?mine=true"),
+            "{:?}",
+            sent.borrow()
+        );
         assert!(app.teams.held_on_open.is_empty());
     }
     #[test]
@@ -2106,7 +2167,10 @@ mod tests {
         let (mut app, _, ctx) = fixture();
         let source = app.teams.provider.sources[0].clone();
         let path = "teams/example/fixture/Bracket.sc";
-        let item: provider::Entry = serde_json::from_value(json!({"id": path, "path": path, "name": "Bracket.sc", "kind": "file", "can": {"view": true, "download": true, "edit": true}})).unwrap();
+        let item: provider::Entry = serde_json::from_value(
+            json!({"id": path, "path": path, "name": "Bracket.sc", "kind": "file", "can": {"view": true, "download": true, "edit": true}}),
+        )
+        .unwrap();
         let mine = json!({"path": path, "opened": "edit", "reserve_on_open": true, "reserved_by": {"id": "member", "mine": true, "since": 1, "expires": null}});
         // Reserved as it opens: the File menu offers to release it on save straight away.
         answering(&mut app, vec![Ok(json!({})), Ok(mine)]);
@@ -2127,7 +2191,9 @@ mod tests {
         let binding = app.teams.bindings.get_mut(&app.session.uid).unwrap();
         assert!(!super::super::take_reservation(binding, (&source.origin, "someone-else"), path, &Some(Default::default())));
         assert!(super::super::reservation_reply("/item/teams/example/fixture/Bracket.sc", &taken).is_none());
-        let (other, holder) = super::super::reservation_reply("/reservations/x", &json!({"path": "teams/example/fixture/Lid.sc", "reserved_by": taken["reserved_by"]})).unwrap();
+        let (other, holder) =
+            super::super::reservation_reply("/reservations/x", &json!({"path": "teams/example/fixture/Lid.sc", "reserved_by": taken["reserved_by"]}))
+                .unwrap();
         assert!(!super::super::take_reservation(binding, (&source.origin, &source.account.0), &other, &holder));
         assert!(!super::super::holds_reservation(&app));
     }

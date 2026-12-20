@@ -98,7 +98,9 @@ impl Teams {
                 .iter()
                 .map(|(pid, p)| (format!("{root}/{pid}"), json!(p.name.clone().unwrap_or_else(|| pid.clone())), p.private, p.git.clone()))
                 .filter(|(path, _, _, _)| sees(&c.reach, path))
-                .map(|(path, name, private, git)| (path.clone(), json!({"location": format!("path:{path}"), "name": name, "private": private, "git": git})))
+                .map(|(path, name, private, git)| {
+                    (path.clone(), json!({"location": format!("path:{path}"), "name": name, "private": private, "git": git}))
+                })
                 .collect();
             let role = d.team_roles(tid, &c.id, &c.groups).into_iter().min().map(|r| super::enum_name(&r));
             if sees(&c.reach, &root) {

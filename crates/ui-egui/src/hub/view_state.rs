@@ -393,7 +393,9 @@ pub enum ReservationChoice {
     /// End this account's own.
     Release,
     /// End someone else's, after a confirmation that names them.
-    Break { holder: String },
+    Break {
+        holder: String,
+    },
 }
 pub fn reservation_choices(node: &Node) -> Vec<ReservationChoice> {
     let a = node.abilities;
@@ -548,7 +550,13 @@ mod tests {
             parent: None,
             name: entry.name.clone(),
             kind: Kind::File,
-            abilities: Abilities { open: true, edit: entry.can.edit, download: entry.can.download, open_version: kept.version_can.open, ..Default::default() },
+            abilities: Abilities {
+                open: true,
+                edit: entry.can.edit,
+                download: entry.can.download,
+                open_version: kept.version_can.open,
+                ..Default::default()
+            },
             owner: None,
             modified: None,
             size: None,
@@ -647,9 +655,13 @@ mod tests {
         assert_eq!(view.state, ("Waiting for approval".to_owned(), Tone::Dim));
         assert_eq!(view.files, [("arm.solidcraft".to_owned(), "teams/research/gearbox/arm.solidcraft".to_owned())]);
         assert_eq!((view.approve, view.send_back, view.withdraw, view.blocked.as_deref()), (Some(true), true, false, None));
-        assert!(matches!(review_request("h", review, "approve", None), Some(Request::GitReview { decision, note: None, .. }) if decision == "approve"));
+        assert!(
+            matches!(review_request("h", review, "approve", None), Some(Request::GitReview { decision, note: None, .. }) if decision == "approve")
+        );
         assert!(review_request("h", review, "send_back", Some("  ")).is_none(), "sending back needs a note");
-        assert!(matches!(review_request("h", review, "send_back", Some("Thicker")), Some(Request::GitReview { note: Some(n), .. }) if n == "Thicker"));
+        assert!(
+            matches!(review_request("h", review, "send_back", Some("Thicker")), Some(Request::GitReview { note: Some(n), .. }) if n == "Thicker")
+        );
         assert!(review_request("h", review, "withdraw", None).is_none());
         // Something blocks it: Approve is shown but can't be pressed.
         let mut blocked = review.clone();
@@ -673,7 +685,9 @@ mod tests {
         let mut linking = Linking { node: 2, host: Some("cad".into()), repo: None, branch: " ".into() };
         assert!(link_request("h", "teams/research/new", &linking).is_none());
         linking.repo = Some("research/empty-start".into());
-        assert!(matches!(link_request("h", "teams/research/new", &linking), Some(Request::GitLink { host: Some(host), repo, branch: None, .. }) if host == "cad" && repo == "research/empty-start"));
+        assert!(
+            matches!(link_request("h", "teams/research/new", &linking), Some(Request::GitLink { host: Some(host), repo, branch: None, .. }) if host == "cad" && repo == "research/empty-start")
+        );
         let hosts: Vec<Host> = reply!("git/git-hosts-reply.json");
         assert_eq!(hosts[0].label(), "CAD Git");
         assert_eq!(token_state(&hosts[0]), "No token of yours: syncs use the server's account");
@@ -710,7 +724,8 @@ mod tests {
         assert!(!held.holds());
         let in_git: OpenReply = reply!("git/reserve-on-open-git-reply.json");
         assert_eq!(opened_read_only(&in_git).as_deref(), Some("Reserved by Alice Example: opened read-only"));
-        let cannot: OpenReply = serde_json::from_value(serde_json::json!({"opened": "read_only", "reserve_on_open": false, "reserved_by": null})).unwrap();
+        let cannot: OpenReply =
+            serde_json::from_value(serde_json::json!({"opened": "read_only", "reserve_on_open": false, "reserved_by": null})).unwrap();
         assert_eq!(opened_read_only(&cannot).as_deref(), Some(tr!("hub.opened_read_only")));
         let free: OpenReply = serde_json::from_value(serde_json::json!({"opened": "edit", "reserve_on_open": true})).unwrap();
         assert!(opened_read_only(&free).is_none() && free.holds());
@@ -741,7 +756,13 @@ mod tests {
         let _language = english();
         let entry = item(reply!("item-reserved-reply.json"));
         let said = save_reserved(entry.kept.reserved_by.as_ref());
-        assert_eq!(said, format!("Not saved: ANN has reserved this file since {}. Save a copy, or ask them (or a manager) to release it.", when(entry.kept.reserved_by.as_ref().unwrap().since)));
+        assert_eq!(
+            said,
+            format!(
+                "Not saved: ANN has reserved this file since {}. Save a copy, or ask them (or a manager) to release it.",
+                when(entry.kept.reserved_by.as_ref().unwrap().since)
+            )
+        );
         let hidden = crate::parts_library::provider::Holder { since: 1, ..Default::default() };
         assert_eq!(save_reserved(Some(&hidden)), tr!("hub.save_reserved"));
         assert_eq!(save_reserved(None), tr!("hub.save_reserved"));

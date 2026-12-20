@@ -149,7 +149,9 @@ fn note_prompt(app: &mut SolveApp, ctx: &egui::Context) {
         .show(ctx, true, |ui| {
             ui_kit::text_row(ui, tr!("hub.save_note_label"), &mut text, tr!("hub.save_note_hint"));
             crate::hub::view_state::bound_note(&mut text);
-            ui.add(egui::Label::new(egui::RichText::new(tr!("hub.save_note_help")).size(Tokens::get().font_small).color(Tokens::get().text_dim)).wrap());
+            ui.add(
+                egui::Label::new(egui::RichText::new(tr!("hub.save_note_help")).size(Tokens::get().font_small).color(Tokens::get().text_dim)).wrap(),
+            );
             crate::scenario::publish_rect("hub:save_note", ui.min_rect());
         });
     if action == ui_kit::Action::Ok {
@@ -647,7 +649,12 @@ pub fn reservation_reply(endpoint: &str, reply: &serde_json::Value) -> Option<(S
 /// File menu offers "Release reservation when saving" while it's yours (the binding is opened
 /// with the reservation as it stood then). Only the current file (not a version) on the same
 /// server and account.
-pub fn take_reservation(binding: &mut provider::DocumentBinding, (origin, account): (&str, &str), path: &str, holder: &Option<provider::Holder>) -> bool {
+pub fn take_reservation(
+    binding: &mut provider::DocumentBinding,
+    (origin, account): (&str, &str),
+    path: &str,
+    holder: &Option<provider::Holder>,
+) -> bool {
     let same = binding.origin == origin && binding.account.0 == account && binding.item.locator == path && binding.item.version.is_none();
     if same {
         binding.item.kept.reserved_by.clone_from(holder);
@@ -673,7 +680,13 @@ fn reserve_on_open(app: &mut SolveApp, uid: u64, binding: &provider::DocumentBin
     let (sender, receiver) = std::sync::mpsc::channel();
     let call = hub_git::reserve_on_open(&binding.item.locator);
     transport(
-        crate::review_pins::server::Request { origin: binding.origin.clone(), account: binding.account.clone(), method: call.method, endpoint: call.endpoint, body: call.body },
+        crate::review_pins::server::Request {
+            origin: binding.origin.clone(),
+            account: binding.account.clone(),
+            method: call.method,
+            endpoint: call.endpoint,
+            body: call.body,
+        },
         sender,
     );
     app.teams.open_pending.push((uid, binding.clone(), receiver));
@@ -740,7 +753,13 @@ fn release_held(app: &SolveApp, binding: &provider::DocumentBinding) {
     let (sender, _) = std::sync::mpsc::channel();
     let call = hub_git::release_mine(&binding.item.locator);
     transport(
-        crate::review_pins::server::Request { origin: binding.origin.clone(), account: binding.account.clone(), method: call.method, endpoint: call.endpoint, body: call.body },
+        crate::review_pins::server::Request {
+            origin: binding.origin.clone(),
+            account: binding.account.clone(),
+            method: call.method,
+            endpoint: call.endpoint,
+            body: call.body,
+        },
         sender,
     );
 }

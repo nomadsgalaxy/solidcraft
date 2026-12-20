@@ -457,7 +457,9 @@ fn insert_menu_and_drag_pictures() {
 fn git_pictures() {
     use crate::ui_kit::{test_raster, test_textures_update};
     use git::Linking;
-    use solidcraft_engine::schema::hub_git::{Commit, Conflict, Host, Incoming, ItemGit, Outgoing, Person, Repo, Repos, Review, ReviewCan, Status, StatusCan};
+    use solidcraft_engine::schema::hub_git::{
+        Commit, Conflict, Host, Incoming, ItemGit, Outgoing, Person, Repo, Repos, Review, ReviewCan, Status, StatusCan,
+    };
     crate::i18n::install();
     let _language = solidcraft_ui_text::scope("en");
     let directory = std::env::var("SOLIDCRAFT_HUB_CAPTURE_DIR").ok();
@@ -486,7 +488,8 @@ fn git_pictures() {
                 "git-link" => {
                     app.hub.folder = Some(2);
                     app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 2).unwrap().git = None;
-                    app.hub.git.hosts = Some(vec![Host { id: "cad".into(), name: Some("CAD Git".into()), service: true, lfs: true, ..Default::default() }]);
+                    app.hub.git.hosts =
+                        Some(vec![Host { id: "cad".into(), name: Some("CAD Git".into()), service: true, lfs: true, ..Default::default() }]);
                     let repo = |name: &str, description: &str, empty: bool| Repo {
                         name: name.into(),
                         full_name: format!("research/{name}"),
@@ -499,9 +502,14 @@ fn git_pictures() {
                     app.hub.git.repos = Some(Repos {
                         host: "cad".into(),
                         org: Some("research".into()),
-                        repos: vec![repo("gearbox", "Gearbox housing and shafts", false), repo("fixture", "", true), repo("bench-rig", "Test bench", false)],
+                        repos: vec![
+                            repo("gearbox", "Gearbox housing and shafts", false),
+                            repo("fixture", "", true),
+                            repo("bench-rig", "Test bench", false),
+                        ],
                     });
-                    app.hub.git.linking = Some(Linking { node: 2, host: Some("cad".into()), repo: Some("research/fixture".into()), branch: String::new() });
+                    app.hub.git.linking =
+                        Some(Linking { node: 2, host: Some("cad".into()), repo: Some("research/fixture".into()), branch: String::new() });
                     ("hub:git_link", tr!("hub.git_link_title", name = "Fixture project"))
                 }
                 "git-status" => {
@@ -547,7 +555,12 @@ fn git_pictures() {
                                 path: "Bracket.sc".into(),
                                 kind: "changed".into(),
                                 since: 1_797_000_000,
-                                theirs: Some(Commit { author: Some("Bob Example".into()), time: 1_797_000_000, message: Some("Thinner flange".into()), ..Default::default() }),
+                                theirs: Some(Commit {
+                                    author: Some("Bob Example".into()),
+                                    time: 1_797_000_000,
+                                    message: Some("Thinner flange".into()),
+                                    ..Default::default()
+                                }),
                                 ..Default::default()
                             }),
                             unsent: 2,
@@ -602,7 +615,13 @@ fn git_pictures() {
                     };
                     app.hub.git.reviews = Some(vec![
                         review("Alice", vec!["arm.solidcraft", "lid.solidcraft"], "waiting", None, None),
-                        review("Bob", vec!["housing.solidcraft"], "sent_back", Some("The wall is too thin at the hinge"), Some("housing.solidcraft changed on main since")),
+                        review(
+                            "Bob",
+                            vec!["housing.solidcraft"],
+                            "sent_back",
+                            Some("The wall is too thin at the hinge"),
+                            Some("housing.solidcraft changed on main since"),
+                        ),
                     ]);
                     ("hub:git_reviews", tr!("hub.git_review_by", name = "Alice"))
                 }
@@ -612,10 +631,11 @@ fn git_pictures() {
             let mut image = None;
             let mut labels = Vec::new();
             for frame in 0..20 {
-                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
-                    app.logic(ui.ctx());
-                    app.ui(ui);
-                });
+                let mut output =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    });
                 test_textures_update(&mut textures, &output.textures_delta);
                 output.textures_delta.clear();
                 if frame == 19 {
@@ -668,15 +688,20 @@ fn staging_pictures() {
             let (handle, expected) = match scene {
                 "break-confirm" => {
                     let bracket = app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 4).unwrap();
-                    bracket.reservation =
-                        Some(provider::Reservation { name: Some("Ann".into()), since: Some(Saved::Timestamp(since * 1000)), mine: false, expires: None });
+                    bracket.reservation = Some(provider::Reservation {
+                        name: Some("Ann".into()),
+                        since: Some(Saved::Timestamp(since * 1000)),
+                        mine: false,
+                        expires: None,
+                    });
                     bracket.abilities.break_reservation = true;
                     app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary, picked: Vec::new() });
                     app.hub.breaking = Some(4);
                     ("hub:break_confirm", "Ann has reserved Bracket.sc since".to_owned())
                 }
                 "save-refused" => {
-                    let holder = crate::parts_library::provider::Holder { id: Some("ann".into()), name: Some("Ann".into()), since, ..Default::default() };
+                    let holder =
+                        crate::parts_library::provider::Holder { id: Some("ann".into()), name: Some("Ann".into()), since, ..Default::default() };
                     let said = view_state::save_reserved(Some(&holder));
                     app.status = Some((said, app.status_now_ms(), true));
                     app.status_sticky_at = app.status.as_ref().map(|s| s.1);
@@ -691,10 +716,23 @@ fn staging_pictures() {
                 }
                 "step-ready" | "step-missing" => {
                     let bracket = app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 4).unwrap();
-                    let (state, error) = if scene == "step-ready" { ("ready", None) } else { ("missing", Some("the export failed: no solid body to write".to_owned())) };
-                    bracket.step = Some(solidcraft_engine::schema::hub_git::Step { path: "teams/example/Bracket.step".into(), state: state.into(), version: Some(4), error });
+                    let (state, error) = if scene == "step-ready" {
+                        ("ready", None)
+                    } else {
+                        ("missing", Some("the export failed: no solid body to write".to_owned()))
+                    };
+                    bracket.step = Some(solidcraft_engine::schema::hub_git::Step {
+                        path: "teams/example/Bracket.step".into(),
+                        state: state.into(),
+                        version: Some(4),
+                        error,
+                    });
                     app.hub.details = Some(details::Details { node: 4, since: 0.0, tab: details::Tab::Summary, picked: Vec::new() });
-                    if scene == "step-ready" { ("hub:step_download", tr!("hub.step_download").to_owned()) } else { ("hub:step", "STEP missing: the export failed".to_owned()) }
+                    if scene == "step-ready" {
+                        ("hub:step_download", tr!("hub.step_download").to_owned())
+                    } else {
+                        ("hub:step", "STEP missing: the export failed".to_owned())
+                    }
                 }
                 _ => {
                     let bracket = app.hub.hubs[0].nodes.iter_mut().find(|n| n.id == 4).unwrap();
@@ -709,10 +747,11 @@ fn staging_pictures() {
             let mut image = None;
             let mut labels = Vec::new();
             for frame in 0..20 {
-                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
-                    app.logic(ui.ctx());
-                    app.ui(ui);
-                });
+                let mut output =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
+                        app.logic(ui.ctx());
+                        app.ui(ui);
+                    });
                 test_textures_update(&mut textures, &output.textures_delta);
                 output.textures_delta.clear();
                 if frame == 19 {

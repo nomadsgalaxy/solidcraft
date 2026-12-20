@@ -43,7 +43,11 @@ impl Teams {
             for m in members.as_array().into_iter().flatten() {
                 let Some(login) = m["login"].as_str().filter(|l| host::valid_name(l)) else { continue };
                 let email = m["email"].as_str().unwrap_or("").to_lowercase();
-                let user = (!email.is_empty()).then(|| d.by_email(&email)).flatten().map(str::to_string).or_else(|| d.users.contains_key(login).then(|| login.to_string()));
+                let user = (!email.is_empty())
+                    .then(|| d.by_email(&email))
+                    .flatten()
+                    .map(str::to_string)
+                    .or_else(|| d.users.contains_key(login).then(|| login.to_string()));
                 let current = user.as_ref().and_then(|u| d.teams.get(tid).and_then(|t| t.members.get(u)).copied());
                 let entry = out.entry(login.to_string()).or_insert_with(|| {
                     json!({"login": login, "name": m["full_name"].as_str().filter(|n| !n.is_empty()).unwrap_or(login), "user": user, "role": super::super::enum_name(&role), "host_team": name, "current": current.map(|r| super::super::enum_name(&r))})
@@ -133,7 +137,9 @@ impl Teams {
                 })
             })
             .collect();
-        Ok(json!({"host": h.id, "host_name": h.name.clone().unwrap_or_else(|| h.hostname().to_string()), "orgs": out, "as": if who.own { "you" } else { "service" }}))
+        Ok(
+            json!({"host": h.id, "host_name": h.name.clone().unwrap_or_else(|| h.hostname().to_string()), "orgs": out, "as": if who.own { "you" } else { "service" }}),
+        )
     }
 
     /// `POST /api/v1/admin/git/import {host, picks: [{org, repos: [name…], people: bool}]}`: makes
@@ -150,7 +156,11 @@ impl Teams {
         for pick in picks {
             let org = pick["org"].as_str().filter(|o| host::valid_name(o)).ok_or_else(|| bad("each pick names an `org`"))?;
             let tid = id_for(org).ok_or_else(|| bad(format!("`{org}` makes no team id")))?;
-            let full = h.orgs(who.token.as_deref()).ok().and_then(|os| os.into_iter().find(|o| o.name == org)).map_or_else(|| org.to_string(), |o| o.full_name);
+            let full = h
+                .orgs(who.token.as_deref())
+                .ok()
+                .and_then(|os| os.into_iter().find(|o| o.name == org))
+                .map_or_else(|| org.to_string(), |o| o.full_name);
             let exists = self.dir.lock().map_err(|_| broken())?.teams.contains_key(&tid);
             if !exists && let Err(e) = self.team_create(env, c, &json!({"id": tid, "name": full}), None) {
                 results.push(json!({"org": org, "team": tid, "ok": false, "error": e.message}));

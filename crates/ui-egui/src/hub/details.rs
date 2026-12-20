@@ -99,7 +99,8 @@ pub(super) fn show(hub: &mut HubState, anchor: &Response, item: Rect, arrow: Opt
             };
         });
     // Reserving, releasing or making a version current keeps the card open: it shows the result.
-    let keep = matches!(act, None | Some(Act::Reserve(_) | Act::Release(_) | Act::Break(_) | Act::StepDownload(..) | Act::Promote(..) | Act::Request(_)));
+    let keep =
+        matches!(act, None | Some(Act::Reserve(_) | Act::Release(_) | Act::Break(_) | Act::StepDownload(..) | Act::Promote(..) | Act::Request(_)));
     match &mut hub.details {
         Some(details) if open && keep => {
             details.tab = tab;
@@ -166,8 +167,12 @@ fn reservation_buttons(ui: &mut Ui, node: &Node) -> Option<Act> {
     ui.horizontal_wrapped(|ui| {
         for choice in choices {
             let (label, tip, style, handle, chosen) = match &choice {
-                Choice::Reserve => (tr!("hub.reserve"), tr!("hub.reserve_tip").to_owned(), ui_kit::Button::Small, "hub:reserve", Act::Reserve(node.id)),
-                Choice::Release => (tr!("hub.release"), tr!("hub.release_tip").to_owned(), ui_kit::Button::Small, "hub:release", Act::Release(node.id)),
+                Choice::Reserve => {
+                    (tr!("hub.reserve"), tr!("hub.reserve_tip").to_owned(), ui_kit::Button::Small, "hub:reserve", Act::Reserve(node.id))
+                }
+                Choice::Release => {
+                    (tr!("hub.release"), tr!("hub.release_tip").to_owned(), ui_kit::Button::Small, "hub:release", Act::Release(node.id))
+                }
                 Choice::Break { holder } => (
                     tr!("hub.break_reservation"),
                     tr!("hub.break_reservation_tip", name = holder),

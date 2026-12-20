@@ -26,7 +26,11 @@ fn run(_: &mut Session, value: &Value) -> Result<Value> {
             }
             None
         }
-        Request::GitHosts { hub } | Request::GitReviews { hub } | Request::GitStatus { hub, .. } | Request::GitPull { hub, .. } | Request::GitUnlink { hub, .. } => Some(hub),
+        Request::GitHosts { hub }
+        | Request::GitReviews { hub }
+        | Request::GitStatus { hub, .. }
+        | Request::GitPull { hub, .. }
+        | Request::GitUnlink { hub, .. } => Some(hub),
         Request::GitSync { hub, message, .. } => {
             if message.as_ref().is_some_and(|m| m.chars().take(501).count() > 500 || m.chars().any(|c| c.is_control() && c != '\n')) {
                 return Err(bad("hub.action", "a sync message is at most 500 characters"));
@@ -68,7 +72,11 @@ fn run(_: &mut Session, value: &Value) -> Result<Value> {
             Some(hub)
         }
         Request::StepDownload { hub, node, path } => {
-            if !bounded(node, 4096) || !bounded(path, 4096) || !path.to_ascii_lowercase().ends_with(".step") || !std::path::Path::new(path).is_absolute() {
+            if !bounded(node, 4096)
+                || !bounded(path, 4096)
+                || !path.to_ascii_lowercase().ends_with(".step")
+                || !std::path::Path::new(path).is_absolute()
+            {
                 return Err(bad("hub.action", "give the design and an absolute path ending in .step"));
             }
             Some(hub)

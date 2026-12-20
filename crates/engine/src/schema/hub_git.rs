@@ -336,19 +336,28 @@ mod tests {
     fn calls_are_the_documented_ones() {
         assert_eq!(status("teams/research/gear box").endpoint, "/git/status/teams/research/gear%20box?fetch=1");
         assert_eq!(sync("teams/r/g", Some("  ")).body, Some(json!({"message": null})));
-        assert_eq!(link("teams/r/g", Some("cad"), "research/g", None).map(|c| (c.method, c.endpoint)), Some(("PUT", "/teams/r/projects/g/git".into())));
+        assert_eq!(
+            link("teams/r/g", Some("cad"), "research/g", None).map(|c| (c.method, c.endpoint)),
+            Some(("PUT", "/teams/r/projects/g/git".into()))
+        );
         assert!(link("teams/r/g/sub", None, "x", None).is_none() && unlink("users/ann").is_none());
         assert_eq!(team_of("teams/research/gearbox"), Some("research"));
         assert_eq!(repos("cad", "research").endpoint, "/git/hosts/cad/repos?team=research");
         assert_eq!(token("cad", None).method, "DELETE");
-        assert_eq!(review("teams/r/g", "work/ann", "send_back", Some("thin")).body, Some(json!({"branch":"work/ann","action":"send_back","note":"thin"})));
+        assert_eq!(
+            review("teams/r/g", "work/ann", "send_back", Some("thin")).body,
+            Some(json!({"branch":"work/ann","action":"send_back","note":"thin"}))
+        );
         assert_eq!(compare("teams/r/g/a.sc", version_value("3"), version_value("theirs")).body, Some(json!({"a": 3, "b": "theirs"})));
         assert_eq!(compare_review("a.sc", "work/ann").body, Some(json!({"a": "main", "b": "review:work/ann"})));
         assert_eq!(reserve_on_open("teams/r/a.sc").endpoint, "/reservations/teams/r/a.sc?open=true");
         assert_eq!(release_mine("teams/r/a.sc").endpoint, "/reservations/teams/r/a.sc?mine=true");
         assert_eq!(note_query(Some("Thicker wall & lid")), "?note=Thicker%20wall%20%26%20lid");
         assert_eq!(note_query(Some(&"é".repeat(600))).matches("%C3%A9").count(), MAX_NOTE);
-        let open: OpenReply = serde_json::from_value(json!({"opened": "edit", "reserve_on_open": true, "reserved_by": {"id": "ann", "mine": true, "since": 1, "expires": null}})).unwrap();
+        let open: OpenReply = serde_json::from_value(
+            json!({"opened": "edit", "reserve_on_open": true, "reserved_by": {"id": "ann", "mine": true, "since": 1, "expires": null}}),
+        )
+        .unwrap();
         assert!(open.holds() && !open.read_only());
     }
 }

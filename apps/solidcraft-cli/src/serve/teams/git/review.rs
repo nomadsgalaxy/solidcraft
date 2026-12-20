@@ -105,7 +105,8 @@ impl Teams {
         let rev = if side == "main" { st.synced.clone() } else { r.object(&format!("refs/remotes/origin/{branch}")) };
         let rev = rev.ok_or_else(|| HttpError::new(404, format!("{rel}: not on {branch}")))?;
         let tmp = r.git_dir.join("compare.tmp");
-        r.to_file(&["cat-file", "--filters", &format!("{rev}:{inside}")], &tmp).map_err(|_| HttpError::new(404, format!("{rel}: not on {branch}")))?;
+        r.to_file(&["cat-file", "--filters", &format!("{rev}:{inside}")], &tmp)
+            .map_err(|_| HttpError::new(404, format!("{rel}: not on {branch}")))?;
         let bytes = std::fs::read(&tmp).map_err(internal);
         let _ = std::fs::remove_file(&tmp);
         bytes
@@ -119,8 +120,11 @@ impl Teams {
             return None;
         }
         let r = self.repo(root, tid, pid, None);
-        let moved: Vec<&str> = rv.files.iter().filter(|f| r.object(&format!("{base}:{f}")) != r.object(&format!("{main}:{f}"))).map(String::as_str).collect();
-        (!moved.is_empty()).then(|| format!("{} changed on {} since this change started; the author syncs again to bring it up to date", moved.join(", "), "the branch"))
+        let moved: Vec<&str> =
+            rv.files.iter().filter(|f| r.object(&format!("{base}:{f}")) != r.object(&format!("{main}:{f}"))).map(String::as_str).collect();
+        (!moved.is_empty()).then(|| {
+            format!("{} changed on {} since this change started; the author syncs again to bring it up to date", moved.join(", "), "the branch")
+        })
     }
 
     /// `GET /api/v1/git/reviews`: the open reviews the caller may act on (approvers) or made.
@@ -195,7 +199,11 @@ impl Teams {
                 }
                 let api = |m: &str, p: String, b: Value| h.send(m, &p, token.as_deref(), Some(&b));
                 // An approval on the host records who approved; the author can't approve their own.
-                let _ = api("POST", format!("repos/{}/pulls/{n}/reviews", link.repo), json!({"event": "APPROVED", "body": format!("Approved in SolidCraft by {name}")}));
+                let _ = api(
+                    "POST",
+                    format!("repos/{}/pulls/{n}/reviews", link.repo),
+                    json!({"event": "APPROVED", "body": format!("Approved in SolidCraft by {name}")}),
+                );
                 let merge = json!({"Do": "merge", "merge_message_field": format!("Merge {} (approved by {name})", rv.branch)});
                 // Right after a push the host is still working out whether the pull request
                 // merges, and answers 405 until it knows: wait a little for it.
@@ -231,7 +239,12 @@ impl Teams {
                     return Err(bad(format!("say why it goes back (a note of 1 to {MAX_NOTE} characters)")));
                 }
                 if let (Some(n), Some(_)) = (number, token.as_deref()) {
-                    let _ = h.send("POST", &format!("repos/{}/issues/{n}/comments", link.repo), token.as_deref(), Some(&json!({"body": format!("Sent back by {name}: {note}")})));
+                    let _ = h.send(
+                        "POST",
+                        &format!("repos/{}/issues/{n}/comments", link.repo),
+                        token.as_deref(),
+                        Some(&json!({"body": format!("Sent back by {name}: {note}")})),
+                    );
                 }
                 if let Some(x) = st.reviews.iter_mut().find(|r| r.branch == branch) {
                     x.state = "sent_back".into();
@@ -244,7 +257,8 @@ impl Teams {
                     return Err(forbidden("only its author (or an admin) withdraws a change"));
                 }
                 if let Some(n) = number {
-                    h.send("PATCH", &format!("repos/{}/pulls/{n}", link.repo), token.as_deref(), Some(&json!({"state": "closed"}))).map_err(upstream)?;
+                    h.send("PATCH", &format!("repos/{}/pulls/{n}", link.repo), token.as_deref(), Some(&json!({"state": "closed"})))
+                        .map_err(upstream)?;
                 }
                 st.reviews.retain(|r| r.branch != branch);
                 self.release_review(env, &mut st, &h, &link, &prefix, &rv);

@@ -573,8 +573,11 @@ impl Teams {
                 } else {
                     "someone you can't see".to_string()
                 };
-                Err(HttpError::new(423, format!("{rel}: reserved by {who} since {}; ask them (or a manager) to release it, or save a copy", utc(r.since)))
-                    .with_code("reserved"))
+                Err(HttpError::new(
+                    423,
+                    format!("{rel}: reserved by {who} since {}; ask them (or a manager) to release it, or save a copy", utc(r.since)),
+                )
+                .with_code("reserved"))
             }
             _ => {
                 drop(d);

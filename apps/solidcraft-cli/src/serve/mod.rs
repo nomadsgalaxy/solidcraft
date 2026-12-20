@@ -1064,7 +1064,8 @@ fn teams_answer(
                 let note = head.query.iter().find(|(k, _)| k == "note").map_or("", |(_, v)| v.as_str());
                 let saved = match (saved, staged.into_inner()) {
                     (Ok(r), Some(s)) => {
-                        match t.after_save(env.root, c, rel, &s, r.headers.iter().find(|(k, _)| *k == "ETag").map(|(_, v)| v.clone()), release, note) {
+                        match t.after_save(env.root, c, rel, &s, r.headers.iter().find(|(k, _)| *k == "ETag").map(|(_, v)| v.clone()), release, note)
+                        {
                             Ok(Some(n)) => Ok(r.with("X-SolidCraft-Version", n.to_string())),
                             Ok(None) => Ok(r),
                             // Saved, but its version wasn't kept: say so rather than lose it quietly.

@@ -298,7 +298,9 @@ impl Teams {
         std::fs::create_dir_all(&dir).map_err(internal)?;
         let tmp = dir.join("state.json.tmp");
         let bytes = serde_json::to_vec_pretty(s).map_err(internal)?;
-        std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join(STATE))).map_err(|e| internal(format!("could not keep the Git state: {e}")))
+        std::fs::write(&tmp, bytes)
+            .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)))
+            .map_err(|e| internal(format!("could not keep the Git state: {e}")))
     }
 
     /// The repository behind project `tid/pid`, as `who` reaches the host.
@@ -331,20 +333,21 @@ impl Teams {
 
     /// `GET /api/v1/git/hosts`: the hosts, and whether the caller keeps a token for each.
     pub(super) fn git_hosts(&self, c: &Caller) -> Result<Value, HttpError> {
-        Ok(json!(self
-            .git
-            .config
-            .hosts
-            .iter()
-            .map(|h| {
-                let mine = self.git.tokens.get(&c.id, &h.id);
-                json!({
-                    "id": h.id, "name": h.name.clone().unwrap_or_else(|| h.hostname().to_string()), "url": h.base(), "kind": h.kind,
-                    "token": mine.is_some(), "login": mine.and_then(|k| k.login), "service": h.service().is_some(),
-                    "lfs": self.lfs_here(),
+        Ok(json!(
+            self.git
+                .config
+                .hosts
+                .iter()
+                .map(|h| {
+                    let mine = self.git.tokens.get(&c.id, &h.id);
+                    json!({
+                        "id": h.id, "name": h.name.clone().unwrap_or_else(|| h.hostname().to_string()), "url": h.base(), "kind": h.kind,
+                        "token": mine.is_some(), "login": mine.and_then(|k| k.login), "service": h.service().is_some(),
+                        "lfs": self.lfs_here(),
+                    })
                 })
-            })
-            .collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        ))
     }
 
     /// `PUT /api/v1/git/hosts/{host}/token {token}`: keep the caller's own token for a host, checked
@@ -454,7 +457,10 @@ impl Teams {
                 if !full.split_once('/').is_some_and(|(o, n)| host::valid_name(o) && host::valid_name(n)) {
                     return Err(bad("`repo` is owner/name: letters, digits, -, _ and ."));
                 }
-                let hid = super::arg(args, "host").map(str::to_string).or_else(|| team_org.as_ref().map(|o| o.host.clone())).ok_or_else(|| bad("`host` is required"))?;
+                let hid = super::arg(args, "host")
+                    .map(str::to_string)
+                    .or_else(|| team_org.as_ref().map(|o| o.host.clone()))
+                    .ok_or_else(|| bad("`host` is required"))?;
                 let h = self.git_host(&hid)?.clone();
                 let branch = super::arg(args, "branch").unwrap_or("").to_string();
                 Some(self.git_setup(env, c, &tid, &pid, &h, &full, &branch)?)
@@ -527,7 +533,11 @@ impl Teams {
             let mut st = State { lockable: self.locks_reachable(h, full, &who), ..State::default() };
             match remote {
                 Some(_) if has_files => {
-                    return Err(HttpError::new(409, format!("teams/{tid}/{pid} already has files and {full} has commits: import the repository as a new project instead")).with_code("both_have_files"));
+                    return Err(HttpError::new(
+                        409,
+                        format!("teams/{tid}/{pid} already has files and {full} has commits: import the repository as a new project instead"),
+                    )
+                    .with_code("both_have_files"));
                 }
                 Some(head) => {
                     r.git(&["update-ref", &format!("refs/heads/{branch}"), &head]).map_err(internal)?;
@@ -768,8 +778,12 @@ impl Teams {
         }
         // Reviews merged or closed on the host (or that landed some other way) are done.
         self.reviews_done_on_host(env, &mut st, &h, link, &prefix, &who);
-        let landed: Vec<Review> =
-            st.reviews.iter().filter(|rv| remote.as_ref().is_some_and(|m| r.git(&["merge-base", "--is-ancestor", &rv.head, m]).is_ok())).cloned().collect();
+        let landed: Vec<Review> = st
+            .reviews
+            .iter()
+            .filter(|rv| remote.as_ref().is_some_and(|m| r.git(&["merge-base", "--is-ancestor", &rv.head, m]).is_ok()))
+            .cloned()
+            .collect();
         for rv in landed {
             st.reviews.retain(|x| x.branch != rv.branch);
             self.release_review(env, &mut st, &h, link, &prefix, &rv);
@@ -794,7 +808,14 @@ impl Teams {
         } else {
             None
         };
-        Ok(Theirs { commit: info.commit.clone(), hash, author: info.author.clone(), email: info.email.clone(), time: info.time, message: info.message.clone() })
+        Ok(Theirs {
+            commit: info.commit.clone(),
+            hash,
+            author: info.author.clone(),
+            email: info.email.clone(),
+            time: info.time,
+            message: info.message.clone(),
+        })
     }
 
     /// Brings `p` in from `remote`: one version per commit since `base` that touched it, oldest
@@ -844,7 +865,14 @@ impl Teams {
             if new && let Some(u) = &by {
                 self.set_owner_if_new(rel, u);
             }
-            self.act(by.as_deref().unwrap_or("git"), if new { "upload" } else { "save" }, rel, None, json!({"commit": c.commit, "author": c.author}), Vec::new());
+            self.act(
+                by.as_deref().unwrap_or("git"),
+                if new { "upload" } else { "save" },
+                rel,
+                None,
+                json!({"commit": c.commit, "author": c.author}),
+                Vec::new(),
+            );
         }
         let _ = std::fs::remove_file(&tmp);
         Ok(())
@@ -1035,7 +1063,10 @@ impl Teams {
         let out = r.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"]).map_err(internal)?;
         let held: BTreeSet<&str> = st.conflicts.iter().map(|c| c.path.as_str()).chain(st.skipped.keys().map(String::as_str)).collect();
         let locked_by_others: BTreeSet<&str> = st.locks.iter().filter(|l| l.ours.is_none()).map(|l| l.path.as_str()).collect();
-        Ok(run::porcelain(&out).into_iter().filter(|(_, p)| run::safe_path(p) && !held.contains(p.as_str()) && !locked_by_others.contains(p.as_str())).collect())
+        Ok(run::porcelain(&out)
+            .into_iter()
+            .filter(|(_, p)| run::safe_path(p) && !held.contains(p.as_str()) && !locked_by_others.contains(p.as_str()))
+            .collect())
     }
 
     /// `POST /api/v1/git/sync/{project} {message?}`: pull, then send every change made here since
@@ -1171,7 +1202,10 @@ impl Teams {
         let mut l = line("git.sync", &prefix);
         l.insert("team".into(), json!(tid));
         l.insert("actor".into(), json!(c.id));
-        l.insert("after".into(), json!({"commit": built.head, "files": built.files, "review": review, "as": if who.own { "own" } else { "service" }}));
+        l.insert(
+            "after".into(),
+            json!({"commit": built.head, "files": built.files, "review": review, "as": if who.own { "own" } else { "service" }}),
+        );
         self.audit.append(l, now()).map_err(internal)?;
         self.act(&c.id, "sync", &prefix, None, json!({"files": built.files.len(), "review": review}), Vec::new());
         let mut v = self.status_json(env, c, tid, pid, link, &st)?;
@@ -1202,17 +1236,21 @@ impl Teams {
                     .chain(files.iter().cloned())
                     .collect();
                 let body = format!("Changes from {}, waiting for approval: {}", who.login, merged.into_iter().collect::<Vec<_>>().join(", "));
-                h.send("PATCH", &format!("repos/{}/pulls/{n}", link.repo), Some(token), Some(&json!({"body": body}))).ok().map(|(_, v)| v).unwrap_or(p)
+                h.send("PATCH", &format!("repos/{}/pulls/{n}", link.repo), Some(token), Some(&json!({"body": body})))
+                    .ok()
+                    .map(|(_, v)| v)
+                    .unwrap_or(p)
             }
-            None => h
-                .send(
+            None => {
+                h.send(
                     "POST",
                     &format!("repos/{}/pulls", link.repo),
                     Some(token),
                     Some(&json!({"title": format!("Changes from {}", who.login), "head": branch, "base": link.branch, "body": body})),
                 )
                 .ok()?
-                .1,
+                .1
+            }
         };
         Some((pr["number"].as_u64(), pr["html_url"].as_str().map(str::to_string)))
     }
@@ -1351,7 +1389,11 @@ impl Teams {
                 ix.git(&["update-index", "--force-remove", "--", f]).map_err(internal)?;
             }
         }
-        let msg = if message.is_empty() { format!("Sync from SolidCraft ({} file{})", changed.len(), if changed.len() == 1 { "" } else { "s" }) } else { message.to_string() };
+        let msg = if message.is_empty() {
+            format!("Sync from SolidCraft ({} file{})", changed.len(), if changed.len() == 1 { "" } else { "s" })
+        } else {
+            message.to_string()
+        };
         let last = self.commit(&ix, head.as_deref(), &msg, (&sync_name, &sync_email, now()), (&sync_name, &sync_email))?;
         let _ = std::fs::remove_file(&index);
         let _ = env;
@@ -1404,7 +1446,8 @@ impl Teams {
                 let low = e.to_lowercase();
                 if low.contains("protected") || low.contains("not allowed to push") {
                     Err(Push::Protected)
-                } else if low.contains("non-fast-forward") || low.contains("fetch first") || low.contains("[rejected]") || low.contains("stale info") {
+                } else if low.contains("non-fast-forward") || low.contains("fetch first") || low.contains("[rejected]") || low.contains("stale info")
+                {
                     Err(Push::Moved)
                 } else if low.contains("lock") {
                     Err(Push::Other(format!("the host refused the push because of a lock: {e}")))
@@ -1504,7 +1547,9 @@ impl Teams {
         let blob = self.git_theirs_blob(&rel).ok_or_else(|| HttpError::new(404, format!("{rel}: no incoming version")))?;
         let file = std::fs::File::open(&blob).map_err(internal)?;
         let len = file.metadata().map(|m| m.len()).map_err(internal)?;
-        Ok(Response { status: 200, headers: Vec::new(), body: Body::File(file, len) }.with("Content-Type", "application/octet-stream").with("Cache-Control", "no-store"))
+        Ok(Response { status: 200, headers: Vec::new(), body: Body::File(file, len) }
+            .with("Content-Type", "application/octet-stream")
+            .with("Cache-Control", "no-store"))
     }
 
     /// What a file's item and listing row add when its project is linked: its conflict, and an LFS
@@ -1529,7 +1574,9 @@ impl Teams {
         let st = self.load_state(&tid, &pid);
         let mine = self.git.tokens.get(&c.id, &link.host).and_then(|k| k.login);
         match st.locks.iter().find(|l| l.path == inside && l.ours.as_deref() != Some(c.id.as_str()) && Some(&l.owner) != mine.as_ref()) {
-            Some(l) => Err(HttpError::new(423, format!("{rel}: locked in Git by {}; ask them to release it, or save a copy", l.owner)).with_code("reserved")),
+            Some(l) => {
+                Err(HttpError::new(423, format!("{rel}: locked in Git by {}; ask them to release it, or save a copy", l.owner)).with_code("reserved"))
+            }
             None => Ok(()),
         }
     }
@@ -1619,7 +1666,10 @@ mod tests {
 
     #[test]
     fn conflict_copies_are_named_for_who_and_when() {
-        assert_eq!(conflict_name("teams/t/p/sub/gear.solidcraft", "Ann Lee", 1_766_102_400), "teams/t/p/sub/gear (conflict, Ann Lee, 2025-12-19).solidcraft");
+        assert_eq!(
+            conflict_name("teams/t/p/sub/gear.solidcraft", "Ann Lee", 1_766_102_400),
+            "teams/t/p/sub/gear (conflict, Ann Lee, 2025-12-19).solidcraft"
+        );
         assert_eq!(conflict_name("README", "a/b:c", 0), "README (conflict, abc, 1970-01-01)");
     }
 

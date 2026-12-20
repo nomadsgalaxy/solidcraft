@@ -115,7 +115,9 @@ impl Config {
             if !seen.insert(&h.id) {
                 return Err(format!("host `{}` is named twice", h.id));
             }
-            if !(h.url.starts_with("https://") || h.url.starts_with("http://") || h.url.starts_with("file:///")) || h.url.contains(['@', ' ', '?', '#']) {
+            if !(h.url.starts_with("https://") || h.url.starts_with("http://") || h.url.starts_with("file:///"))
+                || h.url.contains(['@', ' ', '?', '#'])
+            {
                 return Err(format!("host `{}`: url is http(s)://name[:port][/path] (or file:///folder), without a user or query", h.id));
             }
             if !h.review_prefix.is_empty() && !h.review_prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.')) {
@@ -240,7 +242,10 @@ impl Host {
         let body = r.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(fail)?;
         let said = || serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or_default();
         match status {
-            200..=299 => Ok((status, if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).map_err(|e| format!("{}: not JSON: {e}", self.id))? })),
+            200..=299 => Ok((
+                status,
+                if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).map_err(|e| format!("{}: not JSON: {e}", self.id))? },
+            )),
             401 | 403 => Err(format!("{} refused (HTTP {status}) {}", self.id, said())),
             404 => Err(format!("{}: not found", self.id)),
             409 => Err(format!("{}: conflict: {}", self.id, said())),

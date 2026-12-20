@@ -46,7 +46,12 @@ pub(crate) fn paint_mark(painter: &egui::Painter, centre: Pos2, size: f32, ink: 
     let at = |x: f32, y: f32| centre + vec2(x * s, y * s);
     let stroke = Stroke::new(1.4 * s.max(0.75), ink);
     painter.line_segment([at(-3.5, -5.0), at(-3.5, 5.0)], stroke);
-    painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke([at(-3.5, 2.5), at(3.5, 2.5), at(3.5, -2.5)], false, Color32::TRANSPARENT, stroke));
+    painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+        [at(-3.5, 2.5), at(3.5, 2.5), at(3.5, -2.5)],
+        false,
+        Color32::TRANSPARENT,
+        stroke,
+    ));
     for (x, y) in [(-3.5, -5.0), (-3.5, 5.0), (3.5, -3.5)] {
         painter.circle(at(x, y), 1.9 * s, ink, Stroke::NONE);
     }
@@ -63,7 +68,8 @@ pub(super) fn status_area(hub: &mut HubState, ui: &mut Ui, node: &Node) {
     let shown = view_of(hub, node);
     let mark = Rect::from_min_size(inner.min, Vec2::splat(18.0));
     paint_mark(ui.painter(), mark.center(), 16.0, t.accent);
-    let right = ui.painter().text(pos2(inner.right(), mark.center().y), Align2::RIGHT_CENTER, &shown.host, FontId::proportional(t.font_small), t.text_dim);
+    let right =
+        ui.painter().text(pos2(inner.right(), mark.center().y), Align2::RIGHT_CENTER, &shown.host, FontId::proportional(t.font_small), t.text_dim);
     let head = Rect::from_min_max(pos2(mark.right() + t.space_6, mark.top()), pos2(right.left() - t.space_6, mark.bottom()));
     ui_kit::paint_text(ui, head, &shown.title, ui_kit::type_face::semibold(t.font_label), t.text, false);
     let mut y = mark.bottom() + t.space_2;
@@ -73,7 +79,8 @@ pub(super) fn status_area(hub: &mut HubState, ui: &mut Ui, node: &Node) {
         y = line.bottom();
     }
     let controls = Rect::from_min_max(pos2(inner.left(), y + t.space_6), pos2(inner.right(), y + t.space_6 + t.control_height));
-    let mut row = ui.new_child(egui::UiBuilder::new().id_salt("sc_hub_git_controls").max_rect(controls).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let mut row = ui
+        .new_child(egui::UiBuilder::new().id_salt("sc_hub_git_controls").max_rect(controls).layout(egui::Layout::right_to_left(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = t.space_6;
     let pull = ui_kit::button(&mut row, tr!("hub.git_pull"), ui_kit::Button::Enabled(shown.can_pull)).backing_on_hover_text(tr!("hub.git_pull_tip"));
     crate::scenario::publish_target("hub:git_pull", pull.rect);
@@ -112,14 +119,19 @@ pub(super) fn summary(hub: &HubState, ui: &mut Ui, node: &Node) -> Option<Act> {
                 let Some(id) = hub.identity() else { return };
                 ui.horizontal_wrapped(|ui| {
                     for choice in &conflict.choices {
-                        let r = ui_kit::button(ui, choice.label, if choice.enabled { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) }).backing_on_hover_text(choice.tip);
+                        let r = ui_kit::button(ui, choice.label, if choice.enabled { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) })
+                            .backing_on_hover_text(choice.tip);
                         crate::scenario::publish_target(choice.handle, r.rect);
                         if choice.enabled && r.clicked() {
                             act = Some(Act::Request(view::resolve_request(&id, node, choice.choice)));
                         }
                     }
-                    let r = ui_kit::button(ui, tr!("hub.git_compare"), if conflict.compare.is_some() { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) })
-                        .backing_on_hover_text(tr!("hub.git_compare_tip"));
+                    let r = ui_kit::button(
+                        ui,
+                        tr!("hub.git_compare"),
+                        if conflict.compare.is_some() { ui_kit::Button::Small } else { ui_kit::Button::Enabled(false) },
+                    )
+                    .backing_on_hover_text(tr!("hub.git_compare_tip"));
                     crate::scenario::publish_target("hub:git_compare", r.rect);
                     if let Some(current) = &conflict.compare
                         && r.clicked()
@@ -162,22 +174,24 @@ pub(super) fn reviews(hub: &mut HubState, ui: &mut Ui) {
     egui::ScrollArea::vertical().id_salt("sc_hub_git_reviews").auto_shrink([false, false]).show(ui, |ui| {
         for review in &list {
             let shown = view::review_view(review);
-            egui::Frame::new()
-                .fill(t.card_fill)
-                .stroke(t.control_border_stroke(t.border))
-                .corner_radius(t.radius_md)
-                .inner_margin(t.space_8)
-                .show(ui, |ui| {
+            egui::Frame::new().fill(t.card_fill).stroke(t.control_border_stroke(t.border)).corner_radius(t.radius_md).inner_margin(t.space_8).show(
+                ui,
+                |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new(&shown.by).font(ui_kit::type_face::semibold(t.font_label)).color(t.text));
                     ui.label(egui::RichText::new(&shown.place).size(t.font_small).color(t.text_dim));
                     ui.add(egui::Label::new(egui::RichText::new(&shown.state.0).size(t.font_small).color(ink(shown.state.1))).wrap());
                     for (name, path) in &shown.files {
                         ui.horizontal(|ui| {
-                            let r = ui_kit::button(ui, tr!("hub.git_compare"), ui_kit::Button::Small).backing_on_hover_text(tr!("hub.git_review_compare_tip"));
+                            let r = ui_kit::button(ui, tr!("hub.git_compare"), ui_kit::Button::Small)
+                                .backing_on_hover_text(tr!("hub.git_review_compare_tip"));
                             crate::scenario::publish_target(&format!("hub:git_review_compare:{name}"), r.rect);
                             if r.clicked() {
-                                hub.ui_requests.push(Request::GitReviewCompare { hub: id.clone(), file: path.clone(), branch: review.branch.clone() });
+                                hub.ui_requests.push(Request::GitReviewCompare {
+                                    hub: id.clone(),
+                                    file: path.clone(),
+                                    branch: review.branch.clone(),
+                                });
                             }
                             ui.label(egui::RichText::new(name).size(t.font_label).color(t.text));
                         });
@@ -194,22 +208,25 @@ pub(super) fn reviews(hub: &mut HubState, ui: &mut Ui) {
                     let mut decision = None;
                     ui.horizontal_wrapped(|ui| {
                         if let Some(ok) = shown.approve {
-                            let r = ui_kit::button(ui, tr!("hub.git_approve"), if ok { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) })
-                                .backing_on_hover_text(tr!("hub.git_approve_tip"));
+                            let r =
+                                ui_kit::button(ui, tr!("hub.git_approve"), if ok { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) })
+                                    .backing_on_hover_text(tr!("hub.git_approve_tip"));
                             crate::scenario::publish_target("hub:git_approve", r.rect);
                             if r.clicked() {
                                 decision = Some("approve");
                             }
                         }
                         if shown.send_back {
-                            let r = ui_kit::button(ui, tr!("hub.git_send_back"), ui_kit::Button::Enabled(sendable)).backing_on_hover_text(tr!("hub.git_send_back_tip"));
+                            let r = ui_kit::button(ui, tr!("hub.git_send_back"), ui_kit::Button::Enabled(sendable))
+                                .backing_on_hover_text(tr!("hub.git_send_back_tip"));
                             crate::scenario::publish_target("hub:git_send_back", r.rect);
                             if r.clicked() {
                                 decision = Some("send_back");
                             }
                         }
                         if shown.withdraw {
-                            let r = ui_kit::button(ui, tr!("hub.git_withdraw"), ui_kit::Button::DangerOutlined).backing_on_hover_text(tr!("hub.git_withdraw_tip"));
+                            let r = ui_kit::button(ui, tr!("hub.git_withdraw"), ui_kit::Button::DangerOutlined)
+                                .backing_on_hover_text(tr!("hub.git_withdraw_tip"));
                             crate::scenario::publish_target("hub:git_withdraw", r.rect);
                             if r.clicked() {
                                 decision = Some("withdraw");
@@ -219,7 +236,8 @@ pub(super) fn reviews(hub: &mut HubState, ui: &mut Ui) {
                     if let Some(request) = decision.and_then(|d| view::review_request(&id, review, d, note.as_deref())) {
                         hub.ui_requests.push(request);
                     }
-                });
+                },
+            );
             ui.add_space(t.space_6);
         }
     });

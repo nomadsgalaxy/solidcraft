@@ -489,7 +489,9 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         row.label(error);
     }
     if hub.git.reviews_open {
-        let mut view = ui.new_child(UiBuilder::new().id_salt("git_reviews").max_rect(rest.shrink2(vec2(0.0, t.space_4))).layout(egui::Layout::top_down(egui::Align::Min)));
+        let mut view = ui.new_child(
+            UiBuilder::new().id_salt("git_reviews").max_rect(rest.shrink2(vec2(0.0, t.space_4))).layout(egui::Layout::top_down(egui::Align::Min)),
+        );
         git::reviews(hub, &mut view);
         return;
     }

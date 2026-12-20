@@ -130,7 +130,8 @@ pub(crate) fn open(app: &mut SolveApp, title: String, result: VersionCompare) ->
         return Err(tr!("library.unavailable").into());
     }
     app.home.open = false;
-    app.hub.compare = Some(CompareView { uid: app.session.uid, title, result, layout, framed: None, since: app.now, colours: palette(), legend: None });
+    app.hub.compare =
+        Some(CompareView { uid: app.session.uid, title, result, layout, framed: None, since: app.now, colours: palette(), legend: None });
     Ok(())
 }
 

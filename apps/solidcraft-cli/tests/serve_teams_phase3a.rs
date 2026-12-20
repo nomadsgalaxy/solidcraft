@@ -1041,7 +1041,11 @@ fn opening_to_edit_reserves_where_the_team_says_and_old_reservations_end() {
     let team = call(a, "ann", "GET", "/api/v1/teams/alpha", Value::Null).json();
     assert_eq!((team["reserve_on_open"].clone(), team["reservation_days"].clone()), (json!(false), json!(7)), "{team}");
     let first = open("ann").json();
-    assert_eq!((first["opened"].clone(), first["reserved_by"].clone(), first["reserve_on_open"].clone()), (json!("edit"), Value::Null, json!(false)), "{first}");
+    assert_eq!(
+        (first["opened"].clone(), first["reserved_by"].clone(), first["reserve_on_open"].clone()),
+        (json!("edit"), Value::Null, json!(false)),
+        "{first}"
+    );
 
     // On: opening to edit reserves; someone else then opens it read-only, told who has it.
     assert_eq!(call(a, "ann", "PATCH", "/api/v1/teams/alpha", json!({"reserve_on_open": true})).status, 403, "a worker can't change it");
