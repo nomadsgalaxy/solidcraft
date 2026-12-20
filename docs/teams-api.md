@@ -795,8 +795,12 @@ Both answer 200 with `Cache-Control: no-store`:
   `/mcp`, the way a personal token is sent.
 - Every refresh gives a new refresh token and ends the old one. Sending an old refresh token again
   is taken as theft: the device is revoked, and the app must sign in again (RFC 9700 §4.14). The
-  app refreshes one call at a time. If a refresh's answer is lost (the network dropped), the app
-  doesn't retry it: it signs in again.
+  app refreshes one call at a time.
+- If a refresh's answer is lost (the network dropped), the app may send the same refresh token once
+  more within 60 seconds. It gets the same answer again, the same new pair, and serve writes a
+  `refresh.replayed` audit line. That works once, only from the app that signed the device in, and
+  only while that pair is still the device's. A later try, a second try, or a try after a restart
+  is a reuse, and the device is revoked.
 - A device ends 30 days after its last refresh, or 90 days after sign-in, whichever comes first.
 
 #### Groups at every connect
@@ -844,8 +848,8 @@ It's listed and revoked where personal tokens are:
 - Disabling a user (`:disable`) deletes their devices with their tokens; `pats_revoked` counts both.
   Deleting a user does the same.
 
-Making a device (the code exchange) and revoking one are audit lines (`device.create`,
-`device.revoke`).
+Making a device (the code exchange), revoking one and answering a lost refresh again are audit
+lines (`device.create`, `device.revoke`, `refresh.replayed`).
 
 ### Behind a sign-in proxy
 
@@ -1007,7 +1011,8 @@ None of them needs admin tools.
 - the code exchange with another redirect URI, another client, a wrong verifier or a `plain`
   challenge is `invalid_grant`; a code used twice is refused and its device revoked; an expired code
   is refused;
-- a reused refresh token revokes the device; a revoked device's access token is 401 on its very next
+- a refresh token sent again straight after its refresh gets the same answer once (audited), and
+  a second time revokes the device; a revoked device's access token is 401 on its very next
   call; disabling the person ends their devices;
 - devices are listed with the person's tokens and in the admin console, and a device token can't
   make tokens or call admin-tools operations;

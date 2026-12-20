@@ -43,6 +43,9 @@ pub const ACCESS_SECS: u64 = 300;
 const DEVICE_IDLE_SECS: u64 = 30 * 24 * 3600;
 /// ...or this long after it signed in, whichever comes first.
 const DEVICE_MAX_SECS: u64 = 90 * 24 * 3600;
+/// How long after a refresh the refresh token before it still gets that refresh's answer, once:
+/// an app whose answer was lost on the network tries again instead of being signed out.
+const REFRESH_GRACE_SECS: u64 = 60;
 /// How stale a kept `last_used` may get before a use writes the file.
 const LAST_USED_EVERY: u64 = 3600;
 
@@ -229,6 +232,19 @@ pub struct Issued {
     pub refresh: String,
     /// The scopes it carries (`None`: everything its person may).
     pub scopes: Option<Vec<String>>,
+    /// The last refresh's answer given again, inside its grace window.
+    pub replayed: bool,
+}
+
+/// A refresh's answer, kept in memory only (never written) for its grace window.
+struct Answer {
+    /// The refresh token it answered.
+    previous: [u8; 32],
+    at: u64,
+    access: String,
+    refresh: String,
+    /// Given once already: a second try is a reuse.
+    replayed: bool,
 }
 
 fn pat_scopes(list: &[Pat], id: &str) -> Option<Vec<String>> {
@@ -248,6 +264,8 @@ pub enum Refused {
 pub struct Tokens {
     file: PathBuf,
     list: Mutex<Vec<Pat>>,
+    /// Each device's last refresh answer, by device id. Taken after `list`, never before.
+    answers: Mutex<std::collections::HashMap<String, Answer>>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -279,7 +297,7 @@ impl Tokens {
         if list.len() > MAX_TOKENS {
             return Err(format!("{}: more than {MAX_TOKENS} tokens", file.display()));
         }
-        Ok(Tokens { file, list: Mutex::new(list) })
+        Ok(Tokens { file, list: Mutex::new(list), answers: Mutex::default() })
     }
 
     /// Each token's person through `resolve`: a token made before its email joined a `[users.ID]`
@@ -360,7 +378,7 @@ impl Tokens {
         list.push(pat);
         self.save(&list)?;
         let scopes = pat_scopes(&list, &id);
-        Ok(Issued { id, user: who.id.clone(), access, refresh, scopes })
+        Ok(Issued { id, user: who.id.clone(), access, refresh, scopes, replayed: false })
     }
 
     /// New tokens for the device whose refresh token is `refresh`; the old ones stop working.
@@ -383,14 +401,18 @@ impl Tokens {
             }
             (current, reused)
         };
-        let user = {
+        let (user, app, again) = {
             let mut list = self.list.lock().map_err(|_| Refused::Unknown)?;
             match holder(&list) {
                 (_, Some(i)) => {
-                    let p = list.remove(i);
-                    // Signed out in memory either way; said so only once it's kept.
-                    self.save(&list).map_err(|_| Refused::Unknown)?;
-                    return Err(Refused::Reused(p.user, p.id));
+                    if let Some(again) = list.get(i).and_then(|p| self.replay(p, &given, client)) {
+                        (again.user.clone(), client.to_string(), Some(again))
+                    } else {
+                        let p = list.remove(i);
+                        // Signed out in memory either way; said so only once it's kept.
+                        self.save(&list).map_err(|_| Refused::Unknown)?;
+                        return Err(Refused::Reused(p.user, p.id));
+                    }
                 }
                 (Some(i), None) => {
                     let p = list.get(i).ok_or(Refused::Unknown)?;
@@ -399,14 +421,22 @@ impl Tokens {
                         // Another app holding this one's refresh token: not a refresh this server gives.
                         return Err(Refused::Unknown);
                     }
-                    (p.user.clone(), app)
+                    (p.user.clone(), app, None)
                 }
                 (None, None) => return Err(Refused::Unknown),
             }
         };
-        let (user, app) = user;
         let active = active(&user, &app);
         let mut list = self.list.lock().map_err(|_| Refused::Unknown)?;
+        if let Some(again) = again {
+            if active {
+                return Ok(again);
+            }
+            // No longer allowed: ended, as a refresh would have.
+            list.retain(|p| p.id != again.id);
+            self.save(&list).map_err(|_| Refused::Unknown)?;
+            return Err(Refused::Unknown);
+        }
         // Looked up again: the table may have changed while the directory was asked.
         let (Some(i), None) = holder(&list) else { return Err(Refused::Unknown) };
         let t = now();
@@ -423,9 +453,40 @@ impl Tokens {
         p.expires = (t + DEVICE_IDLE_SECS).min(signed_in + DEVICE_MAX_SECS);
         p.last_used = Some(t);
         p.device = Some(Device { access_expires: t + ACCESS_SECS, refresh: hex(&digest(&new_refresh)), previous: Some(hex(&given)), signed_in });
-        let issued = Issued { id: p.id.clone(), user: p.user.clone(), access, refresh: new_refresh, scopes: p.scopes.clone() };
+        let issued = Issued { id: p.id.clone(), user: p.user.clone(), access, refresh: new_refresh, scopes: p.scopes.clone(), replayed: false };
         self.save(&list).map_err(|_| Refused::Unknown)?;
+        if let Ok(mut answers) = self.answers.lock() {
+            answers.retain(|_, a| a.at + REFRESH_GRACE_SECS >= t);
+            let answer = Answer { previous: given, at: t, access: issued.access.clone(), refresh: issued.refresh.clone(), replayed: false };
+            answers.insert(issued.id.clone(), answer);
+        }
         Ok(issued)
+    }
+
+    /// The last refresh's answer again, for `p`'s refresh token before its current one: only
+    /// within the grace window, from the app that signed it in, once, and while that answer's
+    /// tokens are still the device's. A device revoked for any reason has left the table, so it
+    /// never gets here.
+    fn replay(&self, p: &Pat, given: &[u8; 32], client: &str) -> Option<Issued> {
+        let d = p.device.as_ref()?;
+        let app = p.client.as_deref().unwrap_or(super::oauth::CLIENT_ID);
+        let mut answers = self.answers.lock().ok()?;
+        let a = answers.get_mut(&p.id)?;
+        let t = now();
+        let current =
+            unhex(&p.digest).is_some_and(|x| same(&x, &digest(&a.access))) && unhex(&d.refresh).is_some_and(|x| same(&x, &digest(&a.refresh)));
+        if a.replayed || app != client || !same(&a.previous, given) || t > a.at + REFRESH_GRACE_SECS || p.expires <= t || !current {
+            return None;
+        }
+        a.replayed = true;
+        Some(Issued {
+            id: p.id.clone(),
+            user: p.user.clone(),
+            access: a.access.clone(),
+            refresh: a.refresh.clone(),
+            scopes: p.scopes.clone(),
+            replayed: true,
+        })
     }
 
     /// Revoke the device any of whose tokens (access, refresh or the refresh before) is `token`;
@@ -595,6 +656,49 @@ mod tests {
         again.revoke("ann@example.com", id).unwrap();
         assert_eq!(again.find(&secret), None);
         assert!(tokens.create(&ann, "", false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_refresh_answer_is_given_again_once_and_only_inside_its_window() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-grace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = Tokens::open(&dir).unwrap();
+        let ann = Identity { id: "ann@example.com".into(), email: None, source: Source::Proxy, groups: Vec::new() };
+        let app = crate::serve::oauth::CLIENT_ID;
+        let yes = |_: &str, _: &str| true;
+        let rotated = || {
+            let first = tokens.create_device(&ann, "laptop", app, None).unwrap();
+            let new = tokens.refresh(&first.refresh, app, yes).unwrap();
+            assert!(!new.replayed);
+            (first, new)
+        };
+        // Inside the window: the same pair again, and it still works.
+        let (first, new) = rotated();
+        let again = tokens.refresh(&first.refresh, app, yes).unwrap();
+        assert!(again.replayed);
+        assert_eq!((again.id.as_str(), again.access.as_str(), again.refresh.as_str()), (new.id.as_str(), new.access.as_str(), new.refresh.as_str()));
+        assert!(tokens.find(&new.access).is_some());
+        // A second replay is a reuse: the device is signed out.
+        assert_eq!(tokens.refresh(&first.refresh, app, yes).err(), Some(Refused::Reused(ann.id.clone(), new.id.clone())));
+        assert_eq!(tokens.find(&new.access), None);
+        // Another app sending it is a reuse too.
+        let (first, new) = rotated();
+        assert!(matches!(tokens.refresh(&first.refresh, "other.app", yes), Err(Refused::Reused(..))));
+        assert_eq!(tokens.find(&new.access), None);
+        // Outside the window it's a reuse.
+        let (first, new) = rotated();
+        tokens.answers.lock().unwrap().get_mut(&new.id).unwrap().at -= REFRESH_GRACE_SECS + 1;
+        assert!(matches!(tokens.refresh(&first.refresh, app, yes), Err(Refused::Reused(..))));
+        assert_eq!(tokens.find(&new.access), None);
+        // A device revoked another way has no window.
+        let (first, new) = rotated();
+        tokens.revoke(&ann.id, &new.id).unwrap();
+        assert_eq!(tokens.refresh(&first.refresh, app, yes).err(), Some(Refused::Unknown));
+        // Nor does a person or app that may no longer sign in: the device ends.
+        let (first, new) = rotated();
+        assert_eq!(tokens.refresh(&first.refresh, app, |_, _| false).err(), Some(Refused::Unknown));
+        assert_eq!(tokens.find(&new.access), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

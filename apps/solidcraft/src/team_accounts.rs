@@ -495,7 +495,8 @@ fn access(vault: &Arc<Mutex<Vault>>, origin: &str, expected: Option<&provider::A
             .finish();
         // No answer at all (offline, asleep, a tunnel down or one that hung up): keep the token and
         // try again later. If the server did rotate it and the answer was lost, sending it again
-        // signs this device out on the server, which is no worse than dropping it here.
+        // within a minute gets the same answer once; later, the server signs this device out,
+        // which is no worse than dropping it here.
         let response = agent()
             .post(format!("{origin}/oauth/token"))
             .header("Content-Type", "application/x-www-form-urlencoded")

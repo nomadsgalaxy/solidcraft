@@ -1440,6 +1440,11 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             };
             let Ok(Some(refresh)) = one("refresh_token") else { return oauth::error(400, "invalid_request", "send refresh_token once") };
             match people.tokens.refresh(refresh, app, |user, app| active(user) && app_ok(app)) {
+                Ok(d) if d.replayed => {
+                    // The app lost the last answer and asked again: the same pair, written down.
+                    let _ = device_audit(config, people, "refresh.replayed", &d.user, &d.id, "app");
+                    Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None, d.scopes.as_deref())).with("Pragma", "no-cache")
+                }
                 Ok(d) => {
                     // Every connect checks the person's groups again (docs/teams-api.md, "Groups
                     // at every connect"); the refresh stands whatever the provider says.

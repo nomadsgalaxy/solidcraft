@@ -704,12 +704,15 @@ and a design saved with it is listed and reads back.
 - **The built-in sign-in (`--auth oidc`)** is new and is the default front door for new servers.
   A server behind a proxy keeps `--auth proxy` (it's what `--pdm on` means without `--oidc-issuer`)
   and can move when it suits (see "Moving from oauth2-proxy to built-in OIDC").
-
 - **Server roles come only from the person's own account.** A sign-in group no longer makes its
   members admin, auditor or user-manager. Before you upgrade, open Teams > Settings, note each
   group's role under "Sign-in group roles", and give that role to each person who should keep it
   (Teams > People > the person > Direct global roles). The upgraded server logs each group rule it
   ignores at start, and drops them with the next change it saves.
+- **A lost refresh answer no longer signs the desktop out.** If an app sends the refresh token it
+  just used again within 60 seconds, it gets the same answer once, with a `refresh.replayed` audit
+  line, instead of having its device revoked. Nothing to change; a reuse after that still revokes
+  the device.
 
 ## Open questions for the owner
 
