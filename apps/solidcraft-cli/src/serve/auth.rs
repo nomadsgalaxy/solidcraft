@@ -349,7 +349,8 @@ impl Tokens {
             match holder(&list) {
                 (_, Some(i)) => {
                     let p = list.remove(i);
-                    let _ = self.save(&list);
+                    // Signed out in memory either way; said so only once it's kept.
+                    self.save(&list).map_err(|_| Refused::Unknown)?;
                     return Err(Refused::Reused(p.user, p.id));
                 }
                 (Some(i), None) => list.get(i).map(|p| p.user.clone()).ok_or(Refused::Unknown)?,
@@ -365,7 +366,7 @@ impl Tokens {
         let signed_in = p.device.as_ref().map_or(0, |d| d.signed_in);
         if p.expires <= t || !active || p.user != user {
             list.remove(i);
-            let _ = self.save(&list);
+            self.save(&list).map_err(|_| Refused::Unknown)?;
             return Err(Refused::Unknown);
         }
         let random = || solidcraft_control::server::new_token().ok_or(Refused::Unknown);
@@ -380,17 +381,21 @@ impl Tokens {
     }
 
     /// Revoke the device any of whose tokens (access, refresh or the refresh before) is `token`;
-    /// its `(user, id)`, or `None` when no device has it.
-    pub fn revoke_device_token(&self, token: &str) -> Option<(String, String)> {
+    /// its `(user, id)`, or `None` when no device has it. An error when the revocation couldn't be
+    /// kept: the device is signed out until a restart, which would bring it back.
+    pub fn revoke_device_token(&self, token: &str) -> Result<Option<(String, String)>, HttpError> {
         let given = digest(token);
-        let mut list = self.list.lock().ok()?;
+        let mut list = self.list.lock().map_err(|_| HttpError::new(500, "the token table is broken"))?;
         let hit = |h: &str| unhex(h).is_some_and(|x| same(&x, &given));
-        let i = list
+        let Some(i) = list
             .iter()
-            .position(|p| p.device.as_ref().is_some_and(|d| hit(&p.digest) || hit(&d.refresh) || d.previous.as_deref().is_some_and(hit)))?;
+            .position(|p| p.device.as_ref().is_some_and(|d| hit(&p.digest) || hit(&d.refresh) || d.previous.as_deref().is_some_and(hit)))
+        else {
+            return Ok(None);
+        };
         let p = list.remove(i);
-        let _ = self.save(&list);
-        Some((p.user, p.id))
+        self.save(&list)?;
+        Ok(Some((p.user, p.id)))
     }
 
     /// Whether `token` was made with admin tools.
@@ -481,13 +486,29 @@ impl Tokens {
         self.save(&list)
     }
 
-    /// The list written whole, through a temporary file and a rename.
+    /// The list written whole, readable by this account only, through a temporary file that is
+    /// on the disk before it replaces the old one.
     fn save(&self, list: &[Pat]) -> Result<(), HttpError> {
+        use std::io::Write as _;
         let fail = |e: std::io::Error| HttpError::new(500, format!("could not keep the tokens: {e}"));
         let text = serde_json::to_vec_pretty(list).map_err(|e| HttpError::new(500, e.to_string()))?;
         let tmp = self.file.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(fail)?;
-        std::fs::rename(&tmp, &self.file).map_err(fail)
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut f = open.open(&tmp).map_err(fail)?;
+        // A file left by an older serve keeps its mode when opened: set it again.
+        #[cfg(unix)]
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(fail)?;
+        f.write_all(&text).map_err(fail)?;
+        f.sync_all().map_err(fail)?;
+        std::fs::rename(&tmp, &self.file).map_err(fail)?;
+        // The rename itself, kept: best effort, since not every system opens a folder.
+        if let Ok(dir) = std::fs::File::open(self.dir()) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 }
 
@@ -516,6 +537,28 @@ mod tests {
         again.revoke("ann@example.com", id).unwrap();
         assert_eq!(again.find(&secret), None);
         assert!(tokens.create(&ann, "", false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_token_file_is_private_and_a_revocation_reports_only_what_was_kept() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-revoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = Tokens::open(&dir).unwrap();
+        let ann = Identity { id: "ann@example.org".into(), email: None, source: Source::Device, groups: Vec::new() };
+        let device = tokens.create_device(&ann, "laptop").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(TOKENS_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "tokens.json is readable by others");
+        }
+        // The disk refuses the next write: the revocation says so instead of answering success.
+        std::fs::create_dir(dir.join("tokens.json.tmp")).unwrap();
+        assert_eq!(tokens.revoke_device_token(&device.refresh).map_err(|e| e.status), Err(500));
+        assert_eq!(tokens.find(&device.access), None, "still signed out in memory");
+        std::fs::remove_dir(dir.join("tokens.json.tmp")).unwrap();
+        assert_eq!(tokens.revoke_device_token("scdrt_unknown").map_err(|e| e.status), Ok(None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

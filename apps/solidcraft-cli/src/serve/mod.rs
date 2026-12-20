@@ -594,7 +594,7 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
                 && method != "HEAD"
                 && path.starts_with("/api/")
             {
-                audit(&people.audit, &who, method, path, answer.as_ref().map_or_else(|e| e.status, |r| r.status));
+                let _ = audit(&people.audit, &who, method, path, answer.as_ref().map_or_else(|e| e.status, |r| r.status));
             }
             return answer;
         }
@@ -605,20 +605,20 @@ fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpS
         && method != "HEAD"
         && path.starts_with("/api/")
     {
-        audit(&people.audit, &who, method, path, answer.as_ref().map_or_else(|e| e.status, |r| r.status));
+        let _ = audit(&people.audit, &who, method, path, answer.as_ref().map_or_else(|e| e.status, |r| r.status));
     }
     answer
 }
 
-/// Appends who changed what to the audit log; a log that can't be written doesn't stop the change.
-fn audit(file: &std::path::Path, who: &Identity, method: &str, path: &str, status: u16) {
+/// Appends who changed what to the audit log. It's written after a call answered, so a log that
+/// can't be written doesn't stop that call; a new device is refused when it fails.
+fn audit(file: &std::path::Path, who: &Identity, method: &str, path: &str, status: u16) -> std::io::Result<()> {
     use std::io::Write;
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let line =
         json!({"time": time, "user": who.id, "email": who.email, "source": who.source.name(), "method": method, "path": path, "status": status});
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
-        let _ = writeln!(f, "{line}");
-    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    writeln!(f, "{line}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -741,8 +741,9 @@ fn issuer(head: &Head) -> Option<String> {
     ok.then(|| if loopback_host(&host) { format!("http://{host}") } else { format!("https://{host}") })
 }
 
-/// Writes a device's audit line: in the Teams log with Teams, else serve's own.
-fn device_audit(config: &Config, people: &People, action: &str, user: &str, device: &str, via: &'static str) {
+/// Writes a device's audit line: in the Teams log with Teams, else serve's own. A revocation
+/// stands whatever this answers; a new device that can't be written down is refused.
+fn device_audit(config: &Config, people: &People, action: &str, user: &str, device: &str, via: &'static str) -> Result<(), String> {
     #[cfg(feature = "teams")]
     if let Some(t) = &config.teams {
         let mut l = serde_json::Map::new();
@@ -751,12 +752,11 @@ fn device_audit(config: &Config, people: &People, action: &str, user: &str, devi
         l.insert("actor".into(), json!(user));
         l.insert("via".into(), json!(via));
         l.insert("after".into(), json!({"device": device}));
-        let _ = t.audit.append(l, teams::now());
-        return;
+        return t.audit.append(l, teams::now()).map(|_| ());
     }
     let _ = (config, via);
     let who = Identity { id: user.to_string(), email: None, source: Source::Device, groups: Vec::new() };
-    audit(&people.audit, &who, "POST", &format!("{action} {device}"), 200);
+    audit(&people.audit, &who, "POST", &format!("{action} {device}"), 200).map_err(|e| format!("the audit log: {e}"))
 }
 
 /// `/.well-known/oauth-authorization-server` and `/oauth/*`: desktop sign-in. `authorize` is the
@@ -820,9 +820,15 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
                 let mut found = f.into_iter().filter(|(k, _)| k == "token");
                 let one = found.next().map(|(_, v)| v);
                 if found.next().is_some() { None } else { one }
-            }) && let Some((user, id)) = people.tokens.revoke_device_token(&token)
-            {
-                device_audit(config, people, "device.revoke", &user, &id, "app");
+            }) {
+                match people.tokens.revoke_device_token(&token) {
+                    Ok(Some((user, id))) => {
+                        let _ = device_audit(config, people, "device.revoke", &user, &id, "app");
+                    }
+                    Ok(None) => {}
+                    // Not kept: a restart would bring the device back, so the app must not think it's gone.
+                    Err(e) => return oauth::error(500, "server_error", &e.message),
+                }
             }
             Response::empty(200).with("Cache-Control", "no-store")
         }
@@ -863,11 +869,14 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
                 let who = Identity { id: r.user.clone(), email: None, source: Source::Device, groups: r.groups.clone() };
                 match people.tokens.create_device(&who, &r.device) {
                     Ok(d) => {
-                        device_audit(config, people, "device.create", &d.user, &d.id, "web");
+                        if let Err(e) = device_audit(config, people, "device.create", &d.user, &d.id, "web") {
+                            let _ = people.tokens.revoke_any(&d.id);
+                            return oauth::error(500, "server_error", &e);
+                        }
                         // The code was replayed while this device was being made: it never works.
                         if !people.oauth.made(r.code(), &d.id) {
                             if people.tokens.revoke_any(&d.id).is_ok() {
-                                device_audit(config, people, "device.revoke", &d.user, &d.id, "app");
+                                let _ = device_audit(config, people, "device.revoke", &d.user, &d.id, "app");
                             }
                             return oauth::error(400, "invalid_grant", "that code was used twice; sign in again");
                         }
@@ -878,7 +887,7 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             }
             Err(oauth::Redeem::Replayed(user, device)) => {
                 if !device.is_empty() && people.tokens.revoke_any(&device).is_ok() {
-                    device_audit(config, people, "device.revoke", &user, &device, "app");
+                    let _ = device_audit(config, people, "device.revoke", &user, &device, "app");
                 }
                 oauth::error(400, "invalid_grant", "that code was used already; its device is signed out")
             }
@@ -896,7 +905,7 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             match people.tokens.refresh(refresh, active) {
                 Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None)).with("Pragma", "no-cache"),
                 Err(auth::Refused::Reused(user, id)) => {
-                    device_audit(config, people, "device.revoke", &user, &id, "app");
+                    let _ = device_audit(config, people, "device.revoke", &user, &id, "app");
                     oauth::error(400, "invalid_grant", "that refresh token was used already; this device is signed out")
                 }
                 Err(auth::Refused::Unknown) => oauth::error(400, "invalid_grant", "the refresh token is unknown or its device ended"),

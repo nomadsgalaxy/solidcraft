@@ -318,13 +318,11 @@ impl Teams {
         let mut next = d.clone();
         next.users.insert(id.clone(), user);
         next.version += 1;
-        save(&self.state, &next)?;
         let mut l = line("user.signup", &id);
         l.insert("actor".into(), json!(id));
         l.insert("via".into(), json!("web"));
         l.insert("after".into(), json!({"state": enum_name(&state), "email": email}));
-        self.audit.append(l, t).map_err(|e| HttpError::new(500, e))?;
-        *d = next;
+        self.keep(&mut d, next, l, t)?;
         state_ok(state)?;
         Ok(id)
     }
@@ -428,12 +426,25 @@ impl Teams {
         let (out, mut l) = change(&mut next)?;
         next.version += 1;
         next.check().map_err(bad)?;
-        save(&self.state, &next)?;
         l.insert("actor".into(), json!(if c.token { "token" } else { c.id.as_str() }));
         l.insert("via".into(), json!(c.via));
-        self.audit.append(l, now()).map_err(|e| HttpError::new(500, e))?;
-        *d = next;
+        self.keep(&mut d, next, l, now())?;
         Ok(out)
+    }
+
+    /// Save `next` and write its audit line, then make it the directory. A change the audit log
+    /// can't record doesn't happen: the saved file goes back to `d`, so the disk and this server
+    /// never disagree about it.
+    fn keep(&self, d: &mut Directory, next: Directory, l: Map<String, Value>, t: u64) -> Result<(), HttpError> {
+        save(&self.state, &next)?;
+        if let Err(e) = self.audit.append(l, t) {
+            return Err(match save(&self.state, d) {
+                Ok(()) => HttpError::new(500, format!("nothing changed: {e}")),
+                Err(back) => HttpError::new(500, format!("{e}; and the directory couldn't be put back: {}", back.message)),
+            });
+        }
+        *d = next;
+        Ok(())
     }
 
     /// One operation (docs/teams-api.md) for `c`, with `args`; answers a status and JSON.

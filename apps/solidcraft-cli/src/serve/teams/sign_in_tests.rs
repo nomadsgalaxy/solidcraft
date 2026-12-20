@@ -142,3 +142,20 @@ fn a_user_manager_cannot_take_over_a_privileged_account() {
     let admin = f.caller("admin", true);
     f.call(&admin, "users.update", json!({"id": "aud", "emails": ["aud@example.org", "aud@example.net"]})).unwrap();
 }
+
+/// A change the audit log can't record doesn't happen, here or on disk: before, Disable answered
+/// 500 with the person disabled on disk and still active in the running server.
+#[test]
+fn a_change_the_audit_log_cannot_record_does_not_happen() {
+    let f = Fixture::new("audit-fails");
+    f.add("ann", &[]);
+    let log = f.dir.join("state").join(audit::FILE);
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let off = f.call(&f.caller("admin", true), "users.disable", json!({"id": "ann"}));
+    assert_eq!(off.map_err(|e| e.status).err(), Some(500));
+    assert!(f.teams.token_user("ann").is_ok(), "the running server still has ann active");
+    std::fs::remove_dir(&log).unwrap();
+    let reopened = Teams::open(&f.dir.join("state"), None).unwrap();
+    assert!(reopened.token_user("ann").is_ok(), "and so does the saved directory");
+}
