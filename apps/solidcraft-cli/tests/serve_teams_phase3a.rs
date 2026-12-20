@@ -1,7 +1,7 @@
 //! Phase 3a of Teams (docs/teams-api.md, "Phase 3a"), from the outside: desktop sign-in with a
 //! per-device token, and the Parts library's listing, Recent and attention calls. Each abuse case
 //! the contract names has a check here: redirect URI spoofing, a replayed code, a PKCE mismatch, a
-//! reused refresh token and a revoked device on its very next request.
+//! reused refresh token (past its one replay) and a revoked device on its very next request.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -350,6 +350,14 @@ fn desktop_sign_in_issues_a_device_that_acts_like_a_personal_token_and_dies_when
     let (access2, refresh2) = (r.json()["access_token"].as_str().unwrap().to_string(), r.json()["refresh_token"].as_str().unwrap().to_string());
     assert_eq!(bearer(a, &access, "GET", "/api/v1/me").status, 401, "the old access token ends with the refresh");
     assert_eq!(bearer(a, &access2, "GET", "/api/v1/me").status, 200);
+    // Sent again straight away (its answer lost), it gets the same answer once, audited...
+    let r = refresh(a, &refresh_token);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((r.json()["access_token"].as_str(), r.json()["refresh_token"].as_str()), (Some(access2.as_str()), Some(refresh2.as_str())));
+    assert_eq!(bearer(a, &access2, "GET", "/api/v1/me").status, 200);
+    let audit = call(a, "boss", "GET", "/api/v1/admin/audit?action=refresh.replayed", Value::Null).json();
+    assert_eq!(audit.as_array().map(Vec::len), Some(1), "{audit}");
+    // ...and a second time it's a reuse.
     let r = refresh(a, &refresh_token);
     assert_eq!((r.status, r.json()["error"].clone()), (400, json!("invalid_grant")), "a reused refresh token");
     assert_eq!(bearer(a, &access2, "GET", "/api/v1/me").status, 401, "reuse revokes the device");

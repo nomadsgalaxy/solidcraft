@@ -905,7 +905,13 @@ fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stre
             }
             let Ok(Some(refresh)) = one("refresh_token") else { return oauth::error(400, "invalid_request", "send refresh_token once") };
             match people.tokens.refresh(refresh, active) {
-                Ok(d) => Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None)).with("Pragma", "no-cache"),
+                Ok(d) => {
+                    if d.replayed {
+                        // The app lost the last answer and asked again: the same pair, written down.
+                        let _ = device_audit(config, people, "refresh.replayed", &d.user, &d.id, "app");
+                    }
+                    Response::json(200, &oauth::issued(&d.access, &d.refresh, &d.id, &d.user, None)).with("Pragma", "no-cache")
+                }
                 Err(auth::Refused::Reused(user, id)) => {
                     let _ = device_audit(config, people, "device.revoke", &user, &id, "app");
                     oauth::error(400, "invalid_grant", "that refresh token was used already; this device is signed out")

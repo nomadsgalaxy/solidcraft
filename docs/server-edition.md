@@ -468,6 +468,10 @@ and a design saved with it is listed and reads back.
 - **The Docker image** updates with `docker compose pull && docker compose up -d`. MCP sessions
   end on restart; saved designs don't.
 - **Tokens** change by editing the file or env file and restarting the server.
+- **A lost refresh answer no longer signs the desktop out.** If an app sends the refresh token it
+  just used again within 60 seconds, it gets the same answer once, with a `refresh.replayed` audit
+  line, instead of having its device revoked. Nothing to change; a reuse after that still revokes
+  the device.
 
 ## Open questions for the owner
 
