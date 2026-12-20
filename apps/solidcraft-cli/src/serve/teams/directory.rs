@@ -312,8 +312,9 @@ impl Default for Signup {
 pub struct Settings {
     #[serde(default)]
     pub signup: Signup,
-    /// A sign-in group (or `*`) to the global role its members hold, live.
-    #[serde(default)]
+    /// Read from older directories only: sign-in groups no longer give server roles. Teams notes
+    /// what it ignores when it opens, and the next save drops it.
+    #[serde(default, skip_serializing)]
     pub group_roles: BTreeMap<String, GlobalRole>,
     #[serde(default)]
     pub default_others: Level,
@@ -628,15 +629,10 @@ impl Directory {
         (2..).map(|n| format!("{base}{n}")).find(|id| !self.users.contains_key(id)).unwrap_or(base)
     }
 
-    /// `id`'s global roles: their own, plus those their sign-in `groups` give (live).
-    pub fn roles(&self, id: &str, groups: &[String]) -> BTreeSet<GlobalRole> {
-        let mut roles: BTreeSet<GlobalRole> = self.users.get(id).map(|u| u.roles.iter().copied().collect()).unwrap_or_default();
-        for (g, r) in &self.settings.group_roles {
-            if g == "*" || self.in_group(id, g, groups) {
-                roles.insert(*r);
-            }
-        }
-        roles
+    /// `id`'s server roles. Only the ones given to them by name: sign-in groups give team
+    /// membership and team roles, never a server role.
+    pub fn roles(&self, id: &str) -> BTreeSet<GlobalRole> {
+        self.users.get(id).map(|u| u.roles.iter().copied().collect()).unwrap_or_default()
     }
 
     /// Whether `id` is in group `g`: from the sign-in provider, or a static group.
@@ -659,7 +655,7 @@ impl Directory {
     /// What `id` may do in team `tid` (admins: everything): their abilities at the team's folder.
     pub fn abilities(&self, tid: &str, id: &str, groups: &[String]) -> BTreeSet<Ability> {
         if !self.teams.contains_key(tid) {
-            return if self.roles(id, groups).contains(&GlobalRole::Admin) { ALL_ABILITIES.iter().copied().collect() } else { BTreeSet::new() };
+            return if self.roles(id).contains(&GlobalRole::Admin) { ALL_ABILITIES.iter().copied().collect() } else { BTreeSet::new() };
         }
         self.abilities_at(&format!("{TEAMS}/{tid}"), id, groups)
     }
@@ -668,7 +664,7 @@ impl Directory {
     /// they have a role in (or a project in), and teams open to everyone.
     pub fn sees_team(&self, tid: &str, id: &str, groups: &[String]) -> bool {
         let Some(t) = self.teams.get(tid) else { return false };
-        let roles = self.roles(id, groups);
+        let roles = self.roles(id);
         roles.contains(&GlobalRole::Admin)
             || roles.contains(&GlobalRole::Auditor)
             || !self.team_roles(tid, id, groups).is_empty()
@@ -835,14 +831,22 @@ pub fn import(access: &access::Access, now: u64) -> Directory {
     }
     for a in access.admins() {
         let who = person(&mut d, a);
-        if who == "*" {
-            d.settings.group_roles.insert("*".into(), GlobalRole::Admin);
-        } else if let Some(g) = who.strip_prefix("group:") {
-            d.settings.group_roles.insert(g.to_string(), GlobalRole::Admin);
-        } else if let Some(u) = d.users.get_mut(&who)
-            && !u.roles.contains(&GlobalRole::Admin)
-        {
-            u.roles.push(GlobalRole::Admin);
+        // Admin is given by name: a group's listed members become admins, and `*` or a group
+        // only the sign-in provider knows gives no one admin.
+        let named = match who.strip_prefix("group:") {
+            Some(g) => d.groups.get(g).cloned().unwrap_or_default(),
+            None if who == "*" => Vec::new(),
+            None => vec![who.clone()],
+        };
+        if named.is_empty() {
+            solidcraft_engine::note!("solidcraft serve: the access file's admin `{a}` names no one; give admin to each person by name");
+        }
+        for id in named {
+            if let Some(u) = d.users.get_mut(&id)
+                && !u.roles.contains(&GlobalRole::Admin)
+            {
+                u.roles.push(GlobalRole::Admin);
+            }
         }
     }
     for (path, who, can) in access.grants() {

@@ -103,7 +103,7 @@ fn all_pages_render_and_can_write_public_safe_review_fixtures() {
         ("admin/user", json!({"id":"bob","name":"Bob","emails":["bob@example.org"],"state":"pending","roles":[],"version":7})),
         (
             "admin/settings",
-            json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"group_roles":{},"trash_days":30,"versions":{"keep":0,"days":0,"compare_seconds":60},"apps":{"policy":"any","listed":[{"id":"org.example.cad-sync","name":"CAD sync"}],"blocked":[]},"version":7}),
+            json!({"signup":{"mode":"approve","auto_accept_domains":["example.org"]},"trash_days":30,"versions":{"keep":0,"days":0,"compare_seconds":60},"apps":{"policy":"any","listed":[{"id":"org.example.cad-sync","name":"CAD sync"}],"blocked":[]},"version":7}),
         ),
         ("admin/grants", json!([{"path":"shared","who":"user:alice","can":"read"}])),
         ("admin/storage", json!({"teams":{"fixtures":24080},"users":{"alice":12300},"trash":4096})),
@@ -373,18 +373,6 @@ fn role_descriptions_include_lower_file_levels_without_claiming_unrelated_permis
     assert!(label.starts_with("Worker — Viewer + "));
     let restricted = json!({"abilities":{"viewer":["files.view"],"worker":["members.manage"]}});
     assert!(!role_choice("worker", &restricted, &Value::Null).contains("Viewer +"));
-}
-
-#[test]
-fn sign_in_group_roles_use_structured_controls_and_keep_the_single_role_contract() {
-    let data = json!({"group_roles":{"workshop-auditors":"auditor"},"version":7});
-    let html = render(&Page::parse("/teams/admin/settings", ""), &me(), &data, &Value::Null);
-    assert!(html.contains("data-group-roles="));
-    assert!(html.contains("data-edit-group=\"workshop-auditors\""));
-    assert!(html.contains("data-group-role=\"auditor\""));
-    assert!(html.contains("name=\"role\""));
-    assert!(!html.contains("name=\"group_roles\""));
-    assert!(html.contains("&quot;group_roles&quot;:{}"));
 }
 
 #[test]

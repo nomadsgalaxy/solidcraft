@@ -195,10 +195,13 @@ may reach.
   optional display `name`. Any of them, in any case, is that person: one home folder,
   `users/ID/`, and the same grants. Grants, admins and groups name them as `user:ID` or by any of
   their emails. An id is one folder name without `@`. An email under two users stops `serve` at
-  start. An email listed nowhere is its own person, `users/<email>/`, as before.
+  start. An email listed nowhere is its own person, `users/<email>/`, as before. With Teams,
+  `admins` is read once, when the access file is first imported: each person it names, and each
+  member of a `[groups]` list it names, becomes an admin by name. A provider group or `*` there
+  makes no one an admin, since a sign-in group gives team roles only.
 
   ```toml
-  admins = ["group:cad:admins", "user:ann"]
+  admins = ["user:ann"]
 
   [users.ann]
   name = "Ann"
@@ -563,6 +566,12 @@ and a design saved with it is listed and reads back.
   `--public-origin https://cad.example.com`. Until it's there, `/.well-known/oauth-authorization-server`
   answers 400 and apps can't sign in. Device sign-in no longer gives a `verification_uri_complete`,
   and its page takes the code in a form post rather than in the address.
+
+- **Server roles come only from the person's own account.** A sign-in group no longer makes its
+  members admin, auditor or user-manager. Before you upgrade, open Teams > Settings, note each
+  group's role under "Sign-in group roles", and give that role to each person who should keep it
+  (Teams > People > the person > Direct global roles). The upgraded server logs each group rule it
+  ignores at start, and drops them with the next change it saves.
 
 ## Open questions for the owner
 

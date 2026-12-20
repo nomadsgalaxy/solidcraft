@@ -112,7 +112,7 @@ impl Directory {
         let user = self.users.get(id);
         let active = user.is_some_and(|u| u.state == UserState::Active);
         let home = user.map(|u| u.home.clone()).unwrap_or_default();
-        let roles = self.roles(id, groups);
+        let roles = self.roles(id);
         let me = format!("user:{id}");
         let mut s = Sources {
             active,

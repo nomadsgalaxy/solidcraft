@@ -837,7 +837,6 @@ fn content(p: &Page, me: &Value, data: &Value, team: &Value) -> String {
                     solidcraft_ui_egui::tr!("teams.save_sign_up_settings"),
                     &data["version"],
                 );
-                out += &group_role_editor(data);
             } else {
                 out +=
                     &format!("<p>{translated_0}</p>", translated_0 = escape(solidcraft_ui_egui::tr!("teams.only_admins_can_change_these_settings")));
@@ -1344,58 +1343,6 @@ fn role_provenance(me: &Value, team: &Value) -> String {
             escape(&solidcraft_ui_egui::tr!("teams.group_inheritance", group = text(team, "link_group"), role = role_label(text(team, "link_role"))))
         );
     }
-    out
-}
-
-fn group_role_editor(data: &Value) -> String {
-    let groups = data["group_roles"].as_object().cloned().unwrap_or_default();
-    let mut out = format!(
-        "<h2>{}</h2><p>{}</p>",
-        escape(solidcraft_ui_egui::tr!("teams.group_roles")),
-        escape(solidcraft_ui_egui::tr!("teams.group_role_help"))
-    );
-    out += &table(
-        &[solidcraft_ui_egui::tr!("teams.sign_in_group"), solidcraft_ui_egui::tr!("teams.global_role"), solidcraft_ui_egui::tr!("teams.actions")],
-        groups
-            .iter()
-            .map(|(group, role)| {
-                let mut remaining = groups.clone();
-                remaining.remove(group);
-                let edit = format!(
-                    "<button type=\"button\" data-edit-group=\"{}\" data-group-role=\"{}\">{}</button>",
-                    escape(group),
-                    escape(role.as_str().unwrap_or("")),
-                    escape(solidcraft_ui_egui::tr!("teams.edit_role"))
-                );
-                vec![
-                    escape(group),
-                    escape(role_label(role.as_str().unwrap_or(""))),
-                    format!(
-                        "{}{}",
-                        edit,
-                        action_payload(
-                            solidcraft_ui_egui::tr!("teams.remove"),
-                            "PATCH",
-                            "/admin/settings",
-                            &solidcraft_ui_egui::tr!("teams.remove_group_role", group = group),
-                            Some(&json!({"group_roles":remaining}))
-                        )
-                    ),
-                ]
-            })
-            .collect(),
-    );
-    let fields = field("_group", solidcraft_ui_egui::tr!("teams.sign_in_group"), "", "text")
-        + select("role", solidcraft_ui_egui::tr!("teams.global_role"), "user-manager", &["admin", "user-manager", "auditor"]).as_str();
-    let editor = form(
-        solidcraft_ui_egui::tr!("teams.group_roles"),
-        "PATCH",
-        "/admin/settings",
-        &fields,
-        solidcraft_ui_egui::tr!("teams.save_group_role"),
-        &data["version"],
-    );
-    out += &editor.replacen("<form ", &format!("<form data-group-roles=\"{}\" ", escape(&Value::Object(groups).to_string())), 1);
     out
 }
 

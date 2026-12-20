@@ -241,14 +241,15 @@ take their own `admin` role (409); a user-manager can't give or take `admin` or 
 
 | Call | Does | Who |
 |---|---|---|
-| `GET /admin/settings` / `PATCH /admin/settings` | `{signup: {auto_accept_domains, mode: approve\|closed}, group_roles: {group: role}, default_others, trash_days, versions: {keep, days, compare_seconds}, version}`. A partial `versions` changes only what it names; see docs/server-edition.md, "Versions, retention and compare" | admin (GET: user-manager too) |
+| `GET /admin/settings` / `PATCH /admin/settings` | `{signup: {auto_accept_domains, mode: approve\|closed}, default_others, trash_days, versions: {keep, days, compare_seconds}, version}`. A partial `versions` changes only what it names; see docs/server-edition.md, "Versions, retention and compare" | admin (GET: user-manager too) |
 | `GET /admin/grants` / `PUT /admin/grants` | GET: `{grants: [{path, who: [subject, ...], can}], version}`. PUT: `{grants: [...]}`. Subjects are user ids, `group:<name>` or `*`, as in `access.toml` | admin |
 | `GET /admin/audit?actor=&target=&action=&since=` | audit lines, newest last | admin, auditor |
 | `GET /admin/audit/verify` | `{"ok": true, "lines": n}` or `{"ok": false, "broken_at": seq}` | admin, auditor |
 | `GET /admin/storage` | `{teams: {id: bytes}, users: {id: bytes}, trash: bytes}` | admin |
 
-Each `group_roles` value is one global role name. Supplying that map replaces the full map, so
-clients preserve unchanged groups and send `If-Match` when saving an edit.
+Server roles (`admin`, `user-manager`, `auditor`) are given to each person by name. A sign-in
+group gives team membership and team roles only, never a server role, and `group_roles` in a
+settings change is 400. The last-admin check counts those named admins.
 
 ### Sign-in
 

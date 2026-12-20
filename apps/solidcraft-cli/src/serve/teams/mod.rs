@@ -223,6 +223,12 @@ impl Teams {
             Ok(bytes) if bytes.len() <= MAX_FILE => {
                 let text = String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8", file.display()))?;
                 let d = Directory::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+                for (g, r) in &d.settings.group_roles {
+                    solidcraft_engine::note!(
+                        "solidcraft serve: sign-in group `{g}` no longer makes its members {}; give the role to each person by name",
+                        enum_name(r)
+                    );
+                }
                 if let Some((_, digest)) = &access
                     && d.settings.imported_access.as_ref().is_some_and(|was| was != digest)
                 {
@@ -406,7 +412,7 @@ impl Teams {
 
     /// The global roles of `c`.
     fn roles(&self, d: &Directory, c: &Caller) -> std::collections::BTreeSet<GlobalRole> {
-        if c.token { [GlobalRole::Admin].into_iter().collect() } else { d.roles(&c.id, &c.groups) }
+        if c.token { [GlobalRole::Admin].into_iter().collect() } else { d.roles(&c.id) }
     }
 
     fn is_admin(&self, d: &Directory, c: &Caller) -> bool {
@@ -1455,13 +1461,12 @@ impl Teams {
 
     /// Whether `c` may manage user `target` at all. A user-manager manages only people with no
     /// server role: an email added to an auditor's or another manager's account would let them
-    /// sign in as that person. Roles a sign-in group gives count, from the person's last sign-in
-    /// however long ago, since signing in again brings them back.
+    /// sign in as that person.
     fn may_manage(&self, d: &Directory, c: &Caller, target: &str) -> Result<(), HttpError> {
         if !self.user_admin(d, c) {
             return Err(forbidden("only an admin or a user-manager may do that"));
         }
-        let privileged = d.users.get(target).is_some_and(|u| !d.roles(target, &u.last_groups).is_empty());
+        let privileged = !d.roles(target).is_empty();
         if privileged && !self.is_admin(d, c) {
             return Err(forbidden("only an admin may change an admin, an auditor or a user-manager"));
         }
@@ -1772,14 +1777,8 @@ impl Teams {
                 }
                 d.settings.signup = signup;
             }
-            if let Some(v) = args.get("group_roles") {
-                let given: BTreeMap<String, GlobalRole> = parse(v, "group_roles")?;
-                let mut out = BTreeMap::new();
-                for (g, r) in given {
-                    let g = if g == "*" { g } else { access::group_name(&g).ok_or_else(|| bad("a group name"))? };
-                    out.insert(g, r);
-                }
-                d.settings.group_roles = out;
+            if args.get("group_roles").is_some() {
+                return Err(bad("sign-in groups no longer give server roles: give the role to each person (`PATCH /admin/users/{id}`)"));
             }
             if let Some(v) = args.get("default_others") {
                 d.settings.default_others = parse(v, "default_others")?;

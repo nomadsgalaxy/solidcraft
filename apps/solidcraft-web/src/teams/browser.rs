@@ -840,16 +840,6 @@ impl App {
             }
             set_field(&mut body, "pin", serde_json::json!({"point":point}))?;
         }
-        if let Some(groups) = form.get_attribute("data-group-roles") {
-            let mut groups: Value = serde_json::from_str(&groups).map_err(|_| solidcraft_ui_egui::tr!("teams.expected_an_object_for_form_values"))?;
-            let group = value("_group");
-            let group = group.trim();
-            if group.is_empty() {
-                return Err(solidcraft_ui_egui::tr!("teams.enter_group_name").into());
-            }
-            set_field(&mut groups, group, serde_json::json!(value("role")))?;
-            body = serde_json::json!({"group_roles":groups});
-        }
         if let Some(members) = form.get_attribute("data-project-members") {
             let mut members: Value = serde_json::from_str(&members).map_err(|_| solidcraft_ui_egui::tr!("teams.invalid_ability_catalog"))?;
             let user = value("_user");

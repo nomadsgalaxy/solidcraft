@@ -16,7 +16,7 @@ mod old {
             return Reach::default();
         };
         let home = user.home.clone();
-        let roles = d.roles(id, groups);
+        let roles = d.roles(id);
         if roles.contains(&GlobalRole::Admin) {
             return Reach { write: vec![String::new()], read: Vec::new(), view: Vec::new(), deny: Vec::new(), admin: true, home };
         }
@@ -86,7 +86,7 @@ mod old {
     }
 
     pub fn abilities(d: &Directory, tid: &str, id: &str, groups: &[String]) -> BTreeSet<Ability> {
-        if d.roles(id, groups).contains(&GlobalRole::Admin) {
+        if d.roles(id).contains(&GlobalRole::Admin) {
             return ALL_ABILITIES.iter().copied().collect();
         }
         let Some(t) = d.teams.get(tid) else { return BTreeSet::new() };
@@ -95,7 +95,7 @@ mod old {
 
     pub fn abilities_at(d: &Directory, path: &str, id: &str, groups: &[String]) -> BTreeSet<Ability> {
         let Some(tid) = Directory::team_of(path) else { return BTreeSet::new() };
-        if d.roles(id, groups).contains(&GlobalRole::Admin) {
+        if d.roles(id).contains(&GlobalRole::Admin) {
             return ALL_ABILITIES.iter().copied().collect();
         }
         let Some(t) = d.teams.get(tid) else { return BTreeSet::new() };
@@ -140,8 +140,8 @@ fn share(id: &str, path: &str, to: &str, can: Level, by: &str) -> Share {
 
 /// Every shape the directory has today: team defaults, member roles, a group link, `others`,
 /// project overrides up and down, private projects, guests, shares of every state, grants to a
-/// person, a group and everyone, server roles from the user and from a sign-in group, custom role
-/// definitions, and a disabled member.
+/// person, a group and everyone, server roles (a sign-in group named like an admin group gives
+/// none), custom role definitions, and a disabled member.
 fn today() -> Directory {
     let mut d = Directory::default();
     for id in ["ann", "cara", "mo", "vic", "low", "up", "priv", "gus", "grp", "sso", "sharee", "tm", "nf", "out", "ed", "gone"] {
@@ -151,7 +151,6 @@ fn today() -> Directory {
     user(&mut d, "aud", vec![GlobalRole::Auditor]);
     user(&mut d, "um", vec![GlobalRole::UserManager]);
     d.users.get_mut("gone").unwrap().state = UserState::Disabled;
-    d.settings.group_roles.insert("staff:admins".into(), GlobalRole::Admin);
     d.groups.insert("cad:reviewers".into(), vec!["grp".into()]);
     d.groups.insert("editors".into(), vec!["ed".into()]);
     d.grants.push(Grant { path: "library".into(), who: vec!["*".into()], can: Can::Read });

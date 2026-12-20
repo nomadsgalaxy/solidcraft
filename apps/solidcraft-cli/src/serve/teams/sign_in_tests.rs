@@ -116,23 +116,18 @@ fn a_refresh_and_disable_at_once_never_hang() {
     assert_eq!(f.tokens.list("ann")["tokens"].as_array().map(Vec::len), Some(0));
 }
 
-/// A user-manager changes only people without a server role: adding an email to an auditor's or a
-/// group-made admin's account would let them sign in as that person.
+/// A user-manager changes only people with no server role: adding an email to an auditor's or
+/// another manager's account would let them sign in as that person.
 #[test]
 fn a_user_manager_cannot_take_over_a_privileged_account() {
     let f = Fixture::new("manager-takeover");
     f.add("mona", &["user-manager"]);
     f.add("aud", &["auditor"]);
     f.add("other", &["user-manager"]);
-    f.add("gadmin", &[]);
+    f.add("boss", &["admin"]);
     f.add("plain", &[]);
-    {
-        let mut d = f.teams.dir.lock().unwrap();
-        d.settings.group_roles.insert("staff:admins".into(), GlobalRole::Admin);
-        d.users.get_mut("gadmin").unwrap().last_groups = vec!["staff:admins".into()];
-    }
     let mona = f.caller("mona", false);
-    for target in ["aud", "other", "gadmin"] {
+    for target in ["aud", "other", "boss"] {
         let take = f.call(&mona, "users.update", json!({"id": target, "emails": [format!("{target}@example.org"), "mona@example.net"]}));
         assert_eq!(take.map_err(|e| e.status).err(), Some(403), "a user-manager added an email to `{target}`");
         let off = f.call(&mona, "users.disable", json!({"id": target}));
@@ -141,6 +136,41 @@ fn a_user_manager_cannot_take_over_a_privileged_account() {
     f.call(&mona, "users.update", json!({"id": "plain", "emails": ["plain@example.org", "plain@example.net"]})).unwrap();
     let admin = f.caller("admin", true);
     f.call(&admin, "users.update", json!({"id": "aud", "emails": ["aud@example.org", "aud@example.net"]})).unwrap();
+}
+
+/// Server roles are given by name only. A directory from before, where a sign-in group made its
+/// members admins, opens with that rule ignored and loses it at the next save; nothing can add it
+/// back; and the last admin is the last one named, whoever a group once covered.
+#[test]
+fn sign_in_groups_never_give_a_server_role() {
+    let mut f = Fixture::new("group-roles");
+    f.add("boss", &["admin"]);
+    f.add("gadmin", &[]);
+    let state = f.dir.join("state");
+    {
+        let mut d = f.teams.dir.lock().unwrap();
+        d.users.get_mut("gadmin").unwrap().last_groups = vec!["staff:admins".into()];
+        let text = toml::to_string(&*d).unwrap().replace("[settings]", "[settings.group_roles]\n\"staff:admins\" = \"admin\"\n\"*\" = \"auditor\"\n\n[settings]");
+        std::fs::write(state.join(DIRECTORY), text).unwrap();
+    }
+    let teams = Teams::open(&state, None).unwrap();
+    {
+        let d = teams.dir.lock().unwrap();
+        assert!(d.roles("gadmin").is_empty(), "a sign-in group made `gadmin` {:?}", d.roles("gadmin"));
+        assert_eq!(d.active_admins(), 1);
+    }
+    f.teams = teams;
+    let gadmin = Caller { groups: vec!["staff:admins".into()], ..f.caller("gadmin", false) };
+    assert_eq!(f.call(&gadmin, "me", json!({})).unwrap()["roles"], json!([]));
+    assert_eq!(f.call(&gadmin, "settings.get", json!({})).map_err(|e| e.status).err(), Some(403));
+    let admin = f.caller("admin", true);
+    let again = f.call(&admin, "settings.update", json!({"group_roles": {"staff:admins": "admin"}}));
+    assert_eq!(again.map_err(|e| e.status).err(), Some(400));
+    let last = f.call(&admin, "users.update", json!({"id": "boss", "roles": []}));
+    assert_eq!(last.map_err(|e| e.status).err(), Some(409), "boss is the last admin");
+    f.call(&admin, "users.update", json!({"id": "gadmin", "name": "G"})).unwrap();
+    let saved = std::fs::read_to_string(state.join(DIRECTORY)).unwrap();
+    assert!(!saved.contains("group_roles"), "the next save keeps the old rule:\n{saved}");
 }
 
 /// A change the audit log can't record doesn't happen, here or on disk: before, Disable answered

@@ -53,7 +53,7 @@ role comes from", and [teams-permissions.md](../teams-permissions.md).
 
 | Piece | Where it's stored | What it does today |
 |---|---|---|
-| **Server roles** `admin`, `user-manager`, `auditor` | `User.roles`, plus `Settings.group_roles` (a sign-in group or `*` to a role, live) | `Directory::roles`. Admin reaches and may do everything. Auditor reads every file and sees every team. User-manager manages people and sees every team (`Teams::visible`), but gets no files. |
+| **Server roles** `admin`, `user-manager`, `auditor` | `User.roles` only: a sign-in group never gives a server role | `Directory::roles`. Admin reaches and may do everything. Auditor reads every file and sees every team. User-manager manages people and sees every team (`Teams::visible`), but gets no files. |
 | **Team roles** `manager`, `creator`, `worker`, `viewer` | `Team.members` (user → role) | `Directory::team_roles`. One stored role per person per team. |
 | **Team role definitions** | `default_abilities(role)`, overridden per team by `Team.abilities` | `Team::abilities_of`. A role is a list of abilities (`files.view`, `files.read`, `files.write`, `members.manage`, `share.read`, `comments.write` and so on). Anything not listed is denied. |
 | **Default role** | `Team.default_role` | The role a new member gets when the caller doesn't name one. It's a convenience for `members.set`, not an inherited permission. |
@@ -350,7 +350,7 @@ entries.
 
 | Today | Becomes | Why it's the same |
 |---|---|---|
-| Server roles, `group_roles` | unchanged, beside the chain | Same code path. |
+| Server roles | unchanged, beside the chain | Same code path. |
 | `Team.abilities`, `default_abilities` | the team's role definitions, unchanged | Entries give roles; roles still mean what the team says. |
 | `Team.default_role` | unchanged (a default for adding members) | It was never an inherited permission. |
 | `Team.members` | explicit role entries at the team level for `user:<id>` | Same role, same level. |
