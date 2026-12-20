@@ -42,7 +42,7 @@ fn loopback_hub_browses_inserts_opens_and_captures_real_server_data() {
     let mut bridge = Bridge::default();
     bridge.vault.lock().unwrap().credentials.insert(
         origin.clone(),
-        Credential { account: account.clone(), access: token, refresh: String::new(), expires: Instant::now() + Duration::from_secs(600) },
+        Credential { account: account.clone(), access: token, refresh: String::new(), expires: std::time::SystemTime::now() + Duration::from_secs(600) },
     );
     let mut h = Harness::new();
     h.app.home.open = false;
