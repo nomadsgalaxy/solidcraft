@@ -125,7 +125,6 @@ pub enum AskError {
 struct Pending {
     id: String,
     user: String,
-    groups: Vec<String>,
     ask: Ask,
     expires: u64,
     /// A device-flow approval: its user code (the answer goes there, not to a redirect).
@@ -154,7 +153,6 @@ enum DeviceState {
     Waiting,
     Approved {
         user: String,
-        groups: Vec<String>,
     },
     Denied,
     /// Its tokens were handed out.
@@ -173,7 +171,6 @@ pub enum Decided {
 /// A device authorization the person approved, handed to the app once.
 pub struct DeviceGrant {
     pub user: String,
-    pub groups: Vec<String>,
     pub device: String,
     pub client: String,
     pub scopes: Option<Vec<String>>,
@@ -182,7 +179,6 @@ pub struct DeviceGrant {
 struct Code {
     digest: [u8; 32],
     user: String,
-    groups: Vec<String>,
     ask: Ask,
     expires: u64,
     /// The device its first use made: a second use revokes it (RFC 6749 §10.5).
@@ -267,7 +263,7 @@ fn pkce_ok(verifier: &str, challenge: &str) -> bool {
 }
 
 /// `s` percent-encoded for a query value.
-fn query_value(s: &str) -> String {
+pub fn query_value(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
@@ -542,7 +538,7 @@ impl OAuth {
              <p>You can sign this device out later under Tokens and devices.</p>",
             device = esc(&ask.device),
         );
-        pending.push(Pending { id, user: who.id.clone(), groups: who.groups.clone(), ask, expires: t + CODE_SECS, user_code });
+        pending.push(Pending { id, user: who.id.clone(), ask, expires: t + CODE_SECS, user_code });
         Ok(page_with_form_action(200, "Sign in an app", &body, form_action))
     }
 
@@ -561,7 +557,7 @@ impl OAuth {
         if let Some(code) = &p.user_code {
             let mut devices = self.devices.lock().map_err(|_| HttpError::new(500, "the sign-in table is broken"))?;
             let d = devices.iter_mut().find(|d| d.expires > t && matches!(d.state, DeviceState::Waiting) && d.user_code == *code).ok_or_else(gone)?;
-            d.state = if allow { DeviceState::Approved { user: p.user, groups: p.groups } } else { DeviceState::Denied };
+            d.state = if allow { DeviceState::Approved { user: p.user } } else { DeviceState::Denied };
             return Ok(Decided::Device(allow));
         }
         if !allow {
@@ -574,7 +570,7 @@ impl OAuth {
             return Err(HttpError::new(429, "too many sign-ins at once; try again in two minutes").with_code("rate_limited"));
         }
         let to = back_to_app(&p.ask.redirect, &[("code", &code), ("state", &p.ask.state)]);
-        codes.push(Code { digest: digest(&code), user: p.user, groups: p.groups, ask: p.ask, expires: t + CODE_SECS, used: None, replayed: false });
+        codes.push(Code { digest: digest(&code), user: p.user, ask: p.ask, expires: t + CODE_SECS, used: None, replayed: false });
         Ok(Decided::Redirect(to))
     }
 
@@ -638,9 +634,7 @@ impl OAuth {
             }
             DeviceState::Denied => Err("access_denied"),
             DeviceState::Done => Err("invalid_grant"),
-            DeviceState::Approved { user, groups } => {
-                Ok(DeviceGrant { user, groups, device: d.device.clone(), client: d.client.clone(), scopes: d.scopes.clone() })
-            }
+            DeviceState::Approved { user } => Ok(DeviceGrant { user, device: d.device.clone(), client: d.client.clone(), scopes: d.scopes.clone() }),
         }
     }
 
@@ -697,7 +691,6 @@ impl OAuth {
         c.used = Some(String::new());
         Ok(Redeemed {
             user: c.user.clone(),
-            groups: c.groups.clone(),
             device: c.ask.device.clone(),
             nonce: c.ask.nonce.clone(),
             client: c.ask.client.clone(),
@@ -723,7 +716,6 @@ impl OAuth {
 /// A code that worked.
 pub struct Redeemed {
     pub user: String,
-    pub groups: Vec<String>,
     pub device: String,
     pub nonce: Option<String>,
     pub client: String,
@@ -930,15 +922,7 @@ mod tests {
             scopes: None,
         };
         let code = "c0de";
-        o.codes.lock().unwrap().push(Code {
-            digest: digest(code),
-            user: "ann".into(),
-            groups: vec![],
-            ask,
-            expires: now() + 60,
-            used: None,
-            replayed: false,
-        });
+        o.codes.lock().unwrap().push(Code { digest: digest(code), user: "ann".into(), ask, expires: now() + 60, used: None, replayed: false });
         let form = q(&[
             ("code", code),
             ("redirect_uri", "http://127.0.0.1:5000/cb"),

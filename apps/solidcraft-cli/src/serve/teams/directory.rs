@@ -18,8 +18,6 @@ pub const MAX_ID: usize = 64;
 pub const TEAMS: &str = "teams";
 /// Where deleted users' homes are archived.
 pub const ARCHIVE: &str = "archive/users";
-/// How long a person's last browser sign-in groups stand for their personal tokens (seconds).
-pub const GROUPS_TTL: u64 = 7 * 24 * 3600;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "kebab-case")]
@@ -58,9 +56,39 @@ pub struct User {
     pub created_by: String,
     #[serde(default)]
     pub last_seen: u64,
-    /// The sign-in groups of their last browser sign-in, for their tokens' group-linked roles.
+    /// The sign-in groups last confirmed for them (a browser sign-in, or with `--auth oidc` the
+    /// provider at a device's refresh), for their tokens' group-linked roles. No timer: they stand
+    /// until the next check.
     #[serde(default)]
     pub last_groups: Vec<String>,
+    /// When `last_groups` were last confirmed, in seconds since 1970 (0: not since this was kept).
+    #[serde(default)]
+    pub groups_checked: u64,
+    /// When a check with the provider first failed since the last confirmation (`None`: confirmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_unconfirmed_since: Option<u64>,
+    /// The provider sign-ins that are this person (`--auth oidc`): who they are at the provider,
+    /// whatever email it names later. Last, so the TOML tables come after the values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<Login>,
+}
+
+/// One person at an OpenID Connect provider: its issuer and their subject there.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    pub issuer: String,
+    pub sub: String,
+}
+
+/// Provider sign-ins linked to one person, at most.
+pub const MAX_LOGINS: usize = 16;
+
+impl Login {
+    /// Whether it can be kept: both parts 1 to 512 characters, none of them a control character.
+    pub fn valid(&self) -> bool {
+        [&self.issuer, &self.sub].iter().all(|p| !p.is_empty() && p.len() <= 512 && !p.chars().any(char::is_control))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -561,7 +589,19 @@ impl Directory {
         }
         self.settings.versions.check()?;
         let mut seen = BTreeMap::new();
+        let mut linked = BTreeMap::new();
         for (id, u) in &self.users {
+            if u.logins.len() > MAX_LOGINS {
+                return Err(format!("user `{id}`: at most {MAX_LOGINS} linked sign-ins"));
+            }
+            for l in &u.logins {
+                if !l.valid() {
+                    return Err(format!("user `{id}`: a linked sign-in needs an issuer and a subject"));
+                }
+                if let Some(other) = linked.insert((l.issuer.clone(), l.sub.clone()), id.clone()) {
+                    return Err(format!("the sign-in `{}` at `{}` is linked to user `{other}` and user `{id}`", l.sub, l.issuer));
+                }
+            }
             if access::user_id(id).as_deref() != Some(id.as_str()) {
                 return Err(format!("user `{id}`: not a user id"));
             }
@@ -615,6 +655,11 @@ impl Directory {
     pub fn by_email(&self, email: &str) -> Option<&str> {
         let email = email.to_lowercase();
         self.users.iter().find(|(_, u)| u.emails.contains(&email)).map(|(id, _)| id.as_str())
+    }
+
+    /// The user a provider sign-in is linked to.
+    pub fn by_login(&self, login: &Login) -> Option<&str> {
+        self.users.iter().find(|(_, u)| u.logins.contains(login)).map(|(id, _)| id.as_str())
     }
 
     /// An unused id made from `email`'s local part (`ann.lee@x` → `ann.lee`, then `ann.lee2`…).
@@ -688,10 +733,10 @@ impl Directory {
         self.reach_of(&self.origins_of(id, groups, shares.then_some(now)))
     }
 
-    /// The sign-in groups of `id` that a request without a browser sign-in may use: those of their
-    /// last browser sign-in, for [`GROUPS_TTL`] after it.
-    pub fn groups_of(&self, id: &str, now: u64) -> Vec<String> {
-        self.users.get(id).filter(|u| now.saturating_sub(u.last_seen) <= GROUPS_TTL).map(|u| u.last_groups.clone()).unwrap_or_default()
+    /// The sign-in groups of `id` that a request without a browser sign-in may use: the last ones
+    /// confirmed for them, however long ago (they're checked again at every connect).
+    pub fn groups_of(&self, id: &str) -> Vec<String> {
+        self.users.get(id).map(|u| u.last_groups.clone()).unwrap_or_default()
     }
 
     /// Whether `by` may still share `path` in team `tid` at `level` (a link: also `links.create`):
@@ -702,7 +747,7 @@ impl Directory {
         if !self.users.get(by).is_some_and(|u| u.state == UserState::Active) {
             return false;
         }
-        let groups = self.groups_of(by, now);
+        let groups = self.groups_of(by);
         let a = self.abilities(tid, by, &groups);
         let need = match level {
             Level::View => Ability::ShareView,
@@ -737,7 +782,7 @@ impl Directory {
     /// Where each person's role in team `tid` comes from (docs/teams-api.md, "Where a member's
     /// role comes from"): `(user, [(kind, role, group or project)])`. Group members are known
     /// from static groups and each person's last sign-in.
-    pub fn sources(&self, tid: &str, now: u64) -> BTreeMap<String, Vec<(&'static str, TeamRole, Option<String>)>> {
+    pub fn sources(&self, tid: &str) -> BTreeMap<String, Vec<(&'static str, TeamRole, Option<String>)>> {
         let mut out: BTreeMap<String, Vec<(&'static str, TeamRole, Option<String>)>> = BTreeMap::new();
         let Some(t) = self.teams.get(tid) else { return out };
         for (u, r) in &t.members {
@@ -745,7 +790,7 @@ impl Directory {
         }
         if let (Some(g), Some(r)) = (&t.link_group, t.link_role) {
             for (u, user) in &self.users {
-                if user.state != UserState::Deleted && self.in_group(u, g, &self.groups_of(u, now)) {
+                if user.state != UserState::Deleted && self.in_group(u, g, &self.groups_of(u)) {
                     out.entry(u.clone()).or_default().push(("group", r, Some(g.clone())));
                 }
             }
@@ -936,5 +981,30 @@ mod tests {
         let d = dir();
         assert_eq!(d.id_for_email("ann@x.com"), "ann2");
         assert_eq!(d.id_for_email("...@x.com"), "user");
+    }
+
+    #[test]
+    fn linked_sign_ins_are_kept_and_belong_to_one_person() {
+        // A directory from before sign-ins were linked still reads.
+        let old =
+            Directory::parse("version = 3\n[users.ann]\nemails = [\"ann@example.org\"]\nhome = \"users/ann\"\nlast_groups = [\"cad\"]\n").unwrap();
+        assert!(old.users["ann"].logins.is_empty());
+        // Groups have no timer: a sign-in long ago still gives its groups until the next check.
+        assert_eq!(old.groups_of("ann"), ["cad"]);
+        let mut d = dir();
+        let login = Login { issuer: "https://id.example.org".into(), sub: "248289761001".into() };
+        d.users.get_mut("ann").unwrap().logins.push(login.clone());
+        d.users.get_mut("ann").unwrap().last_groups = vec!["cad".into()];
+        let text = toml::to_string_pretty(&d).unwrap();
+        let back = Directory::parse(&text).unwrap();
+        assert_eq!(back.by_login(&login), Some("ann"), "{text}");
+        assert_eq!(back.by_login(&Login { sub: "other".into(), ..login.clone() }), None);
+        // One sign-in, two people: refused.
+        let mut two = back.clone();
+        two.users.get_mut("bob").unwrap().logins.push(login);
+        assert!(two.check().unwrap_err().contains("linked to user `ann` and user `bob`"));
+        let mut empty = back;
+        empty.users.get_mut("bob").unwrap().logins.push(Login { issuer: "https://id.example.org".into(), sub: String::new() });
+        assert!(empty.check().is_err());
     }
 }

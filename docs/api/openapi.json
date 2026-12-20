@@ -4844,6 +4844,25 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "logins": {
+                    "type": "array",
+                    "description": "The provider sign-ins linked to the user (`--auth oidc`); replaces the list. Admins only.",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "issuer",
+                        "sub"
+                      ],
+                      "properties": {
+                        "issuer": {
+                          "type": "string"
+                        },
+                        "sub": {
+                          "type": "string"
+                        }
+                      }
+                    }
                   }
                 }
               }

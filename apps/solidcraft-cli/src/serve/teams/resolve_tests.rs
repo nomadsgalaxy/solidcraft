@@ -74,7 +74,7 @@ mod old {
         if !d.users.get(by).is_some_and(|u| u.state == UserState::Active) {
             return false;
         }
-        let groups = d.groups_of(by, now);
+        let groups = d.groups_of(by);
         let a = abilities(d, tid, by, &groups);
         let need = match level {
             Level::View => Ability::ShareView,

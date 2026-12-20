@@ -1,8 +1,9 @@
 //! Who a request is (docs/server-edition.md "Several people"). With `--auth token` (the default)
-//! everyone with the server's token is one person, the owner. With `--auth proxy` people sign in
-//! at a reverse proxy in front (oauth2-proxy and the like), which names them in a header; that
-//! header is believed only from a trusted proxy address that also sends the shared secret. Agents
-//! can't follow a browser sign-in, so a signed-in person makes personal access tokens for them.
+//! everyone with the server's token is one person, the owner. With `--auth oidc` serve signs people
+//! in itself through an OpenID Connect provider ([`oidc`]). With `--auth proxy` people sign in at a
+//! reverse proxy in front (oauth2-proxy and the like), which names them in a header; that header is
+//! believed only from a trusted proxy address that also sends the shared secret. Agents can't
+//! follow a browser sign-in, so a signed-in person makes personal access tokens for them.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -13,6 +14,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::http::{Head, HttpError};
+
+#[cfg(feature = "teams")]
+pub mod oidc;
 
 /// The header a trusted proxy proves itself with.
 pub const SECRET_HEADER: &str = "x-serve-proxy-secret";
@@ -46,7 +50,7 @@ const LAST_USED_EVERY: u64 = 3600;
 pub enum Source {
     /// The server's own token (`--auth token`, or the admin token with `--auth proxy`).
     Token,
-    /// Signed in at the proxy.
+    /// Signed in in a browser: at the proxy, or through the provider with `--auth oidc`.
     Proxy,
     /// A personal access token.
     Pat,
@@ -147,6 +151,8 @@ impl Proxy {
     }
 }
 
+/// A token kept in tokens.json. Fields it no longer has (`groups`: a token's sign-in groups are
+/// its person's last confirmed ones now) are ignored when an older file is read.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Pat {
     id: String,
@@ -158,10 +164,6 @@ struct Pat {
     created: u64,
     /// When it stops working, in seconds since 1970.
     expires: u64,
-    /// The groups its owner had when they made it: an agent never signs in itself, so a change of
-    /// team reaches its tokens when they are made again.
-    #[serde(default)]
-    groups: Vec<String>,
     /// Made with admin tools ticked: may change access (Teams).
     #[serde(default)]
     admin_tools: bool,
@@ -312,7 +314,8 @@ impl Tokens {
         if p.expires <= t || p.device.as_ref().is_some_and(|d| d.access_expires <= t) {
             return None;
         }
-        let who = Identity { id: p.user.clone(), email: None, source: p.source(), groups: p.groups.clone() };
+        // Its person's groups come from Teams, the last confirmed ones.
+        let who = Identity { id: p.user.clone(), email: None, source: p.source(), groups: Vec::new() };
         let grant = Grant { client: p.client.clone(), scopes: p.scopes.clone() };
         let kept = p.last_used.unwrap_or(0);
         p.last_used = Some(t);
@@ -337,7 +340,6 @@ impl Tokens {
             digest: hex(&digest(&access)),
             created: t,
             expires: t + DEVICE_IDLE_SECS,
-            groups: who.groups.clone(),
             admin_tools: false,
             last_used: None,
             device: Some(Device { access_expires: t + ACCESS_SECS, refresh: hex(&digest(&refresh)), previous: None, signed_in: t }),
@@ -503,7 +505,6 @@ impl Tokens {
             digest: hex(&digest(&secret)),
             created,
             expires,
-            groups: who.groups.clone(),
             admin_tools,
             last_used: None,
             device: None,
@@ -536,30 +537,36 @@ impl Tokens {
         self.save(&list)
     }
 
-    /// The list written whole, readable by this account only, through a temporary file that is
-    /// on the disk before it replaces the old one.
+    /// The list written whole, readable by this account only (see [`write_private`]).
     fn save(&self, list: &[Pat]) -> Result<(), HttpError> {
-        use std::io::Write as _;
-        let fail = |e: std::io::Error| HttpError::new(500, format!("could not keep the tokens: {e}"));
         let text = serde_json::to_vec_pretty(list).map_err(|e| HttpError::new(500, e.to_string()))?;
-        let tmp = self.file.with_extension("json.tmp");
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        let mut f = open.open(&tmp).map_err(fail)?;
-        // A file left by an older serve keeps its mode when opened: set it again.
-        #[cfg(unix)]
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(fail)?;
-        f.write_all(&text).map_err(fail)?;
-        f.sync_all().map_err(fail)?;
-        std::fs::rename(&tmp, &self.file).map_err(fail)?;
-        // The rename itself, kept: best effort, since not every system opens a folder.
-        if let Ok(dir) = std::fs::File::open(self.dir()) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        write_private(&self.file, &text).map_err(|e| HttpError::new(500, format!("could not keep the tokens: {e}")))
     }
+}
+
+/// `bytes` written whole to `file`, readable by this account only, through a temporary file that
+/// is on the disk before it replaces the old one.
+fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = file.with_extension("json.tmp");
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let mut f = open.open(&tmp)?;
+    // A file left by an older serve keeps its mode when opened: set it again.
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, file)?;
+    // The rename itself, kept: best effort, since not every system opens a folder.
+    if let Some(dir) = file.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -575,7 +582,8 @@ mod tests {
         let made = tokens.create(&ann, "laptop agent", false).unwrap();
         let secret = made["token"].as_str().unwrap().to_string();
         let (found, _) = tokens.find(&secret).unwrap();
-        assert_eq!((found.id.as_str(), found.source, found.groups.as_slice()), ("ann@example.com", Source::Pat, ["sop:shop".to_string()].as_slice()));
+        assert_eq!((found.id.as_str(), found.source), ("ann@example.com", Source::Pat));
+        assert!(found.groups.is_empty(), "a token's groups are its person's, from Teams, not its own");
         assert_eq!(tokens.find("scpat_wrong"), None);
         let kept = std::fs::read_to_string(dir.join(TOKENS_FILE)).unwrap();
         assert!(!kept.contains(&secret), "only the digest is written");
@@ -626,6 +634,22 @@ mod tests {
         assert_eq!(tokens.find(&device.access), None, "still signed out in memory");
         std::fs::remove_dir(dir.join("tokens.json.tmp")).unwrap();
         assert_eq!(tokens.revoke_device_token("scdrt_unknown").map_err(|e| e.status), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_token_file_from_before_groups_were_dropped_still_loads() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-old-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "scpat_old-token-from-an-older-serve";
+        let old = json!([{"id": "abc123", "user": "ann", "name": "agent", "digest": hex(&digest(secret)), "created": 1,
+                          "expires": now() + 3600, "groups": ["cad"], "admin_tools": false}]);
+        std::fs::write(dir.join(TOKENS_FILE), old.to_string()).unwrap();
+        let tokens = Tokens::open(&dir).unwrap();
+        let (who, _) = tokens.find(secret).unwrap();
+        assert_eq!(who.id, "ann");
+        assert!(who.groups.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

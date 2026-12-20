@@ -68,7 +68,7 @@ impl Teams {
 
     /// Whether active user `u` sees `rel` now.
     fn user_sees(d: &Directory, u: &str, rel: &str, t: u64) -> bool {
-        d.users.get(u).is_some_and(|x| x.state == UserState::Active) && sees(&d.reach(u, &d.groups_of(u, t), t), rel)
+        d.users.get(u).is_some_and(|x| x.state == UserState::Active) && sees(&d.reach(u, &d.groups_of(u), t), rel)
     }
 
     // ---------------------------------------------------------------- comments
@@ -342,7 +342,7 @@ impl Teams {
             }
             let pending = !admin && !approver && team.share_policy == SharePolicy::Approval;
             let approvers: Vec<String> = if pending {
-                d.users.keys().filter(|u| d.abilities(&tid, u, &d.groups_of(u, t)).contains(&Ability::SharesApprove)).cloned().collect()
+                d.users.keys().filter(|u| d.abilities(&tid, u, &d.groups_of(u)).contains(&Ability::SharesApprove)).cloned().collect()
             } else {
                 Vec::new()
             };
@@ -510,7 +510,7 @@ impl Teams {
             if !d.users.contains_key(user) {
                 return Err(missing("user", user));
             }
-            d.groups_of(user, now())
+            d.groups_of(user)
         };
         serde_json::to_value(d.access(path, user, &groups, now())).map_err(|_| broken())
     }
@@ -527,9 +527,8 @@ impl Teams {
             Some(p) => team.projects.get(p).ok_or_else(|| missing("project", p))?.private,
             None => false,
         };
-        let t = now();
         let mut rows = Vec::new();
-        for (u, sources) in d.sources(tid, t) {
+        for (u, sources) in d.sources(tid) {
             let mut from: Vec<(String, TeamRole, Option<String>)> = sources
                 .into_iter()
                 .filter(|(kind, _, at)| match (project, *kind) {
@@ -596,7 +595,7 @@ impl Teams {
     pub(super) fn guest_limit(d: &Directory, tid: &str, pid: &str, members: &BTreeMap<String, TeamRole>) -> Result<(), HttpError> {
         let Some(team) = d.teams.get(tid) else { return Ok(()) };
         for u in members.keys() {
-            let in_team = !d.team_roles(tid, u, &d.groups_of(u, now())).is_empty();
+            let in_team = !d.team_roles(tid, u, &d.groups_of(u)).is_empty();
             let elsewhere = team.projects.iter().any(|(p, x)| p != pid && x.members.contains_key(u));
             if !in_team && elsewhere {
                 return Err(HttpError::new(

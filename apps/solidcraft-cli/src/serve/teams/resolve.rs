@@ -335,7 +335,7 @@ impl Directory {
     /// Whether `holder`'s reservation of `path` still stands: it lapses, checked live, once they
     /// can no longer write the item (lowered, removed, disabled, or kept out by a private project).
     pub fn reservation_holds(&self, path: &str, holder: &str, now: u64) -> bool {
-        self.may(path, holder, &self.groups_of(holder, now), now, ItemAction::Save)
+        self.may(path, holder, &self.groups_of(holder), now, ItemAction::Save)
     }
 
     /// Whether `by` may save `path` while `holder` (if anyone) has it reserved. Nobody saves over

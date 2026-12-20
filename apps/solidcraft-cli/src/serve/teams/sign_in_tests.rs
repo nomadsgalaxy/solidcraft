@@ -199,7 +199,7 @@ fn the_first_admin_comes_from_a_one_time_code_or_the_operator() {
     let f = Fixture::new("first-admin");
     let root = f.dir.join("data");
     let code = f.teams.first_admin_code().expect("a new server has no admin");
-    let claim = |email: &str, code: &str| f.teams.claim_first_admin(&root, email, &[], code).map_err(|e| e.status);
+    let claim = |email: &str, code: &str| f.teams.claim_first_admin(code, || f.teams.proxy_person(&root, email, &[])).map_err(|e| e.status);
     assert_eq!(claim("ann@example.org", "not-the-code").err(), Some(403));
     let ann = claim("ann@example.org", &code).unwrap();
     assert!(f.teams.dir.lock().unwrap().roles(&ann).contains(&GlobalRole::Admin));
@@ -213,4 +213,28 @@ fn the_first_admin_comes_from_a_one_time_code_or_the_operator() {
     assert!(f.teams.dir.lock().unwrap().roles(&cy).contains(&GlobalRole::Admin));
     let by_admin = f.call(&f.caller(&ann, false), "admins.add", json!({"person": "dee@example.org"}));
     assert_eq!(by_admin.map_err(|e| e.status).err(), Some(403), "only the operator's token adds an admin this way");
+}
+
+/// A provider sign-in links to an account by itself only through a verified email; otherwise an
+/// admin links it, and a user-manager can't (a linked sign-in signs in as that account).
+#[test]
+fn only_an_admin_links_a_sign_in_by_hand() {
+    let f = Fixture::new("link-by-hand");
+    f.add("um", &["user-manager"]);
+    f.add("ann", &[]);
+    let root = f.dir.join("data");
+    let login = Login { issuer: "https://id.example.org".into(), sub: "s-ann".into() };
+    let code = |r: Result<String, HttpError>| r.map_err(|e| e.code);
+    // Her email, but the provider doesn't vouch for it: it waits.
+    assert_eq!(code(f.teams.login(&root, &login, Some("ann@example.org"), None, &[])), Err(Some("link_needed")));
+    let wanted = json!([{"issuer": "https://id.example.org", "sub": "s-ann"}]);
+    let um = f.caller("um", false);
+    assert_eq!(f.call(&um, "users.update", json!({"id": "ann", "logins": wanted})).map_err(|e| e.status).err(), Some(403));
+    f.call(&f.caller("admin", true), "users.update", json!({"id": "ann", "logins": wanted})).unwrap();
+    // Linked: the subject decides, whatever email the provider names now.
+    assert_eq!(code(f.teams.login(&root, &login, Some("ann.new@example.org"), None, &["cad".into()])), Ok("ann".into()));
+    assert_eq!(f.teams.dir.lock().unwrap().groups_of("ann"), ["cad"]);
+    // No one has the email, and the provider doesn't vouch for it: no account.
+    let other = Login { sub: "s-x".into(), ..login };
+    assert_eq!(code(f.teams.login(&root, &other, Some("x@example.org"), Some(false), &[])), Err(Some("email_unverified")));
 }

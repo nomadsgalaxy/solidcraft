@@ -53,6 +53,10 @@ mod run_strict;
 mod script_roundtrip;
 #[path = "serve.rs"]
 mod serve;
+// The built-in sign-in is part of Teams, and so are the crates its mock provider uses.
+#[cfg(feature = "teams")]
+#[path = "serve_oidc.rs"]
+mod serve_oidc;
 #[path = "serve_plugin_client.rs"]
 mod serve_plugin_client;
 #[path = "serve_teams_phase3a.rs"]
