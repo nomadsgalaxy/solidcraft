@@ -278,6 +278,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let max_sessions = number("--max-sessions", 4, 256)? as usize;
     let per_user = if proxy_mode { number("--user-sessions", 2, 256)? as usize } else { max_sessions };
     let public_origin = one("--public-origin")?.map(public_origin_of).transpose()?;
+    if let Some(origin) = public_origin.as_deref().filter(|o| plain_http_origin(o)) {
+        solidcraft_engine::note!(
+            "solidcraft serve: WARNING: --public-origin {origin} is plain HTTP to another computer, so sign-ins, session cookies and designs cross the network unencrypted; put a TLS reverse proxy in front and use an https:// origin when you can"
+        );
+    }
     let people = if proxy_mode {
         let mode = if oidc_mode { "oidc" } else { "proxy" };
         let need = |name: &str| one(name)?.ok_or_else(|| format!("serve: --auth {mode} needs {name}"));
@@ -1123,15 +1128,22 @@ fn capabilities(config: &Config) -> serde_json::Value {
     })
 }
 
-/// `--public-origin`, checked: `https://HOST[:PORT]`, or `http://` for this computer only.
+/// `--public-origin`, checked: `https://HOST[:PORT]` or `http://HOST[:PORT]`. Plain HTTP to another
+/// computer is allowed (people reach servers by plain address and port); serve warns about it.
 fn public_origin_of(text: &str) -> Result<String, String> {
     let wrong = || format!("serve: --public-origin {text}: give the address people use, such as https://cad.example.org");
     let text = text.trim().trim_end_matches('/').to_ascii_lowercase();
     let (scheme, host) = text.split_once("://").ok_or_else(wrong)?;
-    if !valid_host(host) || !(scheme == "https" || (scheme == "http" && loopback_host(host))) {
+    if !valid_host(host) || !(scheme == "https" || scheme == "http") {
         return Err(wrong());
     }
     Ok(text)
+}
+
+/// A public origin people reach over plain HTTP from another computer: sign-ins, session cookies
+/// and designs cross the network unencrypted.
+fn plain_http_origin(origin: &str) -> bool {
+    origin.strip_prefix("http://").is_some_and(|host| !loopback_host(host))
 }
 
 fn valid_host(host: &str) -> bool {
@@ -2012,5 +2024,20 @@ mod tests {
         assert_eq!(needed_scope("DELETE", "/api/v1/reservations/"), "reserve");
         assert_eq!(needed_scope("PUT", "/api/v1/files/"), "write");
         assert_eq!(needed_scope("POST", "/mcp"), "write");
+    }
+
+    #[test]
+    fn a_public_origin_may_be_plain_http_to_another_computer_with_a_warning() {
+        assert_eq!(public_origin_of("https://CAD.example.org/").unwrap(), "https://cad.example.org");
+        assert_eq!(public_origin_of("http://192.0.2.10:8787").unwrap(), "http://192.0.2.10:8787");
+        assert_eq!(public_origin_of("http://cad.example.org").unwrap(), "http://cad.example.org");
+        assert!(public_origin_of("ftp://cad.example.org").is_err());
+        assert!(public_origin_of("cad.example.org").is_err());
+        assert!(public_origin_of("http://cad.example.org/path").is_err());
+        assert!(plain_http_origin("http://192.0.2.10:8787"));
+        assert!(plain_http_origin("http://cad.example.org"));
+        assert!(!plain_http_origin("http://127.0.0.1:8787"));
+        assert!(!plain_http_origin("http://localhost"));
+        assert!(!plain_http_origin("https://cad.example.org"));
     }
 }

@@ -217,6 +217,8 @@ struct Server {
     dir: TempDir,
     /// The first-admin code serve printed at start.
     code: Option<String>,
+    /// What serve printed up to its listening line.
+    log: String,
 }
 
 impl Drop for Server {
@@ -228,6 +230,11 @@ impl Drop for Server {
 
 /// serve with `--auth oidc` against `idp`, with Teams' directory `directory` to start from.
 fn start(idp: &Idp, directory: Option<&str>) -> Server {
+    start_at(idp, directory, ORIGIN)
+}
+
+/// [`start`] with `origin` as `--public-origin`.
+fn start_at(idp: &Idp, directory: Option<&str>, origin: &str) -> Server {
     let dir = TempDir::new("serve");
     let (data, state, secret) = (dir.0.join("data"), dir.0.join("state"), dir.0.join("client-secret"));
     std::fs::create_dir_all(&data).unwrap();
@@ -237,7 +244,7 @@ fn start(idp: &Idp, directory: Option<&str>) -> Server {
     }
     std::fs::write(&secret, format!("{CLIENT_SECRET}\n")).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
-    cmd.args(["serve", "--listen", "127.0.0.1:0", "--pdm", "on", "--auth", "oidc", "--public-origin", ORIGIN, "--dir"]).arg(&data);
+    cmd.args(["serve", "--listen", "127.0.0.1:0", "--pdm", "on", "--auth", "oidc", "--public-origin", origin, "--dir"]).arg(&data);
     cmd.arg("--state").arg(&state);
     cmd.args(["--oidc-issuer", &idp.issuer, "--oidc-client-id", CLIENT_ID, "--oidc-client-secret-file"]).arg(&secret);
     let mut child = cmd
@@ -278,7 +285,7 @@ fn start(idp: &Idp, directory: Option<&str>) -> Server {
         let mut sink = Vec::new();
         let _ = err.read_to_end(&mut sink);
     });
-    Server { child, addr, dir, code }
+    Server { child, addr, dir, code, log: seen }
 }
 
 struct Reply {
@@ -338,14 +345,20 @@ struct Started {
 }
 
 fn begin(s: &Server, sub: &str, email: &str) -> Started {
-    let r = request(&s.addr, "GET", "/auth/login?rd=/teams", &[], b"");
+    begin_at(s, sub, email, ORIGIN)
+}
+
+/// [`begin`] at a server started with `origin` as its public origin, as a browser there.
+fn begin_at(s: &Server, sub: &str, email: &str, origin: &str) -> Started {
+    let host = origin.split("://").nth(1).unwrap();
+    let r = request(&s.addr, "GET", "/auth/login?rd=/teams", &[("Host", host)], b"");
     assert_eq!(r.status, 302, "{}", r.text());
     let to = openidconnect::url::Url::parse(r.header("location").unwrap()).unwrap();
     let q: HashMap<String, String> = to.query_pairs().into_owned().collect();
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["client_id"], CLIENT_ID);
     assert_eq!(q["code_challenge_method"], "S256", "PKCE");
-    assert_eq!(q["redirect_uri"], format!("{ORIGIN}/auth/callback"));
+    assert_eq!(q["redirect_uri"], format!("{origin}/auth/callback"));
     assert!(q["scope"].split(' ').any(|s| s == "openid"));
     let cookie = r.cookie("solidcraft_signin").unwrap();
     assert_eq!(cookie, q["state"], "the state is tied to this browser");
@@ -366,10 +379,15 @@ fn begin(s: &Server, sub: &str, email: &str) -> Started {
 
 /// The provider sends the browser back with a code for `plan`.
 fn finish(s: &Server, idp: &Idp, started: &Started, cookie: Option<&str>) -> Reply {
+    finish_at(s, idp, started, cookie, HOST)
+}
+
+/// [`finish`] as a browser at `host`.
+fn finish_at(s: &Server, idp: &Idp, started: &Started, cookie: Option<&str>, host: &str) -> Reply {
     let code = format!("code-{}", started.state.get(..12).unwrap());
     idp.codes.lock().unwrap().insert(code.clone(), started.plan.clone());
     let jar = format!("solidcraft_signin={}", cookie.unwrap_or(&started.cookie));
-    request(&s.addr, "GET", &format!("/auth/callback?code={code}&state={}", started.state), &[("Cookie", &jar)], b"")
+    request(&s.addr, "GET", &format!("/auth/callback?code={code}&state={}", started.state), &[("Cookie", &jar), ("Host", host)], b"")
 }
 
 /// A finished sign-in's session cookie, as the browser sends it back.
@@ -398,6 +416,24 @@ fn me(s: &Server, jar: &str) -> Reply {
 
 fn audit(s: &Server) -> String {
     std::fs::read_to_string(s.dir.0.join("state/audit.jsonl")).unwrap_or_default()
+}
+
+/// People reach servers by plain address and port: a plain-HTTP public origin on another computer
+/// starts with a loud warning, and the whole browser sign-in works there.
+#[test]
+fn a_plain_http_origin_on_another_computer_signs_in_with_a_warning() {
+    const PLAIN: &str = "http://192.0.2.10:8787";
+    let idp = Idp::start();
+    let s = start_at(&idp, Some(AUTO_ACCEPT), PLAIN);
+    assert!(s.log.contains("WARNING") && s.log.contains("plain HTTP"), "{}", s.log);
+    let host = "192.0.2.10:8787";
+    let started = begin_at(&s, "s-ann", "ann@example.com", PLAIN);
+    let jar = session(&finish_at(&s, &idp, &started, None, host));
+    let me = request(&s.addr, "GET", "/api/v1/me", &[("Cookie", &jar), ("Host", host)], b"");
+    assert_eq!(me.status, 200, "{}", me.text());
+
+    let local = start(&idp, Some(AUTO_ACCEPT));
+    assert!(!local.log.contains("WARNING"), "loopback http needs no warning: {}", local.log);
 }
 
 #[test]

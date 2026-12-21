@@ -61,8 +61,8 @@ Docker is the second way to run it, for a long-running service with a volume ("D
 
    and open `https://<machine>.<tailnet>.ts.net/`. The page asks for the token once and keeps it
    in that browser. (`--listen 100.x.y.z:8787`, the box's Tailscale address, also works, but it is
-   plain HTTP: the browser app refuses to send the token over plain HTTP to another computer, so
-   use `tailscale serve` for the browser and the address only for agents that accept the risk.)
+   plain HTTP: the token and your designs cross the network unencrypted. The browser app still
+   connects, and keeps a warning at the top of the window while it does, so prefer `tailscale serve`.)
 5. **On the same computer only**, `--no-token` skips the token: it is refused with any `--listen`
    but a loopback address, and then only requests naming this computer (`localhost`,
    `127.0.0.1`, `[::1]`) in their `Host` are served.
@@ -121,7 +121,7 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. |
 | `--session-idle MINUTES` | 30 | An MCP session with no request for this long ends, and its unsaved design with it. |
 | `--max-upload SIZE` | 256MB | The largest file the HTTP API takes in one request. |
-| `--public-origin URL` | none | With the PDM on: the address people and apps reach this server at, such as `https://cad.example.org`. Every sign-in address the server gives out (the issuer, the authorize, token and device pages) is built on it, and the browser's sign-in pages open only there. Without it, sign-in works only on this computer (`http://127.0.0.1:PORT`): the server never builds one from the `Host` a client sent, which anyone can set. |
+| `--public-origin URL` | none | With the PDM on: the address people and apps reach this server at, such as `https://cad.example.org`. A plain `http://` address on another computer (`http://192.0.2.10:8787`) works too: serve prints a warning at start, since sign-ins, session cookies and designs then cross the network unencrypted. Every sign-in address the server gives out (the issuer, the authorize, token and device pages) is built on it, and the browser's sign-in pages open only there. Without it, sign-in works only on this computer (`http://127.0.0.1:PORT`): the server never builds one from the `Host` a client sent, which anyone can set. |
 | `--allow-origin ORIGIN` | none | Another origin allowed to call the API from a browser (see the threat model). Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
 | `--allow-plugins` | off | Let MCP sessions list, install and run plugins (see "MCP over HTTP"). |
 | `--param-check`, `--compact`, `--all-tools` | as `mcp` | The same as for `solidcraft-cli mcp` (docs/mcp.md). |
@@ -142,7 +142,8 @@ much of a guess was right. A refused request gets `401` with `WWW-Authenticate: 
 nothing else, after a short wait that makes guessing slower still.
 
 The browser app asks for the token once, keeps it in that browser's storage for this server's
-origin, and sends it as the same header, only over HTTPS or to this computer. There are no cookies,
+origin, and sends it as the same header. Over plain HTTP to another computer it still sends it, and
+shows a warning at the top of the window the whole time it's connected. There are no cookies,
 so a page on another site can't make the browser use the token (no CSRF).
 
 ## The PDM switch (`--pdm on|off`)
@@ -478,7 +479,8 @@ solidcraft.io answer 404 there), it gets a **folder browser** for the server's f
 desktop app has a file dialog:
 
 - the first time, it asks for the server's token and keeps it in this browser for this origin
-  (**Forget token** removes it). It sends it only over HTTPS or to this computer;
+  (**Forget token** removes it). Over plain HTTP to another computer it still sends it, with a
+  warning kept at the top of the window;
 - it shows one folder at a time: its subfolders (click to go in, a path bar to go back up) and its
   designs (click to open). `.git` and other hidden entries never show;
 - **New folder** makes a folder where you are;
@@ -630,7 +632,7 @@ is exposed, other web pages open in a token holder's browser, and the contents o
 | --- | --- |
 | A request without the token | Refused (`401`) before its body is read, on every route but the static files and `health`. |
 | Guessing the token | 256 bits from `openssl rand`; at least 32 characters required; digests compared without an early exit; a wait after each refusal. |
-| Sniffing the token or the designs | The server speaks plain HTTP and binds to loopback by default. Reach it through HTTPS (`tailscale serve`, Caddy, nginx); the browser app refuses to send the token over plain HTTP to anything but loopback. |
+| Sniffing the token or the designs | The server speaks plain HTTP and binds to loopback by default. Reach it through HTTPS (`tailscale serve`, Caddy, nginx); over plain HTTP to another computer the browser app still connects, and warns the whole time. |
 | `--no-token` reached from elsewhere | Refused at start with any `--listen` but loopback; then only requests whose `Host` names this computer are served, so a web page that reached it through a DNS name it controls (DNS rebinding) is refused. |
 | Reading or writing outside the folder | Every path is judged as text: no `..`, `.`, empty, hidden (`.x`) or backslash segments, no NUL or `:`, a design file's extension. Then it is resolved (links followed) and must still lie in the folder (`vfs::PathScope`, the same check `--allow-path` uses), and a save never writes through a link at the final name (it renames a new file over it). MCP tools go through the same scope. Tests cover `..`, encoded `..`, absolute paths, hidden files, `.git`, and links inside the folder that lead out. |
 | The rest of a repository | Hidden entries (`.git`, `.env`) are never listed, read or written; files without a design extension (source, keys, notes) are never served. |

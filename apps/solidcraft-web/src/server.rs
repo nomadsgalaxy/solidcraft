@@ -98,10 +98,11 @@ pub fn crumbs(dir: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Whether the token may be sent to a page served over `protocol` from `hostname`: over HTTPS,
-/// or to this computer. Anything else would send it in the clear.
-pub fn may_send_token(protocol: &str, hostname: &str) -> bool {
-    protocol == "https:" || matches!(hostname, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+/// Whether a page served over `protocol` from `hostname` talks to its server in the clear: plain
+/// HTTP to another computer. The page still connects (people reach servers by plain address and
+/// port), and warns that the sign-in and designs travel unencrypted.
+pub fn plain_http(protocol: &str, hostname: &str) -> bool {
+    protocol != "https:" && !matches!(hostname, "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
 /// A design file in a server folder, as the folder browser lists it.
@@ -176,7 +177,7 @@ mod web {
     use wasm_bindgen::{JsCast as _, JsValue};
     use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-    use super::{Entry, PREFIX, TOKEN_KEY, file_url, folder_url, listing, may_send_token, parse, status_text};
+    use super::{Entry, PREFIX, TOKEN_KEY, file_url, folder_url, listing, parse, plain_http, status_text};
     use crate::files::{Files, SaveOutcome, err};
 
     /// A Save waiting for the server's answer: the design as it was saved, and where to answer.
@@ -280,10 +281,10 @@ mod web {
         }
     }
 
-    /// The token may go to this page's origin.
-    pub fn secure_enough() -> bool {
+    /// This page reaches its server over plain HTTP from another computer.
+    pub fn plain_http_page() -> bool {
         let Some(location) = web_sys::window().map(|w| w.location()) else { return false };
-        may_send_token(&location.protocol().unwrap_or_default(), &location.hostname().unwrap_or_default())
+        plain_http(&location.protocol().unwrap_or_default(), &location.hostname().unwrap_or_default())
     }
 
     struct Reply {
@@ -317,9 +318,6 @@ mod web {
         let window = web_sys::window().ok_or("no window")?;
         let headers = web_sys::Headers::new().map_err(err)?;
         if url != "api/v1/health" {
-            if !secure_enough() {
-                return Err("This server is reached over plain HTTP, so the page won't send it the token. Reach it over HTTPS.".into());
-            }
             // Without one the server answers 401 (or serves it, started with --no-token).
             if !PROXY_AUTH.with(Cell::get)
                 && super::legacy_token_allowed(extra)
@@ -852,12 +850,13 @@ mod tests {
     }
 
     #[test]
-    fn the_token_goes_only_over_https_or_to_this_computer() {
-        assert!(may_send_token("https:", "cad.example"));
-        assert!(may_send_token("http:", "localhost"));
-        assert!(may_send_token("http:", "127.0.0.1"));
-        assert!(!may_send_token("http:", "cad.example"));
-        assert!(!may_send_token("http:", "100.101.102.103"));
+    fn plain_http_is_only_http_to_another_computer() {
+        assert!(!plain_http("https:", "cad.example"));
+        assert!(!plain_http("http:", "localhost"));
+        assert!(!plain_http("http:", "127.0.0.1"));
+        assert!(!plain_http("http:", "[::1]"));
+        assert!(plain_http("http:", "cad.example"));
+        assert!(plain_http("http:", "100.101.102.103"));
     }
 
     #[test]

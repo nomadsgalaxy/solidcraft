@@ -1343,10 +1343,6 @@ mod web {
             };
             let closed =
                 solidcraft_ui_egui::ui_kit::Window::new(egui::Id::unique("sc_server_files"), "folder", title).cards(4.0).show_body(ctx, |ui| {
-                    if !crate::server::secure_enough() {
-                        ui.label(solidcraft_ui_egui::tr!("teams.server_https_required"));
-                        return;
-                    }
                     if server.needs_token.get() && !server.proxy.get() {
                         ui.label("Enter the token the server was started with. It is kept in this browser.");
                         let mut token = server.token_input.borrow_mut();
@@ -1963,6 +1959,12 @@ mod web {
                     {
                         let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener");
                     }
+                });
+            }
+            // Kept on screen while the page talks to its server unencrypted (a plain address and port).
+            if self.launch.persists() && self.files.server.available() && crate::server::plain_http_page() {
+                ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome).edge("plain_http_warning", ui_kit::Edge::Top).show(ui, |ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, solidcraft_ui_egui::tr!("teams.server_plain_http"));
                 });
             }
             if self.launch.persists() && self.files.server.available() {
