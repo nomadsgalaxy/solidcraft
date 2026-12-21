@@ -6,7 +6,7 @@
     "hub.release_after_save_failed": "Saved, but your reservation wasn't released: {error}",
     "hub.access_reserved": "Read-only for you: reserved by {name}",
     "hub.compare_progress": "{elapsed} s of at most {limit} s",
-    "hub.compare_cancelled": "Comparison cancelled",
+    "hub.compare_cancelled": "Comparison canceled",
     "hub.compare_failed": "These versions couldn't be compared",
     "hub.compare_busy": "The server is comparing other versions right now. Try again in a moment.",
     "teams.versions_settings": "Versions",
@@ -134,5 +134,8 @@
     "teams.versions_days": "ימים לשמירת גרסה (0 שומר אותה לתמיד)",
     "teams.compare_seconds": "הזמן הארוך ביותר להשוואת גרסאות, בשניות (5 עד 600)",
     "teams.save_versions_settings": "שמירת הגדרות הגרסאות"
+  },
+  "en-GB": {
+    "hub.compare_cancelled": "Comparison cancelled"
   }
 }

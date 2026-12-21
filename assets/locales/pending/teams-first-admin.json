@@ -4,5 +4,47 @@
     "teams.first_admin": "First admin",
     "teams.first_admin_code": "One-time code",
     "teams.first_admin_help": "This server has no admin yet. When it starts, it prints a one-time code in its log. Give that code here and you become its admin. It works once."
+  },
+  "de": {
+    "teams.become_the_first_admin": "Erster Administrator werden",
+    "teams.first_admin": "Erster Administrator",
+    "teams.first_admin_code": "Einmalcode",
+    "teams.first_admin_help": "Dieser Server hat noch keinen Administrator. Beim Start gibt er einen Einmalcode in seinem Protokoll aus. Geben Sie diesen Code hier ein, um sein Administrator zu werden. Er funktioniert nur einmal."
+  },
+  "ko": {
+    "teams.become_the_first_admin": "첫 시스템 관리자 되기",
+    "teams.first_admin": "첫 시스템 관리자",
+    "teams.first_admin_code": "일회용 코드",
+    "teams.first_admin_help": "이 서버에는 아직 시스템 관리자가 없습니다. 서버는 시작할 때 로그에 일회용 코드를 출력합니다. 여기에 그 코드를 입력하면 이 서버의 시스템 관리자가 됩니다. 코드는 한 번만 사용할 수 있습니다."
+  },
+  "ja": {
+    "teams.become_the_first_admin": "最初の管理者になる",
+    "teams.first_admin": "最初の管理者",
+    "teams.first_admin_code": "ワンタイムコード",
+    "teams.first_admin_help": "このサーバーにはまだ管理者がいません。サーバーは起動時にワンタイムコードをログに出力します。そのコードをここに入力すると、このサーバーの管理者になります。コードは 1 回だけ使用できます。"
+  },
+  "zh": {
+    "teams.become_the_first_admin": "成为首位管理员",
+    "teams.first_admin": "首位管理员",
+    "teams.first_admin_code": "一次性代码",
+    "teams.first_admin_help": "此服务器还没有管理员。服务器启动时会在日志中输出一个一次性代码。在此处输入该代码，您就会成为它的管理员。该代码只能使用一次。"
+  },
+  "vi": {
+    "teams.become_the_first_admin": "Trở thành quản trị viên đầu tiên",
+    "teams.first_admin": "Quản trị viên đầu tiên",
+    "teams.first_admin_code": "Mã dùng một lần",
+    "teams.first_admin_help": "Máy chủ này chưa có quản trị viên. Khi khởi động, máy chủ in một mã dùng một lần vào nhật ký. Nhập mã đó tại đây để trở thành quản trị viên của máy chủ. Mã chỉ dùng được một lần."
+  },
+  "ar": {
+    "teams.become_the_first_admin": "كن أول مسؤول",
+    "teams.first_admin": "أول مسؤول",
+    "teams.first_admin_code": "رمز يُستخدم مرة واحدة",
+    "teams.first_admin_help": "ليس لهذا الخادم مسؤول بعد. عند بدء تشغيله، يطبع في سجله رمزًا يُستخدم مرة واحدة. أدخل ذلك الرمز هنا لتصبح مسؤوله. يعمل الرمز مرة واحدة فقط."
+  },
+  "he": {
+    "teams.become_the_first_admin": "הפיכה למנהל המערכת הראשון",
+    "teams.first_admin": "מנהל המערכת הראשון",
+    "teams.first_admin_code": "קוד חד־פעמי",
+    "teams.first_admin_help": "לשרת הזה עדיין אין מנהל מערכת. כשהוא מופעל, הוא מדפיס קוד חד־פעמי ביומן שלו. הזינו כאן את הקוד כדי להפוך למנהל המערכת שלו. הקוד פועל פעם אחת בלבד."
   }
 }

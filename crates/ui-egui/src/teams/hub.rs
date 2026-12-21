@@ -1441,7 +1441,7 @@ mod tests {
         adapter.action(&mut app, view::Request::CancelCompare { hub: hub.clone() });
         assert_eq!(sent.borrow().last().map(|s| (s.0, s.1.clone())), Some(("DELETE", format!("/compare/{}", running["job"].as_str().unwrap()))));
         assert!(app.hub.comparing.is_none());
-        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Comparison cancelled"));
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Comparison canceled"));
 
         // A version saved with no preview: the server's own words, not a bare error code.
         replies.borrow_mut().push_back(no_preview);
