@@ -143,6 +143,7 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     println!("web-api-test: {preview}");
     println!("web-api-test: {}", drawing_test(&browser, server.port)?);
     println!("web-api-test: {}", views_test(&browser, server.port)?);
+    println!("web-api-test: {}", library_test(&browser, server.port)?);
     Ok(())
 }
 
@@ -294,6 +295,75 @@ fn views_test(browser: &Chrome, port: u16) -> Result<String, String> {
     let back = start_views_step(&mut tab, port, "back", &left)?;
     Ok(format!("a design opened again after the page was left shows the camera it was left with: {back}"))
 }
+
+/// The page asks for the Teams library only where people sign in, as the server's `health` reply
+/// says. Asked of a server with one token, its 401 closed the Files window that asks for the token.
+/// Each case starts the app in a tab of its own, with the server's replies stood in for by [`SERVER_STUB`].
+fn library_test(browser: &Chrome, port: u16) -> Result<String, String> {
+    // What `health` does, the status `folder` answers with, whether the library is asked for.
+    let cases = [
+        ("--token-file", r#"Response.json({ok: true})"#, 401, false),
+        ("--no-token", r#"Response.json({ok: true})"#, 200, false),
+        ("an older server with one token", r#"Response.json({ok: true, auth: 'token'})"#, 401, false),
+        ("--auth proxy", r#"Response.json({ok: true, auth: 'proxy'})"#, 200, true),
+        ("--auth oidc", r#"Response.json({ok: true, auth: 'proxy', sign_in: 'oidc'})"#, 200, true),
+        ("--auth proxy, answering late", r#"window.late.then(() => Response.json({ok: true, auth: 'proxy'}))"#, 200, true),
+        ("no answer", r#"Promise.reject(new TypeError('Failed to fetch'))"#, 200, false),
+    ];
+    for (name, health, folder, asks) in cases {
+        let mut tab = browser.new_tab()?;
+        tab.call("Page.enable", json!({}))?;
+        tab.call("Page.bringToFront", json!({}))?;
+        let stub = SERVER_STUB.replace("HEALTH", health).replace("FOLDER", &folder.to_string());
+        tab.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": stub }))?;
+        tab.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}?library")}))?;
+        let ready = "!!window.asked && !!window.solidcraft && !document.getElementById('solidcraft_loading')";
+        wait_for(&mut tab, ready, &format!("the app starts ({name})"), |v| v == true)?;
+        tab.eval(&format!("{LIBRARY_TEST}({asks}, {})", health.contains("reject"))).map_err(|e| format!("web-api-test: library, {name}: {e}"))?;
+        tab.call("Page.close", json!({}))?;
+    }
+    Ok("the Teams library is asked for where people sign in, and nowhere else".into())
+}
+
+/// Stands in for the server's API, and keeps in `asked` what the page asked of it.
+const SERVER_STUB: &str = r#"
+window.asked = [];
+window.late = new Promise(done => { window.answerHealth = done; });
+const realFetch = window.fetch;
+window.fetch = (request, init) => {
+    const url = new URL(request.url || request, location.href).pathname;
+    const at = url.indexOf('/api/v1/');
+    if (at < 0) return realFetch.call(window, request, init);
+    const call = url.slice(at + '/api/v1/'.length);
+    window.asked.push(call);
+    if (call === 'health') return Promise.resolve(HEALTH);
+    if (call === 'folder' && FOLDER === 200) return Promise.resolve(Response.json({path: '', folders: [], files: []}));
+    return Promise.resolve(Response.json({error: 'refused'}, {status: call === 'folder' ? FOLDER : 404}));
+};
+"#;
+
+const LIBRARY_TEST: &str = r#"(async (asks, down) => {
+    const app = window.solidcraft;
+    const check = (condition, message) => { if (!condition) throw new Error(message + '; asked: ' + window.asked.join(', ')); };
+    const until = async (call) => {
+        const deadline = performance.now() + 60_000;
+        while (!window.asked.includes(call)) {
+            check(performance.now() < deadline, call + ' is never asked for');
+            await new Promise(done => setTimeout(done, 50));
+        }
+    };
+    const frames = async () => { for (let frame = 0; frame < 30; frame++) await app.request('ui.inspect'); };
+    await until('health');
+    if (String(window.fetch).includes('window.late')) {
+        await frames();
+        check(window.asked.every(call => call === 'health'), 'nothing is asked before health answers');
+        window.answerHealth();
+    }
+    if (asks) return until('library');
+    if (!down) await until('folder');
+    await frames();
+    check(!window.asked.includes('library'), 'the library is not asked for');
+})"#;
 
 /// The app started afresh at `?views={step}`, then [`VIEWS_TEST`] run in it with `left`.
 fn start_views_step(tab: &mut Cdp, port: u16, step: &str, left: &Value) -> Result<Value, String> {

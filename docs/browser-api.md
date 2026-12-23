@@ -78,6 +78,8 @@ and that the focus moving inside the page (to a text field's hidden input and ba
 Last, in a tab of its own, it makes the drawing milestone's test plate and its drawing by commands
 (`examples/acceptance/drawing_m2.json`) and exports the sheet as SVG and PNG. It then starts the app
 again with the design put back (`document.export`, `document.import`): the drawing reads and exports the same.
+It also starts the app against stand-in server replies, and checks that it asks for the Teams library only where
+people sign in (`--auth proxy` or `oidc`), also when the server answers late or not at all.
 Set `CHROME` to a Chrome or Chromium executable if it is not installed in a usual location.
 
 For a short startup check, use `cargo xtask web-api-test --smoke --site dist/web`.

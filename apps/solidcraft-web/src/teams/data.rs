@@ -140,18 +140,24 @@ impl Bridge {
                     let _ = sender.send(result);
                 });
             }));
-            let (inbox, ctx) = (self.sources.clone(), ctx.clone());
-            let generations = self.discovery_generation.clone();
-            let generation = generations.get().wrapping_add(1);
-            generations.set(generation);
-            spawn_local(async move {
-                let result =
-                    get("/library", 2 << 20, None).await.and_then(|bytes| serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse));
-                if generations.get() == generation {
-                    *inbox.borrow_mut() = Some(result);
-                }
-                ctx.request_repaint();
-            });
+            // A server without sign-in has no Teams, and its 401 would close the Files window that
+            // asks for the token. `tick` runs once health has answered, so `proxy` is known here.
+            if files.server.proxy.get() {
+                let (inbox, ctx) = (self.sources.clone(), ctx.clone());
+                let generations = self.discovery_generation.clone();
+                let generation = generations.get().wrapping_add(1);
+                generations.set(generation);
+                spawn_local(async move {
+                    let result =
+                        get("/library", 2 << 20, None).await.and_then(|bytes| serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse));
+                    if generations.get() == generation {
+                        *inbox.borrow_mut() = Some(result);
+                    }
+                    ctx.request_repaint();
+                });
+            } else if std::mem::take(&mut self.reconnect_requested) {
+                app.teams.account_status = Some(solidcraft_ui_egui::tr!("library.web_library_unavailable").into());
+            }
         }
         if let Some(result) = self.sources.borrow_mut().take() {
             let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();

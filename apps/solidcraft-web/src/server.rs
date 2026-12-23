@@ -158,6 +158,13 @@ pub fn design_name(name: &str) -> String {
     }
 }
 
+/// Whether people sign in at this server (`--auth proxy` or `oidc`), from its `health` reply. Only
+/// such a server can have Teams, and every version with Teams says so here; one with a single
+/// token or none says nothing.
+pub fn people_sign_in(health: &serde_json::Value) -> bool {
+    health.get("auth").and_then(serde_json::Value::as_str) == Some("proxy")
+}
+
 // A bound team request uses the browser session, never a legacy standalone-server token.
 fn legacy_token_allowed(headers: &[(&str, &str)]) -> bool {
     !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("X-SolidCraft-Subject"))
@@ -356,7 +363,7 @@ mod web {
             let health = request("GET", "api/v1/health", None, &[]).await.ok().filter(|r| r.status == 200).map(|r| r.json());
             let present = health.as_ref().is_some_and(|h| h.get("ok").and_then(serde_json::Value::as_bool) == Some(true));
             files.server.present.set(Some(present));
-            if present && health.as_ref().and_then(|h| h.get("auth")).and_then(serde_json::Value::as_str) == Some("proxy") {
+            if present && health.as_ref().is_some_and(super::people_sign_in) {
                 files.server.proxy.set(true);
                 PROXY_AUTH.with(|proxy| proxy.set(true));
                 // Signed in already (the proxy let the page through): start in their own folder.
@@ -857,6 +864,16 @@ mod tests {
         assert!(!plain_http("http:", "[::1]"));
         assert!(plain_http("http:", "cad.example"));
         assert!(plain_http("http:", "100.101.102.103"));
+    }
+
+    #[test]
+    fn people_sign_in_only_where_health_says_so() {
+        let health = |v: serde_json::Value| people_sign_in(&v);
+        assert!(health(serde_json::json!({"ok": true, "auth": "proxy"})));
+        assert!(health(serde_json::json!({"ok": true, "auth": "proxy", "sign_in": "oidc"})));
+        assert!(!health(serde_json::json!({"ok": true})), "--token-file and --no-token");
+        assert!(!health(serde_json::json!({"ok": true, "auth": "token"})), "an older server with one token");
+        assert!(!health(serde_json::Value::Null));
     }
 
     #[test]
