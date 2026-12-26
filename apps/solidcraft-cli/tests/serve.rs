@@ -1928,3 +1928,23 @@ fn teams_effective_roles_say_where_they_come_from() {
     let jig = ok(web(&s, "ann@example.com", "GET", "/api/v1/teams/fixtures/members/effective?project=jig", &Value::Null), 200);
     assert!(jig.to_string().contains("\"project\":\"jig\""));
 }
+
+/// A subfolder the server may not read: the listing says that it isn't whole.
+#[cfg(unix)]
+#[test]
+fn a_listing_with_an_unreadable_folder_says_so() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = start("closed", &[]);
+    let closed = s.data.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::write(s.data.join("open.sc"), b"x").unwrap();
+    assert_eq!(authed(&s.addr, "GET", "/api/v1/files", &[], b"").json()["truncated"], false);
+    assert_eq!(authed(&s.addr, "GET", "/api/v1/folder", &[], b"").json()["truncated"], false);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it all the same.
+    if std::fs::read_dir(&closed).is_err() {
+        let listed = authed(&s.addr, "GET", "/api/v1/files", &[], b"").json();
+        assert_eq!((&listed["files"][0]["path"], &listed["truncated"]), (&json!("open.sc"), &json!(true)), "{listed}");
+    }
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+}

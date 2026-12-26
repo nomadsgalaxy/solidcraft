@@ -929,7 +929,8 @@ are.
     "owner": null, "can": {"…": "…"}}],
  "total": 2,
  "next_cursor": null,
- "revision": "9c41d0a2e7b35f18"}
+ "revision": "9c41d0a2e7b35f18",
+ "truncated": false}
 ```
 
 - `kind` is `folder` or `file`. `modified` is milliseconds since 1970 and `etag` the file's, both as
@@ -943,7 +944,9 @@ are.
   display name where there is one, else the folder name.
 - `can` is for this location: `save` and `create_folder` are write reach here.
 - `total` counts the rows after `filter`, across all pages.
-- `revision` changes whenever any row (name, size, time, etag, owner or abilities) or the filter,
+- `truncated` is `true` when the location may hold more than the rows: more than 10,000 entries, or
+  something in it the server couldn't read. `GET /folder` and `GET /files` say it too.
+- `revision` changes whenever any row (name, size, time, etag, owner or abilities), `truncated` or the filter,
   sort or order does. The first page (no `cursor`) sends it as the `ETag` header too, and
   `If-None-Match: "<revision>"` answers 304 with no body when nothing changed, which is how a client
   polls cheaply. A later page has no `ETag`. The sources answer (no `location`) has an `ETag` of its own.

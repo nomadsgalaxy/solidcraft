@@ -7112,6 +7112,9 @@
               "string",
               "null"
             ]
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -7786,6 +7789,9 @@
           },
           "revision": {
             "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [

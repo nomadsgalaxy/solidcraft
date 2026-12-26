@@ -159,6 +159,7 @@ impl Teams {
             _ => return Err(bad("`order` is asc or desc")),
         };
         let not_found = || HttpError::new(404, "no such location");
+        let mut truncated = false;
         let (head, ancestors, can, mut rows, sortable) = match location {
             "recent" => {
                 let rows: Vec<Value> = self
@@ -202,6 +203,7 @@ impl Teams {
                     env.store.folder(&c.reach.list_scope(env.root, &c.scope), rel).map_err(|e| if e.status == 400 { e } else { not_found() })?;
                 let super::super::http::Body::Bytes(bytes) = &listed.body else { return Err(not_found()) };
                 let v: Value = serde_json::from_slice(bytes).map_err(|_| not_found())?;
+                truncated = v["truncated"] == true;
                 let mut rows = Vec::new();
                 for (key, kind) in [("folders", "folder"), ("files", "file")] {
                     for e in v.get(key).and_then(Value::as_array).into_iter().flatten() {
@@ -261,7 +263,7 @@ impl Teams {
             });
         }
         let total = rows.len() as u64;
-        let revision = hex16(json!([location, filter, sort, order, rows]).to_string().as_bytes());
+        let revision = hex16(json!([location, filter, sort, order, rows, truncated]).to_string().as_bytes());
         let sign = |offset: u64| hex16(format!("{}\n{location}\n{filter}\n{sort}\n{order}\n{revision}\n{offset}", c.id).as_bytes());
         let offset = match arg(args, "cursor").filter(|s| !s.is_empty()) {
             None => 0,
@@ -278,7 +280,9 @@ impl Teams {
         let page: Vec<Value> = rows.into_iter().skip(offset as usize).take(limit as usize).collect();
         let end = offset + page.len() as u64;
         let next = (end < total).then(|| format!("{end}.{}", sign(end)));
-        Ok(json!({"location": head, "ancestors": ancestors, "can": can, "entries": page, "total": total, "next_cursor": next, "revision": revision}))
+        Ok(
+            json!({"location": head, "ancestors": ancestors, "can": can, "entries": page, "total": total, "next_cursor": next, "revision": revision, "truncated": truncated}),
+        )
     }
 
     /// The items others shared with the caller that the resolver still counts for them, once each,
