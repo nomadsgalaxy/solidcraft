@@ -118,7 +118,7 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--web DIR` | none | The browser app's files (the release's `solidcraft-web-<version>.zip`, unzipped, or `dist/web`). Without it, `/` answers 404 and only the API and MCP are served. With one token these files need none, so this folder may not be the same as the one served (or `--state`), nor lie inside it or around it: the server won't start. |
 | `SOLIDCRAFT_SERVE_TOKEN` / `--token-file FILE` | required | The access token (see below). There is no `--token`: arguments are visible to every user in the process list. |
 | `--no-token` | off | No token, for use on this computer only (see the quick start). |
-| `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. |
+| `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. A session that was ended while it worked on a call counts until that call is done. |
 | `--session-idle MINUTES` | 30 | An MCP session with no request for this long ends, and its unsaved design with it. |
 | `--max-upload SIZE` | 256MB | The largest file the HTTP API takes in one request. |
 | `--public-origin URL` | none | With the PDM on: the address people and apps reach this server at, such as `https://cad.example.org`. Every sign-in address the server gives out (the issuer, the authorize, token and device pages) is built on it, and the browser's sign-in pages open only there. Without it, sign-in works only on this computer (`http://127.0.0.1:PORT`): the server never builds one from the `Host` a client sent, which anyone can set. |
@@ -517,7 +517,10 @@ storage, exactly as now.
 - `initialize` starts a session. Its reply carries `Mcp-Session-Id`, and every later request must
   send it back. A request without it (other than `initialize`) gets `400`; an ended or unknown
   session gets `404`, which tells the client to initialize again.
-- `DELETE /mcp` with `Mcp-Session-Id` ends that session at once.
+- `DELETE /mcp` with `Mcp-Session-Id` ends that session: it takes no more requests. A call it is
+  already working on still finishes, a save included, and the session counts towards
+  `--max-sessions` (and its person's `--user-sessions`) until then. The same goes for a session an
+  admin ends, or one that ends because its person's access changed.
 - `GET /mcp` answers `405`: there is no server-to-client stream.
 
 The tools, their arguments and their results are those of docs/mcp.md, headless. What differs:
