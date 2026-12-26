@@ -1783,6 +1783,9 @@ fn teams_answer(
     {
         return Some(Err(e));
     }
+    // Read before the answer is put together: a save meanwhile leaves the older ETag, which a later
+    // `If-Match` refuses, never a newer one on older rows.
+    let read_at = if matches!(op, "versions.list" | "item") { file_etag() } else { None };
     let answer = t.call(&env, c, op, &args).map(|(status, v)| if status == 204 { Response::empty(204) } else { Response::json(status, &v) });
     let answer = match op {
         "versions.list" => paged(answer, &["versions"], &head.query),
@@ -1790,9 +1793,7 @@ fn teams_answer(
         "notifications" => paged(answer, &["notifications"], &head.query),
         _ => answer,
     };
-    if matches!(op, "versions.list" | "item")
-        && let Some(meta) = file_etag()
-    {
+    if let Some(meta) = read_at {
         let tag = files::etag(&meta);
         return Some(answer.map(|r| {
             let http::Body::Bytes(bytes) = &r.body else { return r };
