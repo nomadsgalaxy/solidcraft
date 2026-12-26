@@ -412,7 +412,7 @@ Errors are `{"error": "<what went wrong, in words>"}` with `400` (a bad path or 
 (too many connections or sessions).
 
 **Saves are in place and atomic.** The body goes to a new hidden temporary file in the same folder
-(`.<name>.upload-…`), is flushed to disk, then renamed over the file. A crash or a dropped
+(`.upload-…`), is flushed to disk, then renamed over the file. A crash or a dropped
 connection mid-upload leaves the old file as it was, and a failed save removes its temporary file.
 The result is the same file name with new contents, so git sees an ordinary change.
 

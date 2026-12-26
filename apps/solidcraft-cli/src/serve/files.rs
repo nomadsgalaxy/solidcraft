@@ -205,8 +205,7 @@ impl Store {
         hook: Option<Hook>,
     ) -> Result<Response, HttpError> {
         let (path, dir) = self.target(scope, rel)?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
+        let (tmp, mut file) = temp_file(&dir).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
         let written = head.copy_body(body, max, &mut file).map(|_| ());
         self.replace(rel, &path, tmp, file, written, Some(head), hook)
     }
@@ -215,8 +214,7 @@ impl Store {
     /// version made current again.
     pub fn put_file(&self, scope: &PathScope, rel: &str, src: &Path, hook: Option<Hook>) -> Result<Response, HttpError> {
         let (path, dir) = self.target(scope, rel)?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
+        let (tmp, mut file) = temp_file(&dir).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
         let written = std::fs::File::open(src)
             .and_then(|mut from| std::io::copy(&mut from, &mut file))
             .map(|_| ())
@@ -394,12 +392,13 @@ pub fn if_match(want: &str, current: Option<&std::fs::Metadata>) -> Result<(), H
         .with_details(json!({"etag": current.map(etag)})))
 }
 
-/// A new hidden file next to `name` for an upload, made with `create_new` (never someone else's).
-fn temp_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+/// A new hidden file in `dir` for an upload, made with `create_new` (never someone else's). It
+/// leaves out the name saved to, which may already be as long as a name can be.
+fn temp_file(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let seed = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let mut last = std::io::Error::other("no temporary name");
     for i in 0..16u32 {
-        let tmp = dir.join(format!(".{name}.upload-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
+        let tmp = dir.join(format!(".upload-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) => last = e,
