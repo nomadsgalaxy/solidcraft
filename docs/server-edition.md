@@ -449,6 +449,9 @@ A version goes once it's past either limit. Pruning never lets go of:
 - a version an insert reference pins: an assembly that inserted the file names the file's ETag
   at that save as its revision, and that version stays as long as a design on the server names it.
 
+While a design or folder can't be read (no permission, or a design over 64 MiB), nothing is pruned,
+because that design may be the one that needs a version. The server says so on its error output.
+
 A save prunes its own file right away. Every file is pruned when an admin changes the setting, and
 again at most once an hour after that, on the next save. Each prune writes a `versions.prune` line
 to the audit log with the file, the version numbers that went, how many were held back, and the

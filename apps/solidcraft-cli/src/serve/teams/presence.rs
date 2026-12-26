@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
+use super::super::files::gone;
 use super::super::http::HttpError;
 use super::directory::{Directory, Level};
 use super::{Caller, Env, Teams, broken, need, now};
@@ -32,8 +33,8 @@ pub struct Presence {
     /// Old versions open read-only: (path, version) → person → last heard from. Retention keeps them.
     versions: Mutex<BTreeMap<(String, u64), BTreeMap<String, u64>>>,
     /// Design → the team files it inserts → the revisions its references name; `None` until it's
-    /// needed or after a file changed.
-    uses: Mutex<Option<Index>>,
+    /// needed or after a file changed. With it, whether every design could be read.
+    uses: Mutex<Option<(Index, bool)>>,
 }
 
 /// Design → team file → the revisions (file ETags) its insert references were made from.
@@ -102,9 +103,14 @@ impl Presence {
             .collect()
     }
 
-    /// The revisions of `rel` that insert references under `root` were made from.
+    /// The revisions of `rel` that insert references under `root` were made from. An error when a
+    /// design couldn't be read: it may be the one that still needs a version, so none is let go.
     pub fn pinned(&self, root: &Path, rel: &str) -> Result<BTreeSet<String>, HttpError> {
-        Ok(self.index(root)?.values().filter_map(|items| items.get(rel)).flatten().cloned().collect())
+        let (index, whole) = self.read(root)?;
+        if !whole {
+            return Err(HttpError::new(500, "not every design could be read, so no version was let go"));
+        }
+        Ok(index.values().filter_map(|items| items.get(rel)).flatten().cloned().collect())
     }
 
     /// A file changed: the where-used index is read again the next time it's asked for.
@@ -114,54 +120,90 @@ impl Presence {
         }
     }
 
-    /// The index, read from the designs under `root` when it isn't current.
     fn index(&self, root: &Path) -> Result<Index, HttpError> {
+        Ok(self.read(root)?.0)
+    }
+
+    /// The index, read from the designs under `root` when it isn't current, and whether it is whole.
+    fn read(&self, root: &Path) -> Result<(Index, bool), HttpError> {
         let mut uses = self.uses.lock().map_err(|_| broken())?;
         if uses.is_none() {
-            *uses = Some(read_index(root));
+            let (index, whole) = read_index(root);
+            if !whole {
+                solidcraft_engine::note!("solidcraft serve: some designs couldn't be read, so old versions are kept until they can be");
+            }
+            *uses = Some((index, whole));
         }
         Ok(uses.clone().unwrap_or_default())
     }
 }
 
 /// The team files each design under `root` inserts, from the reference each linked component
-/// keeps (`component.insert_design`'s `reference`, backend `solidcraft-server`).
+/// keeps (`component.insert_design`'s `reference`, backend `solidcraft-server`), and whether all of
+/// them could be read. A design deleted meanwhile, or one that is no design inside, needs nothing.
 // shortcut: reads every design again after any change, fine for a team's server; keep the index
 // up to date per saved file when servers hold tens of thousands of designs.
-fn read_index(root: &Path) -> Index {
+fn read_index(root: &Path) -> (Index, bool) {
     let mut out = BTreeMap::new();
+    let mut whole = true;
     let mut folders = vec![(root.to_path_buf(), 0usize)];
     let mut read = 0usize;
     while let Some((folder, depth)) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else { continue };
-            let path = entry.path();
-            if kind.is_dir() && depth < MAX_DEPTH && !entry.file_name().to_string_lossy().starts_with('.') {
-                folders.push((path, depth + 1));
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) => {
+                whole &= gone(&e);
                 continue;
             }
-            if !kind.is_file() || !solidcraft_engine::io::is_design_path(&path.to_string_lossy()) || read >= MAX_DESIGNS {
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                whole = false;
+                break;
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) => {
+                    whole &= gone(&e);
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    if depth < MAX_DEPTH { folders.push((path, depth + 1)) } else { whole = false }
+                }
                 continue;
+            }
+            if !kind.is_file() || !solidcraft_engine::io::is_design_path(&path.to_string_lossy()) {
+                continue;
+            }
+            if read >= MAX_DESIGNS {
+                return (out, false);
             }
             read += 1;
             let Ok(rel) = path.strip_prefix(root) else { continue };
             let rel = rel.to_string_lossy().replace('\\', "/");
-            let items = references(&path);
+            let Some(items) = references(&path) else {
+                whole = false;
+                continue;
+            };
             if !items.is_empty() {
                 out.insert(rel, items);
             }
         }
     }
-    out
+    (out, whole)
 }
 
-/// The team files the design at `path` inserts, with the revisions each reference names.
-fn references(path: &Path) -> BTreeMap<String, BTreeSet<String>> {
-    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_DESIGN_BYTES);
-    let Some(doc) = small.then(|| std::fs::read(path).ok()).flatten().and_then(|bytes| solidcraft_engine::io::read_design(&bytes).ok()) else {
-        return BTreeMap::new();
+/// The team files the design at `path` inserts, with the revisions each reference names; `None`
+/// when it couldn't be read (or is larger than this reads).
+fn references(path: &Path) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let bytes = match std::fs::metadata(path).and_then(|m| if m.len() <= MAX_DESIGN_BYTES { std::fs::read(path).map(Some) } else { Ok(None) }) {
+        Ok(bytes) => bytes?,
+        Err(e) => return gone(&e).then(BTreeMap::new),
     };
+    let Ok(doc) = solidcraft_engine::io::read_design(&bytes) else { return Some(BTreeMap::new()) };
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for r in doc.links.values().filter_map(|link| link.reference.as_ref()).filter(|r| r.backend == "solidcraft-server") {
         let item = r.item.trim_matches('/');
@@ -169,7 +211,7 @@ fn references(path: &Path) -> BTreeMap<String, BTreeSet<String>> {
             out.entry(item.to_string()).or_default().extend(r.revision.clone());
         }
     }
-    out
+    Some(out)
 }
 
 impl Teams {
@@ -304,5 +346,27 @@ mod tests {
         p.mark("teams/a/x.solidcraft", "bob", false, 1020, Some(3)).unwrap();
         assert_eq!(p.versions_open("teams/a/x.solidcraft", 1020), BTreeSet::from([2]));
         assert!(p.versions_open("teams/a/x.solidcraft", 1000 + STALE_S + 1).is_empty());
+    }
+
+    /// Old versions go only when every design was asked whether it still needs them.
+    #[test]
+    fn no_version_is_let_go_while_a_design_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("solidcraft-uses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("teams/t")).unwrap();
+        // No design inside: it needs nothing, now or later.
+        std::fs::write(root.join("teams/t/broken.sc"), b"not a design").unwrap();
+        let p = Presence::default();
+        assert!(p.pinned(&root, "teams/t/x.sc").unwrap().is_empty());
+        // One too large to read could need any version.
+        let large = std::fs::File::create(root.join("teams/t/large.sc")).unwrap();
+        large.set_len(MAX_DESIGN_BYTES + 1).unwrap();
+        p.files_changed();
+        assert_eq!(p.pinned(&root, "teams/t/x.sc").unwrap_err().status, 500);
+        assert!(p.index(&root).unwrap().is_empty(), "where-used still answers with what it read");
+        std::fs::remove_file(root.join("teams/t/large.sc")).unwrap();
+        p.files_changed();
+        assert!(p.pinned(&root, "teams/t/x.sc").is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

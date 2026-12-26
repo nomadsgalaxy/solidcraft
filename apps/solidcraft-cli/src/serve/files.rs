@@ -461,7 +461,7 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, std::fs::Met
 }
 
 /// Whether what a listing couldn't read was deleted meanwhile: then nothing is missing from it.
-fn gone(e: &std::io::Error) -> bool {
+pub fn gone(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
 }
 
