@@ -323,8 +323,8 @@ impl Teams {
         let abs = env.root.join(&path);
         let real = std::fs::canonicalize(&abs).map_err(|_| HttpError::new(404, format!("{path}: no such file or folder")))?;
         let real_root = std::fs::canonicalize(env.root.join(&team_root)).map_err(|_| missing("team", &tid))?;
-        if !real.starts_with(&real_root) || real == real_root {
-            return Err(bad(format!("{path} leads out of the team's folder")));
+        if !real.starts_with(&real_root) || real == real_root || env.store.scope().check_new(&abs.to_string_lossy()).is_err() {
+            return Err(bad(format!("{path} leads out of the team's folder, or to something hidden in it")));
         }
         let kind = if real.is_dir() { "folder" } else { "file" };
         if kind == "file" && super::super::files::check_relative(&path).is_err() {

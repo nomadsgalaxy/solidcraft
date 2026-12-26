@@ -1286,8 +1286,8 @@ impl Teams {
         let abs = env.root.join(&path);
         let real = std::fs::canonicalize(&abs).map_err(|_| HttpError::new(404, format!("{path}: no such file or folder")))?;
         let real_root = std::fs::canonicalize(env.root.join(&team_root)).map_err(|_| missing("team", &tid))?;
-        if !real.starts_with(&real_root) {
-            return Err(bad(format!("{path} leads out of the team's folder")));
+        if !real.starts_with(&real_root) || env.store.scope().check_new(&abs.to_string_lossy()).is_err() {
+            return Err(bad(format!("{path} leads out of the team's folder, or to something hidden in it")));
         }
         let is_owner = self.owners.lock().map(|o| o.get(&path) == Some(&c.id)).unwrap_or(false);
         let editor = c.scope.check_new(&abs.to_string_lossy()).is_ok();

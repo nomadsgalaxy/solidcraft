@@ -1381,6 +1381,80 @@ fn share_links_reach_only_their_target() {
     f.s.assert_alive("link reach probes");
 }
 
+/// A link on disk to something hidden is refused by what it leads to, for an admin and an agent too,
+/// and a share, grant or share link on a folder that became one reaches nothing.
+#[cfg(unix)]
+#[test]
+fn nothing_hidden_is_reached_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new("hidden-links");
+    let data = f.dir.0.join("data");
+    let alpha = data.join("teams/alpha");
+    std::fs::create_dir(alpha.join(".git")).unwrap();
+    for hidden in [".git/config", ".git/old.sc"] {
+        std::fs::write(alpha.join(hidden), b"secret").unwrap();
+    }
+    symlink(alpha.join(".git"), alpha.join("shown")).unwrap();
+    symlink(alpha.join(".git/config"), alpha.join("config.sc")).unwrap();
+    let untouched = || {
+        assert_eq!(std::fs::read(alpha.join(".git/config")).unwrap(), b"secret");
+        assert_eq!(std::fs::read(alpha.join(".git/old.sc")).unwrap(), b"secret");
+        assert_eq!(std::fs::read_dir(alpha.join(".git")).unwrap().count(), 2, "nothing new in it");
+    };
+    for who in ["boss", "wkr"] {
+        for path in ["files/teams/alpha/config.sc", "files/teams/alpha/shown/old.sc", "files/teams/alpha/shown/new.sc"] {
+            for method in ["GET", "PUT", "DELETE"] {
+                assert_eq!(f.call(who, method, &format!("/api/v1/{path}"), json!("mine")).status, 400, "{who} {method} {path}");
+            }
+        }
+        assert_eq!(f.call(who, "GET", "/api/v1/folder/teams/alpha/shown", Value::Null).status, 400, "{who}");
+        assert_eq!(f.call(who, "PUT", "/api/v1/folder/teams/alpha/shown/made", Value::Null).status, 400, "{who}");
+    }
+    untouched();
+
+    // An admin's own agent has the whole data folder, but nothing hidden in it.
+    let token = token_for(&f.s.addr, "boss@example.com", true);
+    let agent = mcp_session(&f.s.addr, &token);
+    mcp_call(&f.s.addr, &token, &agent, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    for path in ["teams/alpha/.git/agent.sc", "teams/alpha/shown/agent.sc", ".hidden.sc"] {
+        let saved = mcp_call(&f.s.addr, &token, &agent, "save", json!({"path": data.join(path)}));
+        assert_eq!(saved["isError"], true, "{path}: {saved}");
+        assert!(!data.join(path).exists(), "{path}");
+    }
+    untouched();
+
+    // Neither a share nor a share link is made to one.
+    for (path, body) in [
+        ("shares", json!({"path": "teams/alpha/shown", "to": "user:out", "can": "write"})),
+        ("links", json!({"path": "teams/alpha/shown", "mode": "download"})),
+        ("links", json!({"path": "teams/alpha/config.sc", "mode": "download"})),
+    ] {
+        let r = f.call("mgr", "POST", &format!("/api/v1/teams/alpha/{path}"), body.clone());
+        assert_eq!(r.status, 400, "{path} {body}: {}", r.text());
+    }
+    // One made while the folder was a folder reaches nothing once it is a link to a hidden one.
+    f.ok(&f.call("mgr", "POST", "/api/v1/teams/alpha/shares", json!({"path": "teams/alpha/folder", "to": "user:out", "can": "write"})), "share");
+    assert_eq!(f.call("out", "GET", "/api/v1/files/teams/alpha/folder/x.sc", Value::Null).status, 200);
+    let link = f.link("mgr", "alpha", json!({"path": "teams/alpha/folder", "mode": "download"}));
+    let link = link["token"].as_str().unwrap();
+    std::fs::rename(alpha.join("folder"), alpha.join("was")).unwrap();
+    symlink(alpha.join(".git"), alpha.join("folder")).unwrap();
+    for (method, path) in
+        [("GET", "files/teams/alpha/folder/old.sc"), ("PUT", "files/teams/alpha/folder/new.sc"), ("GET", "folder/teams/alpha/folder")]
+    {
+        let r = f.call("out", method, &format!("/api/v1/{path}"), json!("mine"));
+        assert!(r.status / 100 == 4, "{method} {path}: {} {}", r.status, r.text());
+    }
+    let outs = token_for(&f.s.addr, "out@example.com", false);
+    let opened = mcp_tool(&f.s.addr, &outs, "open", json!({"path": alpha.join("folder/old.sc")}));
+    assert_eq!(opened["isError"], true, "{opened}");
+    for rest in ["folder?path=", "download?path=old.sc", "preview?path=old.sc"] {
+        let r = f.anon(&format!("/s/{link}/{rest}"), &[]);
+        assert!(r.status / 100 == 4 && !r.text().contains("secret") && !r.text().contains("old.sc"), "{rest}: {} {}", r.status, r.text());
+    }
+    untouched();
+}
+
 #[test]
 fn refused_links_look_alike_and_wait() {
     let f = Fixture::new("p2-links-refused");

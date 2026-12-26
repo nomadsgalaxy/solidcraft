@@ -2,7 +2,7 @@
 //! path confined to the folder. A path is judged as text first (no `..`, `.`, empty, hidden or
 //! backslash segments, no `:`; a design file's extension), then resolved through links and checked
 //! against the folder with the same `PathScope` MCP's `--allow-path` uses, so a link inside the
-//! folder that leads out is refused too.
+//! folder that leads out, or to a hidden file, is refused too.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -46,7 +46,7 @@ impl Store {
         if !root.is_dir() {
             return Err(format!("--data {}: not a folder", root.display()));
         }
-        let scope = PathScope::new([root.clone()]);
+        let scope = PathScope::new([root.clone()]).without_hidden();
         Ok(Store { root, scope })
     }
 
@@ -83,6 +83,10 @@ impl Store {
 
     fn judge(&self, scope: &PathScope, path: PathBuf, rel: &str, new: bool, write: bool, what: &str) -> Result<PathBuf, HttpError> {
         let text = path.to_string_lossy();
+        // The whole folder's rules come first: `scope` may name a folder that is itself a link.
+        if self.scope.check_new(&text).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            return Err(HttpError::new(400, format!("{rel}: outside the data folder, or hidden in it")));
+        }
         // Where it would lead first (existing folders resolved through links), so a path out of
         // the folder is refused the same way whether or not its file exists.
         let checked =
@@ -91,11 +95,10 @@ impl Store {
             Ok(()) => Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HttpError::new(404, format!("{rel}: no such {what}"))),
             // Inside the folder, but not this person's to read or change.
-            Err(_) if self.scope.check_new(&text).is_ok() => Err(HttpError::new(
+            Err(_) => Err(HttpError::new(
                 403,
                 if write { format!("{rel}: you may not change this (ask the server's operator)") } else { format!("{rel}: not yours to read") },
             )),
-            Err(_) => Err(HttpError::new(400, format!("{rel}: outside the data folder"))),
         }
     }
 
