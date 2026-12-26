@@ -155,9 +155,10 @@ is. Only the window with focus moves, and not on the start page or while a file 
 
 Every device app goes through the same 3D mouse settings as a 3D mouse on USB: whatever a program
 sends, over this bridge or over OpenAxis (below), reaches the view as a 3D mouse's reading, so the
-Motion model, Orbit (Classic or Traced), each axis's assignment, Invert and speed, the overall
-speed, Keep the horizon level, Turn sketches with the 3D mouse and **Navigate with the 3D mouse**
-apply to it, and its standard views are the ones a 3D mouse key shows.
+Motion model, Orbit around (Navigation's, or the 3D mouse's own choice), each axis's
+assignment, Invert and speed, the overall speed, Keep the horizon level, Turn sketches with the 3D
+mouse and **Navigate with the 3D mouse** apply to it, and its standard views are the ones a 3D mouse
+key shows.
 
 The program is the server; SolidCraft connects and first sends one line,
 `{"t":"hello","app":"solidcraft","version":"<version>"}`. Then the program sends one JSON object per
@@ -203,8 +204,9 @@ setting and no longer applies to `zoom`; invert the `ty` axis instead.
 
 A device app can also send what a 3D mouse sends: the six axes of its cap, and its keys. These go
 through the same steps as a 3D mouse read over HID, so every 3D mouse preference applies: Motion
-model, Orbit (Classic or Traced), each axis's assignment, Invert and speed, the overall speed, Keep
-the horizon level, Turn sketches with the 3D mouse, calibration and the Buttons section.
+model, Orbit around (Navigation's, or the 3D mouse's own choice), each axis's assignment, Invert
+and speed, the overall speed, Keep the horizon level, Turn sketches with the 3D mouse, calibration
+and the Buttons section.
 
 | Message | Meaning |
 |---|---|
@@ -301,10 +303,11 @@ SolidCraft asks only for the six axis rates (`tx`, `ty`, `tz`, `rx`, `ry`, `rz`,
 second) and the ball's buttons, and moves the view with its own 3D mouse navigation. Each rate times
 the time since the last frame is the ball's turn, and the view turns as far as the ball: 1 radian
 per second is half of a 3D mouse's full deflection (see the share rule above). Every 3D mouse
-preference applies, as for a device app's `motion`: Motion model, Orbit (Classic or Traced), each
-axis's assignment, Invert and speed, the overall speed, Keep the horizon level, Turn sketches with
-the 3D mouse and the Buttons section. Preferences lists the ball as `openaxis <name>`, and its key
-jobs are saved under that name. Button 1 is the lowest bit of Rotatrix's button mask.
+preference applies, as for a device app's `motion`: Motion model, Orbit around
+(Navigation's, or the 3D mouse's own choice), each axis's assignment, Invert and speed, the overall
+speed, Keep the horizon level, Turn sketches with the 3D mouse and the Buttons section. Preferences
+lists the ball as `openaxis <name>`, and its key jobs are saved under that name. Button 1 is the
+lowest bit of Rotatrix's button mask.
 
 The window with focus tells Rotatrix's app so, and only that window moves. While the ball turns or a
 button changes, and for a second after, the ball is the 3D mouse that SolidCraft reads; a 3D mouse
