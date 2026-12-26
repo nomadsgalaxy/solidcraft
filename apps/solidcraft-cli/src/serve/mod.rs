@@ -31,7 +31,7 @@ use serde_json::json;
 use solidcraft_engine::io::vfs::PathScope;
 
 use auth::{Identity, Source, digest};
-use http::{Head, HttpError, Response};
+use http::{Head, HttpError, Response, Timed};
 
 /// Where the server listens unless `--listen` says otherwise: this computer only.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
@@ -42,7 +42,7 @@ pub const MIN_TOKEN: usize = 32;
 const MAX_TOKEN: usize = 1024;
 /// Connections served at once; more are told to come back.
 const MAX_CONNECTIONS: usize = 64;
-/// How long a client has for each read and write.
+/// How long a client has for each read and write, and for a whole request head.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a refused token costs the caller.
 const REFUSAL_WAIT: Duration = Duration::from_millis(250);
@@ -122,6 +122,8 @@ struct Config {
     /// `--public-origin`: where people and apps reach this server, the base of every sign-in URL.
     public_origin: Option<String>,
     max_upload: u64,
+    /// [`IO_TIMEOUT`], shorter in a test.
+    read_wait: Duration,
     /// The design `--dir` named, relative to the folder: the browser app opens it at start.
     open: Option<String>,
     /// SolidCraft Teams (`--auth proxy`, unless `--no-teams`).
@@ -409,6 +411,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         allow_origins,
         public_origin,
         max_upload,
+        read_wait: IO_TIMEOUT,
         host: host::Host::default(),
         server_id,
     });
@@ -444,20 +447,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            open.fetch_sub(1, Ordering::SeqCst);
+        let full = open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS;
+        let place = Place(Arc::clone(&open));
+        if full {
             let mut stream = stream;
             let _ = Response::error(&HttpError::new(503, "too many connections; try again")).write_to(&mut stream, false);
             continue;
         }
-        let (config, done) = (Arc::clone(&config), Arc::clone(&open));
-        let spawned = std::thread::Builder::new().name("serve-connection".into()).spawn(move || {
+        let config = Arc::clone(&config);
+        // A thread that couldn't start drops its place with the rest of what it was given.
+        let _ = std::thread::Builder::new().name("serve-connection".into()).spawn(move || {
+            let _place = place;
             connection(&config, stream);
-            done.fetch_sub(1, Ordering::SeqCst);
         });
-        if spawned.is_err() {
-            open.fetch_sub(1, Ordering::SeqCst);
-        }
     }
     Ok(())
 }
@@ -613,10 +615,19 @@ fn origin_allowed(config: &Config, head: &Head) -> bool {
     origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")).is_some_and(|o| o == host)
 }
 
+/// One of the [`MAX_CONNECTIONS`] places, given up when its connection is done, a panic included.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn connection(config: &Config, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let head = match http::read_head(&mut stream) {
+    let mut request = Timed::new(&stream, config.read_wait);
+    let head = match http::read_head(&mut request) {
         Ok(Some(head)) => head,
         Ok(None) => return,
         Err(e) => {
@@ -626,12 +637,14 @@ fn connection(config: &Config, mut stream: TcpStream) {
     };
     let head_only = head.method == "HEAD";
     let Ok(peer) = stream.peer_addr().map(|a| a.ip()) else { return };
-    let response = route(config, &head, peer, &mut stream).unwrap_or_else(|e| Response::error(&e));
+    // The body's time starts here, for every call: sign-in forms are read before anyone is known.
+    request.body(&head, config.max_upload);
+    let response = route(config, &head, peer, &mut request).unwrap_or_else(|e| Response::error(&e));
     let _ = response.write_to(&mut stream, head_only);
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Result<Response, HttpError> {
+fn route(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut Timed) -> Result<Response, HttpError> {
     let path = head.path.as_str();
     let method = head.method.as_str();
     if path == "/api/v1/health" {
@@ -805,7 +818,7 @@ fn audit(file: &std::path::Path, who: &Identity, method: &str, path: &str, statu
 fn answer(
     config: &Config,
     head: &Head,
-    stream: &mut TcpStream,
+    stream: &mut Timed,
     who: &Identity,
     scope: &PathScope,
     mcp_scope: &PathScope,
@@ -914,7 +927,7 @@ fn host_file(config: &Config, scope: &PathScope, rel: &str) -> Result<std::fs::M
 /// `/api/v1/tokens`: a signed-in person's personal access tokens for their agents. `GET` lists
 /// them, `POST {"name"}` makes one (its secret shown this once), `DELETE /api/v1/tokens/{id}`
 /// revokes one. Only someone signed in at the proxy manages them: a token can't make another.
-fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut TcpStream) -> Result<Response, HttpError> {
+fn tokens(config: &Config, who: &Identity, head: &Head, stream: &mut Timed) -> Result<Response, HttpError> {
     let Some(people) = &config.people else {
         return Err(HttpError::new(404, "personal access tokens are for several people (serve --auth proxy)"));
     };
@@ -1179,7 +1192,7 @@ fn device_audit(config: &Config, people: &People, action: &str, user: &str, devi
 
 /// `/.well-known/oauth-authorization-server` and `/oauth/*`: desktop sign-in. `authorize` is the
 /// browser's, behind sign-in; `token` and `revoke` are the app's, with no sign-in.
-fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Response {
+fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net::IpAddr, stream: &mut Timed) -> Response {
     let (method, path) = (head.method.as_str(), head.path.as_str());
     let client = client_address(head, peer, &people.trusted);
     // A blocked app, or under `listed` one an admin hasn't listed, can't start a sign-in.
@@ -1368,7 +1381,7 @@ fn native_sign_in(config: &Config, people: &People, head: &Head, peer: std::net:
 }
 
 /// `POST /oauth/token`: a code or a refresh token for a device's tokens.
-fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stream: &mut TcpStream) -> Response {
+fn oauth_token(config: &Config, people: &People, head: &Head, client: &str, stream: &mut Timed) -> Response {
     if people.oauth.blocked(client) {
         return oauth::error(429, "slow_down", "too many refused sign-ins from this address; wait ten minutes");
     }
@@ -1580,7 +1593,7 @@ fn admin_grant(args: &[String]) -> Result<(), String> {
 /// with the code `serve` printed at start. Before the usual sign-in, since that refuses someone
 /// still waiting for approval, and on a new server everyone is.
 #[cfg(feature = "teams")]
-fn first_admin(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut TcpStream) -> Result<Response, HttpError> {
+fn first_admin(config: &Config, head: &Head, peer: std::net::IpAddr, stream: &mut Timed) -> Result<Response, HttpError> {
     let (Some(t), Some(people)) = (&config.teams, &config.people) else { return Err(HttpError::new(404, "this server has no Teams")) };
     if head.method != "POST" {
         return Err(HttpError::new(405, "POST only"));
@@ -1625,7 +1638,7 @@ fn teams_answer(
     config: &Config,
     t: &teams::Teams,
     head: &Head,
-    stream: &mut TcpStream,
+    stream: &mut Timed,
     c: &teams::Caller,
     mcp_scope: &PathScope,
     session: Option<&str>,
@@ -1933,7 +1946,7 @@ fn teams_mcp(
     t: &teams::Teams,
     env: &teams::Env,
     head: &Head,
-    stream: &mut TcpStream,
+    stream: &mut Timed,
     c: &teams::Caller,
     mcp_scope: &PathScope,
     session: Option<&str>,
@@ -2012,5 +2025,116 @@ mod tests {
         assert_eq!(needed_scope("DELETE", "/api/v1/reservations/"), "reserve");
         assert_eq!(needed_scope("PUT", "/api/v1/files/"), "write");
         assert_eq!(needed_scope("POST", "/mcp"), "write");
+    }
+}
+
+/// Slow and broken connections, against the server's own connection code.
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use std::io::Read as _;
+
+    /// What a server that waits 300 ms answers a client that sends `pieces`, `gap` apart.
+    fn answer(config: &Config, pieces: &[&[u8]], gap: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        std::thread::scope(|s| {
+            let served = s.spawn(move || connection(config, stream));
+            for piece in pieces {
+                if served.is_finished() || client.write_all(piece).is_err() {
+                    break;
+                }
+                std::thread::sleep(gap);
+            }
+            let mut out = Vec::new();
+            let _ = client.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).lines().next().unwrap_or("").to_string()
+        })
+    }
+
+    #[test]
+    fn a_trickled_request_is_cut_off_but_a_slow_upload_gets_through() {
+        let base = std::env::temp_dir().join(format!("solidcraft-serve-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, state) = (base.join("data"), base.join("state"));
+        for d in [&dir, &state] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let session_config = mcp::SessionConfig {
+            scope: PathScope::new([dir.clone()]),
+            options: solidcraft_mcp::Options::default(),
+            param_check: crate::parse_param_check("serve", &[]).unwrap(),
+            plugins: false,
+            idle: Duration::from_secs(60),
+            max_sessions: 1,
+            per_user: 1,
+            open: None,
+        };
+        let mut config = Config {
+            token_digest: Some(digest("the token")),
+            people: None,
+            store: files::Store::new(&dir).unwrap(),
+            site: None,
+            sessions: mcp::Sessions::new(session_config.clone()),
+            session_config,
+            allow_origins: Vec::new(),
+            public_origin: None,
+            max_upload: 1 << 20,
+            read_wait: Duration::from_millis(300),
+            open: None,
+            #[cfg(feature = "teams")]
+            teams: None,
+            host: host::Host::default(),
+            server_id: String::new(),
+        };
+        let gap = Duration::from_millis(50);
+        let put =
+            |name: &str, len: usize| format!("PUT /api/v1/files/{name} HTTP/1.1\r\nAuthorization: Bearer the token\r\nContent-Length: {len}\r\n\r\n");
+        // One byte every 50 ms: no single read waits long, and the request would take 2 s.
+        let head: Vec<&[u8]> = b"GET /api/v1/health HTTP/1.1\r\nA: bcd\r\n\r\n".chunks(1).collect();
+        assert_eq!(answer(&config, &head, gap), "HTTP/1.1 408 Request Timeout");
+        let small = put("small.sc", 40);
+        let body: Vec<&[u8]> = std::iter::once(small.as_bytes()).chain([b"x".as_slice(); 40]).collect();
+        assert_eq!(answer(&config, &body, gap), "HTTP/1.1 408 Request Timeout");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing of it is kept");
+        // 256 KiB in 0.8 s is over the slowest rate, so it may take longer than the 300 ms.
+        let (large, piece) = (put("large.sc", 16 * (16 << 10)), vec![b'x'; 16 << 10]);
+        let body: Vec<&[u8]> = std::iter::once(large.as_bytes()).chain([piece.as_slice(); 16]).collect();
+        assert_eq!(answer(&config, &body, gap), "HTTP/1.1 200 OK");
+        assert_eq!(std::fs::metadata(dir.join("large.sc")).unwrap().len(), 256 << 10);
+
+        // The sign-in forms are read before anyone is known: no trickling there either.
+        config.people = Some(People {
+            proxy: None,
+            #[cfg(feature = "teams")]
+            oidc: None,
+            trusted: Vec::new(),
+            access: access::Access::default(),
+            tokens: auth::Tokens::open(&state).unwrap(),
+            audit: state.join(AUDIT_FILE),
+            access_file: None,
+            oauth: oauth::OAuth::default(),
+        });
+        for path in ["/oauth/token", "/oauth/revoke", "/oauth/device_authorization"] {
+            let form = format!("POST {path} HTTP/1.1\r\nHost: h\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 200\r\n\r\n");
+            let body: Vec<&[u8]> = std::iter::once(form.as_bytes()).chain([b"x".as_slice(); 200]).collect();
+            let started = std::time::Instant::now();
+            let got = answer(&config, &body, gap);
+            assert!(started.elapsed() < Duration::from_secs(5), "{path} waited for all of it: {got}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_panics_gives_its_place_back() {
+        let open = Arc::new(AtomicUsize::new(1));
+        let place = Place(Arc::clone(&open));
+        let died = std::thread::spawn(move || {
+            let _place = place;
+            std::panic::resume_unwind(Box::new("a bug"));
+        });
+        assert!(died.join().is_err());
+        assert_eq!(open.load(Ordering::SeqCst), 0);
     }
 }
