@@ -256,17 +256,25 @@ impl Reach {
             let _ = std::fs::create_dir(root.join(&self.home));
         }
         let abs = |list: &[String]| list.iter().map(|r| if r.is_empty() { root.to_path_buf() } else { root.join(r) }).collect::<Vec<PathBuf>>();
-        let (write, read, deny) = (abs(&self.write), abs(&self.read), abs(&self.deny));
-        let http = PathScope::new(write.clone()).with_read_only(read.clone()).with_denied(deny.clone());
-        let mcp = solidcraft_mcp::agent_scope_with(None, write).with_read_only(read).with_denied(deny);
+        let (write, read, deny) = (shown(root, abs(&self.write)), shown(root, abs(&self.read)), abs(&self.deny));
+        let http = PathScope::new(write.clone()).with_read_only(read.clone()).with_denied(deny.clone()).without_hidden();
+        let mcp = solidcraft_mcp::agent_scope_with(None, write).with_read_only(read).with_denied(deny).without_hidden();
         (http, mcp)
     }
 
     /// The scope folder listings and previews use: the file API's, with the `view` folders read too.
     pub fn list_scope(&self, root: &Path, http: &PathScope) -> PathScope {
         let abs = |list: &[String]| list.iter().map(|r| if r.is_empty() { root.to_path_buf() } else { root.join(r) }).collect::<Vec<PathBuf>>();
-        http.clone().with_read_only(abs(&self.view))
+        http.clone().with_read_only(shown(root, abs(&self.view)))
     }
+}
+
+/// `folders` without those that lead, through a link, to something hidden in `root` or outside it:
+/// a scope takes each folder it names for what the link leads to.
+fn shown(root: &Path, mut folders: Vec<PathBuf>) -> Vec<PathBuf> {
+    let whole = PathScope::new([root.to_path_buf()]).without_hidden();
+    folders.retain(|f| whole.check_new(&f.to_string_lossy()).is_ok());
+    folders
 }
 
 #[cfg(test)]
@@ -379,6 +387,46 @@ can = "read"
         ] {
             assert!(Access::parse(bad).is_err(), "{why}");
         }
+    }
+
+    /// Hidden names stay out of everyone's reach, an admin's included, and so does a granted folder
+    /// that is a link to a hidden one or out of the data folder.
+    #[cfg(unix)]
+    #[test]
+    fn hidden_folders_are_in_nobodys_reach() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-access-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["data/.git", "data/library", "out"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let root = std::fs::canonicalize(dir.join("data")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("shown")).unwrap();
+        std::os::unix::fs::symlink(dir.join("out"), root.join("away")).unwrap();
+        let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        let admin = Reach { write: vec![String::new()], admin: true, ..Reach::default() };
+        let list = ["library", "shown", "away"].map(str::to_string).to_vec();
+        let writer = Reach { write: list.clone(), home: "users/w".into(), ..Reach::default() };
+        let reader = Reach { read: list.clone(), home: "users/r".into(), ..Reach::default() };
+        for reach in [&admin, &writer] {
+            let (http, mcp) = reach.scopes(&root);
+            for scope in [http, mcp] {
+                assert!(scope.check_new(&at("library/a.sc")).is_ok());
+                for bad in [".git/a.sc", "shown/a.sc", "away/a.sc"] {
+                    assert!(scope.check_new(&at(bad)).is_err(), "{bad}");
+                }
+            }
+        }
+        for f in [".git/a.sc", "library/a.sc", "../out/a.sc"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        let viewer = Reach { view: list, home: "users/v".into(), ..Reach::default() };
+        for reach in [&reader, &viewer] {
+            let (http, _) = reach.scopes(&root);
+            let scope = reach.list_scope(&root, &http);
+            assert!(scope.check_read(&at("library/a.sc")).is_ok());
+            assert!(scope.check_read(&at("shown/a.sc")).is_err() && scope.check_read(&at("away/a.sc")).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
