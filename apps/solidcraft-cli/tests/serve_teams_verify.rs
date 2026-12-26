@@ -329,6 +329,20 @@ fn hostile_teams_input_never_panics_and_is_refused() {
     assert_eq!(me.status, 200, "{}", me.text());
 }
 
+/// The browser app's files are served by name, so the server's own folder may not be among them.
+#[test]
+fn the_browser_app_and_the_state_folder_need_separate_folders() {
+    let dir = TempDir::new("web-state");
+    let access = format!("admins = [\"{ADMIN}\"]\n");
+    for web in [dir.0.clone(), dir.0.join("state"), dir.0.join("state/web")] {
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), b"app").unwrap();
+        let web = web.to_string_lossy().into_owned();
+        let err = try_start(&dir.0, &access, &["--web", &web]).err().unwrap_or_else(|| panic!("--web {web} started"));
+        assert!(err.contains("one is inside the other"), "--web {web}: {err}");
+    }
+}
+
 #[test]
 fn a_broken_directory_stops_serve_with_a_message_not_a_panic() {
     let long = "x".repeat(100_000);
