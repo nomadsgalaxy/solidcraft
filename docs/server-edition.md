@@ -122,7 +122,7 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--session-idle MINUTES` | 30 | An MCP session with no request for this long ends, and its unsaved design with it. |
 | `--max-upload SIZE` | 256MB | The largest file the HTTP API takes in one request. |
 | `--public-origin URL` | none | With the PDM on: the address people and apps reach this server at, such as `https://cad.example.org`. Every sign-in address the server gives out (the issuer, the authorize, token and device pages) is built on it, and the browser's sign-in pages open only there. Without it, sign-in works only on this computer (`http://127.0.0.1:PORT`): the server never builds one from the `Host` a client sent, which anyone can set. |
-| `--allow-origin ORIGIN` | none | Another origin allowed to call the API from a browser (see the threat model). Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
+| `--allow-origin ORIGIN` | none | Another origin the server takes requests from (see the threat model). It is for a proxy, not for a page on another site: the server sends no CORS headers, so a browser won't let such a page call it. Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
 | `--allow-plugins` | off | Let MCP sessions list, install and run plugins (see "MCP over HTTP"). |
 | `--param-check`, `--compact`, `--all-tools` | as `mcp` | The same as for `solidcraft-cli mcp` (docs/mcp.md). |
 
